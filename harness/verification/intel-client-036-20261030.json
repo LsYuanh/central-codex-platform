@@ -1,0 +1,50 @@
+{
+  "version": "0.3.6",
+  "minimumMacOS": "13.0",
+  "binaries": [
+    {
+      "path": "Contents/MacOS/desktop-spike",
+      "architecture": "x86_64",
+      "minimumMacOS": "13.0",
+      "sha256": "0d6952667fbbee2d17b7c43e5b272451cf82f865edbe824c7be50a383314beb9"
+    },
+    {
+      "path": "Contents/MacOS/local-agent",
+      "architecture": "x86_64",
+      "minimumMacOS": "13.0",
+      "sha256": "b323e7659fc5a70bb85c8f464107ac2330e694da42cc2fcef776e4eb2d35fb59"
+    },
+    {
+      "path": "Contents/Resources/libpdfium.dylib",
+      "architecture": "x86_64",
+      "minimumMacOS": "12.0",
+      "sha256": "6324cc7c8c2c0d4ed956baf7efd2194c4ab3809542b5566198a17b3848bd18d0"
+    }
+  ],
+  "codesignAdHocStrict": true,
+  "notarized": false,
+  "dmg": {
+    "file": "yuanzhou-0.3.6-macos-x64.dmg",
+    "bytes": 25863308,
+    "sha256": "9898102be1703acf9be52512376555d29cd8c4981e528b76ba7b32129dbd5fc9"
+  },
+  "mountedDmgPayloadMatchesTestedApp": true,
+  "sourceCommit": "3b286893aed6fdd98f03b0930451f093893356ad",
+  "status": "packaged-not-published-to-update-channel",
+  "localDownloadSha256Verified": true,
+  "rosettaDocumentSmoke": true,
+  "ui": {
+    "launchedViaRosetta": true,
+    "windowCreated": true,
+    "unconfiguredProfile": true,
+    "intelVenturaHardwareVerified": false
+  },
+  "updateChannelModified": false,
+  "githubPublished": false,
+  "formalServiceChanged": false,
+  "notVerified": [
+    "Intel Ventura hardware",
+    "Full update installation and restart",
+    "Real central model and full pairing/lifecycle"
+  ]
+}
