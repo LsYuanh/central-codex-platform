@@ -1,0 +1,35 @@
+{
+  "date": "2026-10-30",
+  "status": "published-to-central-update-channel",
+  "version": "0.3.6",
+  "sourceCommit": "3b286893aed6fdd98f03b0930451f093893356ad",
+  "platform": "darwin-x86_64",
+  "artifact": {
+    "file": "0.3.6-darwin-x86_64.app.tar.gz",
+    "bytes": 22827023,
+    "sha256": "16433952b62284f0deee7af756e589cd95df82c28e979db2ce91611bd3e6501c"
+  },
+  "verification": {
+    "archivedPreviouslyVerifiedApp": true,
+    "localTransferSha256": true,
+    "threePlatformFixedPublicKeySignatures": true,
+    "threePlatformCentralAndLanAuthenticatedFullDownloads": true,
+    "existingWindowsAndArm64EntriesAndFilesUnchanged": true,
+    "temporaryDevicesRevoked": true
+  },
+  "deployment": {
+    "previousManifestBackedUp": true,
+    "atomicManifestSwitch": true,
+    "centralServiceRestarted": false,
+    "relayRestarted": false,
+    "installerStarted": false,
+    "githubPublished": false
+  },
+  "notNewlyVerified": [
+    "Intel native public relay download",
+    "Complete in-app installation and restart",
+    "Intel Ventura hardware",
+    "Apple Developer ID signing and notarization"
+  ],
+  "privateEvidence": "artifacts/intel-client-036-20261030/"
+}
