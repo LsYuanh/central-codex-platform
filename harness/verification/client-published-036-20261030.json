@@ -1,0 +1,51 @@
+{
+  "date": "2026-10-30",
+  "status": "published-to-central-channel",
+  "version": "0.3.6",
+  "sourceCommit": "3b286893aed6fdd98f03b0930451f093893356ad",
+  "scope": "Windows x64 and macOS ARM64 client update channel; no GitHub writes",
+  "change": "Plain text send progress uses the button spinner; attachment progress and errors remain visible",
+  "artifacts": [
+    {
+      "file": "0.3.6-windows-x86_64.exe",
+      "bytes": 15237647,
+      "sha256": "351482c9983d7f3dd39c69f6994b12790648b681216f9dd646f09ebaaef89d3e"
+    },
+    {
+      "file": "0.3.6-darwin-aarch64.app.tar.gz",
+      "bytes": 21389245,
+      "sha256": "1062e6858033ca0b004fb4865e88f499bd6a06fd38050580fa29b61d22208380"
+    }
+  ],
+  "verification": {
+    "typescriptAndVite": true,
+    "isolatedTauriDelayedProtocolUi": true,
+    "plainTextButtonOnly": true,
+    "attachmentProgressPreserved": true,
+    "failureDraftAndUnknownSubmission": true,
+    "windowsStaticCrtAndGuiSubsystem": true,
+    "windowsAgentAndPdfiumMatch035": true,
+    "macStrictAdHocSignatureAndDmg": true,
+    "fixedPublicKeySignatures": true,
+    "centralAndLanFullAuthenticatedDownloads": true,
+    "relayOnlyWindowsFullDownloadAndSignature": true,
+    "updatePreflightLeaseReleased": true,
+    "temporaryDevicesRevoked": true,
+    "temporaryLocalCredentialRemoved": true
+  },
+  "deployment": {
+    "previousManifestAndFilesPreserved": true,
+    "centralServiceRestarted": false,
+    "relayRestarted": false,
+    "installerStarted": false,
+    "githubPublished": false
+  },
+  "notNewlyVerified": [
+    "Real model inference regression",
+    "Full application update installation and restart",
+    "macOS native public relay interaction",
+    "Intel 0.3.6 package (previous Intel manual distribution remains 0.3.5)",
+    "Windows publisher signing and macOS notarization"
+  ],
+  "privateEvidence": "artifacts/send-feedback-release-20261030/"
+}
