@@ -266,6 +266,8 @@ export default function App() {
   const [timingVersion, setTimingVersion] = useState(0);
   const refreshTimings = useCallback(() => setTimingVersion(version => version + 1), []);
   const [sending, setSending] = useState(false);
+  // Snapshot the submitted draft: later draft changes must not relabel this send.
+  const [sendingAttachments, setSendingAttachments] = useState(false);
   const sendGuard = useRef(false);
   const steeringRequestRef = useRef(false);
   const cancelSendRef = useRef(false);
@@ -1246,7 +1248,7 @@ export default function App() {
     const text = composer;
     const clientMessageId = crypto.randomUUID();
     restoreComposerFocusRef.current = composerInputRef.current;
-    sendGuard.current = true; cancelSendRef.current = false; steeringRequestRef.current = true; setSending(true); setSendStage(uiMessage("正在追加要求…")); setAppError("");
+    sendGuard.current = true; cancelSendRef.current = false; steeringRequestRef.current = true; setSendingAttachments(attachments.drafts.length > 0); setSending(true); setSendStage(uiMessage("正在追加要求…")); setAppError("");
     const delivery = (state: ChatMessage["delivery"]) => updateThreadMessages(target, rows => rows.map(row => row.id === clientMessageId ? {...row,delivery:state} : row));
     updateThreadMessages(target, rows => [...rows,{id:clientMessageId,role:"user",content:text,delivery:"sending",turnId}]);
     const accepted = () => {
@@ -1283,7 +1285,7 @@ export default function App() {
       } catch {
         delivery("unknown"); updateUncertainSubmission(target, {id:clientMessageId,threadId:target});
       }
-    } finally { sendGuard.current = false; steeringRequestRef.current = false; setSending(false); setSendStage(""); }
+    } finally { sendGuard.current = false; steeringRequestRef.current = false; setSending(false); setSendingAttachments(false); setSendStage(""); }
   }, [threadId,turnId,composerDoc,composer,uncertainSubmission,appState,engineState,mode,attachments,deviceId,deviceState,skillService.rows,updateThreadMessages,updateUncertainSubmission,syncRuntimeHistory]);
 
   const sendTurn = useCallback(async (approvedPlan = false) => {
@@ -1302,7 +1304,8 @@ export default function App() {
     if (attachments.drafts.length && deviceState !== "online") { setAppError(uiMessage("Local Agent 离线，请等待设备上线后重试")); return; }
     sendGuard.current = true; cancelSendRef.current = false;
     restoreComposerFocusRef.current = composerInputRef.current;
-    setSending(true); setSendStage(uiMessage("正在客户端校验附件")); setAppError("");
+    setSendingAttachments(attachments.drafts.length > 0);
+    setSending(true); setSendStage(attachments.drafts.length ? uiMessage("正在客户端校验附件") : ""); setAppError("");
     const clientMessageId = crypto.randomUUID();
     let submitted = false;
     let targetThreadId = threadId;
@@ -1376,7 +1379,7 @@ export default function App() {
         } catch { updateUncertainSubmission(targetThreadId, {id:clientMessageId,threadId:targetThreadId}); }
       } else if (submitted && targetThreadId) updateThreadRunning(targetThreadId, false);
     } finally {
-      sendGuard.current=false;pendingMessageRef.current=undefined;setSending(false);setSendStage("");
+      sendGuard.current=false;pendingMessageRef.current=undefined;setSending(false);setSendingAttachments(false);setSendStage("");
       if (creatingThread) setThreadBusy(undefined);
     }
   }, [permissionSaving,permission,platformCapabilities.deviceApproval,collaboration,models,platformCapabilities.planMode,draftProject,projectService.projects,platformCapabilities.projects,appCwd,appEffort,appModel,appServiceTier,appState,engineState,composerDoc,composer,skillService.rows,threadBusy,threadId,turnRunning,attachments,deviceId,deviceState,mode,uncertainSubmission,updateThreadMessages,updateThreadRunning,updateThreadTurnId,updateUncertainSubmission,sendSteering]);
@@ -1780,7 +1783,7 @@ export default function App() {
                 }}>
                   <div className="composer-body">
                     {mode === "central-gateway" && attachments.controls}
-                    {sending && <p className="attachment-notice" role="status">{sendStage || t("正在核对提交结果…")}{sendStage && sendStage !== t("正在追加要求…") && sendStage !== t("正在提交中央模型") && <button type="button" onClick={()=>{cancelSendRef.current=true;if(pendingMessageRef.current)void appClientRef.current?.request("message/cancel",pendingMessageRef.current).catch(e=>setAppError(errorMessage(e)));}}>{t("取消准备")}</button>}</p>}
+                    {sending && sendingAttachments && <p className="attachment-notice" role="status">{sendStage || t("正在核对提交结果…")}{sendStage && sendStage !== t("正在追加要求…") && sendStage !== t("正在提交中央模型") && <button type="button" onClick={()=>{cancelSendRef.current=true;if(pendingMessageRef.current)void appClientRef.current?.request("message/cancel",pendingMessageRef.current).catch(e=>setAppError(errorMessage(e)));}}>{t("取消准备")}</button>}</p>}
                     {uncertainSubmission && <div className="attachment-error-text">{t("提交结果未知，草稿已保留。")}<button type="button" disabled={sending||appState!=="online"} onClick={()=>void reconcileSubmission()}>{t("核对历史")}</button></div>}
                   <div className="composer-input-wrap"><SkillComposer key={`${projectScope}:${threadId ?? newDraftKey()}`} editorRef={composerInputRef} value={composerDoc} onChange={setComposerDoc}
                     scope={`${projectScope}:${threadId ?? newDraftKey()}`} service={skillService} skillsDisabled={goalDraft || mode !== "central-gateway"}
@@ -1813,8 +1816,10 @@ export default function App() {
                       </div>
                     </details>
                     <div className="button-row">
-                      {turnRunning||goalControl.goal?.status==="active" ? (
-                        <button className="send-button send-button-stop" type="button" aria-label={t("停止当前任务")} title={t("停止当前任务")} disabled={appState !== "online" || (sending && !steeringRequestRef.current)} onClick={() => void interruptTurn()}><PauseIcon /></button>
+                      {sending && !steeringRequestRef.current ? (
+                        <button className="send-button" type="button" aria-label={uncertainSubmission ? t("正在核对提交结果…") : t("正在发送…")} title={uncertainSubmission ? t("正在核对提交结果…") : t("正在发送…")} aria-busy="true" disabled><span className="spinner" aria-hidden="true" /></button>
+                      ) : turnRunning||goalControl.goal?.status==="active" ? (
+                        <button className="send-button send-button-stop" type="button" aria-label={t("停止当前任务")} title={t("停止当前任务")} aria-busy={sending} disabled={appState !== "online"} onClick={() => void interruptTurn()}>{sending ? <span className="spinner" aria-hidden="true" /> : <PauseIcon />}</button>
                       ) : (
                         <button className="send-button" type="submit" aria-label={t("发送")} title={t("发送")} disabled={engineState === "unavailable" || sending || permissionSaving || attachments.adding || Boolean(uncertainSubmission) || appState !== "online" || Boolean(threadBusy) || (goalDraft&&(deviceState!=="online"||goalControl.loading||collaboration==="plan")) || !composer.trim() && !attachments.drafts.length}><SendIcon /></button>
                       )}

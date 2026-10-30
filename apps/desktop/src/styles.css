@@ -1200,6 +1200,13 @@ a {
   height: 16px;
 }
 
+.send-button .spinner {
+  width: 14px;
+  height: 14px;
+  border-color: currentColor;
+  border-top-color: transparent;
+}
+
 .send-button:not(:disabled) .ui-icon,
 .sidebar-update-button > .ui-icon {
   color: #fff;

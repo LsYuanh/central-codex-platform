@@ -95,6 +95,7 @@ export const en = {
   "当前轮次尚未确认，请等待启动完成或重新选择对话": "The current turn is not confirmed. Wait for startup or select the chat again",
   "当前轮次结束后才能调用新选择的技能；请先移除技能标记，或等待完成后发送": "Newly selected skills can run after this turn ends. Remove the skill tags or wait before sending",
   "正在追加要求…": "Adding instructions…",
+  "正在发送…": "Sending…",
   "技能 {{p0}} 已更新、停用或移除，请删除标记并重新选择；草稿已保留": "Skill {{p0}} changed, was disabled, or was removed. Remove its tag and select it again. Your draft is saved",
   "每条消息最多选择 4 个技能，请移除多余的技能标记": "Select up to 4 skills per message. Remove extra skill tags",
   "Local Agent 离线，请等待设备上线后重试": "Local Agent is offline. Wait for the device to reconnect",
