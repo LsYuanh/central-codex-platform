@@ -1,0 +1,75 @@
+{
+  "date": "2026-11-04",
+  "status": "deployed",
+  "authorization": "User explicitly requested paired central App and gateway deployment",
+  "sourceCommit": "3552b52",
+  "implementationCommit": "7226991",
+  "central": {
+    "appVersion": "0.1.12",
+    "runtimeVersion": "0.163.0",
+    "runtimeCommit": "83086188ae0614bd882818ff1aa23f3194962012",
+    "packageId": "macos-arm64-node24-qa1-25d3b1e3875ba4a1",
+    "fileCount": 876,
+    "manifest": {
+      "bytes": 178114,
+      "sha256": "25d3b1e3875ba4a1351e5049c4f8157548e4a833f54268115ce28f662a009e82"
+    },
+    "updateSequenceFloor": 1793782104536,
+    "revisionBefore": 22,
+    "revisionAfter": 23,
+    "actualGatewayMatchesInstalledPackage": true,
+    "modelAccountStatus": "ready",
+    "modelNetworkStatus": "ready",
+    "finalClients": 2,
+    "finalDevices": 2,
+    "finalActiveTurns": 0,
+    "build": "debug",
+    "signature": "ad-hoc",
+    "notarized": false,
+    "dmg": {
+      "bytes": 218031334,
+      "sha256": "c1754ea1c5df11f4e72b88e48537be291beb58d4703f1f71f762136f2dbebbc1"
+    }
+  },
+  "validation": {
+    "macNativeTests": {"passed": 80, "ignored": 9},
+    "strictSignatureAndDmg": true,
+    "nativePinnedPackagePreflight": true,
+    "brokerProtocolChecks": 24,
+    "pipeLeaseChecks": 19,
+    "proxySwitchAndExistingTlsRegressions": true,
+    "realModel": "gpt-6.1-sol",
+    "realWindowsLocalAgent": true,
+    "modelFileReads": 2,
+    "modelCommandExecutions": 1,
+    "randomProofVerified": true,
+    "turnCompleted": true,
+    "persistedDeviceReconnect": true,
+    "permissionPersistenceAndSwitch": true,
+    "historyResume": true,
+    "updateBusyAndIdleLease": true,
+    "qaDeviceRevoked": true,
+    "qaAgentExited": true,
+    "newNativeProxyReplyOnRealRequests": true,
+    "centralNotRestartedDuringAcceptance": true
+  },
+  "preservation": {
+    "otherCentralConfiguration": true,
+    "signedRuntimeSelection": true,
+    "vpnSystemProxy": true,
+    "codexConfiguration": true,
+    "relayConfiguration": true,
+    "clientReleaseManifest": true,
+    "previousAppBackedUp": true,
+    "fullStoppedProfileBackedUp": true,
+    "previousDeploymentMetadataBackedUp": true,
+    "rollbackTriggered": false
+  },
+  "scopeExclusions": ["Git push or GitHub release", "public runtime update channel", "client release or installation", "cloud relay changes"],
+  "notValidated": ["actual VPN/TUN toggling", "long-running network churn", "new real image generation acceptance", "Developer ID signing and notarization"],
+  "knownLimitations": ["previous Windows private-file fixture failure remains documented", "an interrupted in-flight TCP stream may still fail; model tasks are not replayed automatically"],
+  "privateEvidence": {
+    "centralDirectory": "artifacts/proxy-refresh-deploy-20261104/",
+    "windowsAcceptance": "target/relay-central-live/1793782409980/"
+  }
+}
