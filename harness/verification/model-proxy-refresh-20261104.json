@@ -1,0 +1,44 @@
+{
+  "date": "2026-11-04",
+  "scope": "native-owned model proxy refresh before requests and every five seconds",
+  "status": "source-validated-not-deployed",
+  "windows": {
+    "gatewayTypeScriptBuild": "passed",
+    "nativeCargoCheck": "passed",
+    "nativeUnitTests": {"passed": 96, "ignored": 13},
+    "explicitNativeLifecycleWithProxyReply": "passed",
+    "refreshAndTransportUnitTests": 6,
+    "tlsProxySwitchAndRecovery": "passed",
+    "existingProxyTransportRegression": "passed",
+    "nativeHostAccountAndRefreshProtocol": "passed",
+    "oldParentUpdateVerificationRejected": "passed",
+    "serviceMetricsRegression": "passed",
+    "fullBrokerFileFixture": "blocked-by-previously-documented-MODEL_CREDENTIAL_FILE_UNSAFE",
+    "fullPipeLeaseRegression": "not-run-after-file-fixture-failure"
+  },
+  "macos": {
+    "isolatedNativeCargoCheck": "passed",
+    "serviceProcessProtocolTests": 7,
+    "proxyResolverTests": 6,
+    "brokerProtocolChecks": 24,
+    "pipeLeaseChecks": 19,
+    "tlsProxySwitchAndRecovery": "passed",
+    "existingProxyTransportRegression": "passed",
+    "existingCompilerWarnings": ["config.rs and tls.rs unreachable code", "unused test fixture helper"]
+  },
+  "assertions": [
+    "proxy A to B without replacing the lease",
+    "existing stream completes after new route is selected",
+    "explicit system direct snapshot and return to proxy",
+    "discovery errors and timeouts do not reuse startup proxy or silently connect directly",
+    "stale native responses cannot replace newer settings",
+    "cancelling one shared-lookup waiter does not cancel other users",
+    "responses, images and both model catalog paths refresh",
+    "proxy outage never replays a model request and next request recovers"
+  ],
+  "unchanged": ["production installation and runtime selection", "release channels", "VPN and Codex settings", "central inference and client execution boundary"],
+  "notValidated": ["new code with real model end to end", "Mac guardian live proxy-refresh roundtrip", "actual VPN and TUN switching", "paired installation/update acceptance", "long-running network churn"],
+  "existingProductionHealth": {"httpStatus": 200, "ok": true, "strictCaValidation": true, "newCodeInstalled": false},
+  "realModelCalledByFixtures": false,
+  "deployed": false
+}

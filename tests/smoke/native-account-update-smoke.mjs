@@ -12,7 +12,7 @@ const root=mkdtempSync(join(tmpdir(),'native-account-update-'));
 const dist=join(root,'app/gateway/dist');mkdirSync(dist,{recursive:true});
 writeFileSync(join(root,'package.json'),'{"type":"module"}');
 writeFileSync(join(root,'manifest.json'),JSON.stringify({kind:'central-gateway-candidate',nativeWorker:{protocol:process.platform==='darwin'?'macos-seatbelt/v1':'windows-worker-host/v1',appServer:{sha256:'0'.repeat(64)},seatbeltProfile:{sha256:'0'.repeat(64)},host:{sha256:'0'.repeat(64)},privateFileHelper:{sha256:'0'.repeat(64)}}}));
-for(const name of ['native-service-host.js','central-management-contract.js','service-metrics.js','model-proxy.js'])copyFileSync(resolve('services/central-gateway/dist',name),join(dist,name));
+for(const name of ['native-service-host.js','central-management-contract.js','service-metrics.js','model-proxy.js','connection-config.js'])copyFileSync(resolve('services/central-gateway/dist',name),join(dist,name));
 const {NativeServiceHost}=await import(pathToFileURL(join(dist,'native-service-host.js')));
 const jwt=(expiry,marker)=>'e30.'+Buffer.from(JSON.stringify({exp:expiry,marker})).toString('base64url')+'.synthetic';
 const old=jwt(Math.floor(Date.now()/1000)+600,'old'),updated=jwt(Math.floor(Date.now()/1000)+3600,'renewed');
@@ -29,7 +29,21 @@ try {
   const lease=broker.createLease('fixture-user');
   const request=()=>new Promise((resolve,reject)=>{const req=http.request(broker.url+'/v1/responses',{method:'POST',headers:{authorization:'Bearer '+lease.token,'content-type':'application/json'}},res=>{res.resume();res.on('end',()=>resolve(res.statusCode));});req.on('error',reject);req.end('{"model":"fixture","input":[]}');});
   assert.equal(await request(),200);
-  process.stdout.write=function(chunk,...args){frames.push(JSON.parse(String(chunk)));const done=args.find(a=>typeof a==='function');done?.();return true;};
+  process.stdout.write=function(chunk,...args){frames.push(...String(chunk).trim().split('\n').map(line=>JSON.parse(line)));const done=args.find(a=>typeof a==='function');done?.();return true;};
+  const fresh=host.refreshModelProxy(),requestFrame=frames.at(-1);
+  assert.equal(requestFrame.event,'modelProxyRefreshRequested');
+  const reply={method:'central/service',protocol:'central-service-host/v1',instanceId:instance,command:'model-proxy/result',updateId:requestFrame.updateId,proxy:{httpsProxy:'http://localhost:1234'}};
+  for(const patch of [{instanceId:'0'.repeat(32)},{updateId:'bad'},{errorCode:'MODEL_PROXY_SYSTEM_UNAVAILABLE'},{secret:'rejected'}])assert.throws(()=>host.accept({...reply,...patch}),/SERVICE_CONTROL_INVALID/);
+  host.accept({...reply,updateId:'0'.repeat(32)});assert.equal(host.modelProxyStatus().state,'checking');
+  host.accept(reply);assert.deepEqual(await fresh,reply.proxy);
+  const failed=host.refreshModelProxy(),failedId=frames.at(-1).updateId;
+  host.accept({...reply,updateId:failedId,proxy:{NODE_OPTIONS:'must-not-be-accepted'}});
+  await assert.rejects(failed,/MODEL_PROXY_CONFIG_INVALID/);
+  const recovered=host.refreshModelProxy();host.accept({...reply,updateId:frames.at(-1).updateId,proxy:{}});assert.deepEqual(await recovered,{});
+  await host.emit('ready');
+  await new Promise(resolve=>setTimeout(resolve,5100));
+  assert.equal(frames.at(-1).event,'modelProxyRefreshRequested');
+  host.accept({...reply,updateId:frames.at(-1).updateId,proxy:{}});assert.equal(host.modelProxyStatus().state,'ready');
   const update={method:'central/service',protocol:'central-service-host/v1',instanceId:instance,command:'account/update',updateId:'2'.repeat(32),revision:1,account:{tokens:{access_token:updated,account_id:'same-fixture-account'}}};
   host.accept(update);
   assert.equal(frames.at(-1).event,'accountUpdated');
@@ -59,6 +73,14 @@ try {
   validating.accept(control('update/accept'));assert.equal(validating.updateBlocked,false);
   validating.accept(control('update/accept'));assert.equal(frames.at(-1).accepted,true);
   assert(!JSON.stringify(frames).includes('synthetic private failure'));
-  validating.clear();lease.release();
+  // An old native parent cannot pass update verification without answering the
+  // new private lookup; admission remains closed instead of using the old proxy.
+  const oldParent=new NativeServiceHost(instance,{config:host.config,tls:{cert:'synthetic',key:'synthetic'},account:{tokens:{access_token:updated,account_id:'same-fixture-account'}},updateValidation:true});
+  const verificationStart=frames.length;
+  oldParent.bindVerification(()=>oldParent.refreshModelProxy());oldParent.accept(control('update/verify'));
+  await new Promise(resolve=>setTimeout(resolve,5100));
+  assert(frames.slice(verificationStart).some(f=>f.event==='runtimeVerified'&&f.accepted===false));
+  assert.equal(oldParent.modelProxyStatus().code,'MODEL_PROXY_REFRESH_TIMEOUT');assert.equal(oldParent.updateBlocked,true);oldParent.clear();
+  validating.clear();host.clear();lease.release();
 } finally {process.stdout.write=originalWrite;await broker?.close();await new Promise(resolve=>upstream.close(resolve));}
-console.log(JSON.stringify({passed:true,checks:['same-lease-uses-new-token','duplicate-ack-safe','stale-instance-and-revision-rejected','account-switch-expired-token-and-refresh-token-rejected','no-credential-in-ack','idle-admission','verify-before-accept','failed-validation-keeps-admission-closed','accept-retry'],realCredentialsUsed:false}));
+console.log(JSON.stringify({passed:true,checks:['same-lease-uses-new-token','duplicate-ack-safe','stale-instance-and-revision-rejected','account-switch-expired-token-and-refresh-token-rejected','no-credential-in-ack','idle-admission','verify-before-accept','failed-validation-keeps-admission-closed','accept-retry','proxy-refresh-private-protocol','background-proxy-refresh','old-parent-cannot-pass-validation'],realCredentialsUsed:false}));

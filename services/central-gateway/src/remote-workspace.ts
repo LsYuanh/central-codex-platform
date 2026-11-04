@@ -5,6 +5,7 @@ export const REMOTE_WORKSPACE_POLICY = "remote-workspace/v1";
 export function explainRuntimeError(message: string): string {
   const modelCode=/\b(MODEL_[A-Z_0-9]+)\b/.exec(message)?.[1];
   if(modelCode){
+    if(/^MODEL_PROXY_/.test(modelCode))return `${modelCode}: 中央网络配置暂不可用，本次模型请求尚未发送。中央会自动重新检查代理；网络恢复后可重新发送，无需重启客户端。`;
     const transport=/^MODEL_PROVIDER_(?:REQUEST|STREAM|CATALOG)_TRANSPORT_FAILED(?:_(DNS|TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|UNREACHABLE|TLS|CANCELLED|MIXED|UNKNOWN))?$/.exec(modelCode);
     if(transport?.[1]==='CANCELLED'||modelCode==='MODEL_REQUEST_CANCELLED')return `${modelCode}: 模型请求已取消；当前任务不会自动重发。`;
     if(transport||modelCode==='MODEL_PROVIDER_STREAM_ABORTED'||modelCode==='MODEL_REQUEST_TIMEOUT'){

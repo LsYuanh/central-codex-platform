@@ -8,7 +8,7 @@ import {validateCentralConfig,type CentralConfig} from './central-management-con
 import type {PlatformAuth} from './platform-auth.js';
 import type {ModelCredentialBrokerOptions} from './model-credential-broker.js';
 import {ServiceMetricsEmitter,type ServiceMetrics} from './service-metrics.js';
-import {validateModelProxy,type ModelProxy} from './model-proxy.js';
+import {ModelProxyRefresher,validateModelProxy,type ModelProxy} from './model-proxy.js';
 import {validateRelayTarget,type RelayTarget} from './connection-config.js';
 
 const protocol='central-service-host/v1';
@@ -19,6 +19,14 @@ export class NativeServiceHost {
   connection:RelayTarget|null|undefined;
   readonly config:CentralConfig;
   readonly modelProxy:ModelProxy;
+  private readonly proxyRefresh=new ModelProxyRefresher(id=>{
+    process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'modelProxyRefreshRequested',updateId:id})+'\n',error=>{
+      if(error)this.proxyRefresh.accept(id,undefined,'MODEL_PROXY_REFRESH_UNAVAILABLE');
+    });
+  });
+  private proxyTimer:NodeJS.Timeout|undefined;
+  refreshModelProxy(){return this.proxyRefresh.refresh();}
+  modelProxyStatus(){return this.proxyRefresh.status();}
   readonly tls:{cert:string;key:string};
   private account:Record<string,unknown>;
   private admin:{username:string;password:string}|undefined;
@@ -80,6 +88,10 @@ export class NativeServiceHost {
     });
   }
   emit(event:'ready'|'stopped'|'failed',code?:string){
+    if(event==='ready'&&!this.proxyTimer&&!this.stopRequested){
+      this.proxyTimer=setInterval(()=>{void this.refreshModelProxy().catch(()=>{});},5000);
+      this.proxyTimer.unref();
+    }
     const frame=JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event,...(event==='ready'?{listening:true}:{}),...(code?{code}:{})})+'\n';
     const capability=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'accountUpdatesReady'})+'\n':'';
     const updates=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'runtimeUpdatesReady'})+'\n':'';
@@ -118,9 +130,16 @@ export class NativeServiceHost {
   get updateBlocked(){return this.validating||this.quiesced;}
   get isStopping(){return this.stopRequested;}
   get serviceInstanceId(){return this.instanceId;}
-  stop(){this.stopRequested=true;this.stopMetrics();this.stopHandler?.();}
+  private stopProxyRefresh(){clearInterval(this.proxyTimer);this.proxyTimer=undefined;this.proxyRefresh.close();}
+  stop(){this.stopRequested=true;this.stopProxyRefresh();this.stopMetrics();this.stopHandler?.();}
   accept(value:unknown){
     if(!record(value)||value.method!=='central/service'||value.protocol!==protocol||value.instanceId!==this.instanceId)throw Error('SERVICE_CONTROL_INVALID');
+    if(value.command==='model-proxy/result'){
+      if(!fields(value,['method','protocol','instanceId','command','updateId','proxy','errorCode'])||
+        typeof value.updateId!=='string'||!/^[a-f0-9]{32}$/.test(value.updateId)||
+        (Object.hasOwn(value,'proxy')===Object.hasOwn(value,'errorCode')))throw Error('SERVICE_CONTROL_INVALID');
+      this.proxyRefresh.accept(value.updateId,value.proxy,value.errorCode);return;
+    }
     if(value.command==='connection/update'){
       if(this.stopRequested||!fields(value,['method','protocol','instanceId','command','updateId','relay'])||typeof value.updateId!=='string'||!/^[a-f0-9]{32}$/.test(value.updateId))throw Error('SERVICE_CONNECTION_INVALID');
       this.connection=validateRelayTarget(value.relay);
@@ -164,7 +183,7 @@ export class NativeServiceHost {
     if(!fields(value,['method','protocol','instanceId','command'])||value.command!=='stop')throw Error('SERVICE_CONTROL_INVALID');
     this.stop();
   }
-  clear(){this.stopMetrics();this.tls.key='';this.account={};this.connection=undefined;}
+  clear(){this.stopProxyRefresh();this.stopMetrics();this.tls.key='';this.account={};this.connection=undefined;}
 }
 
 export async function readNativeServiceHost():Promise<NativeServiceHost|undefined>{

@@ -3,8 +3,47 @@ import http from 'node:http';
 import https from 'node:https';
 import {BlockList, isIP} from 'node:net';
 import type {Duplex} from 'node:stream';
+import {randomBytes} from 'node:crypto';
 
 export type ModelProxy = {httpProxy?:string;httpsProxy?:string;noProxy?:string};
+export const modelProxyErrorCodes = new Set([
+  'MODEL_PROXY_CONFIG_INVALID','MODEL_PROXY_CONFIG_UNAVAILABLE','MODEL_PROXY_URL_INVALID',
+  'MODEL_PROXY_SYSTEM_UNAVAILABLE','MODEL_PROXY_SYSTEM_UNSUPPORTED','MODEL_PROXY_REFRESH_TIMEOUT',
+  'MODEL_PROXY_REFRESH_UNAVAILABLE',
+]);
+
+/** One native lookup per concurrent batch. Never reuse a successful startup snapshot on failure. */
+export class ModelProxyRefresher {
+  private pending?:{id:string;promise:Promise<ModelProxy>;resolve:(proxy:ModelProxy)=>void;reject:(error:Error)=>void;timer:NodeJS.Timeout};
+  private stopped=false;
+  private current:{state:'checking'|'ready'|'unavailable';code?:string}={state:'checking'};
+  constructor(private readonly send:(id:string)=>void,private readonly timeoutMs=5000){}
+  status(){return {...this.current};}
+  refresh():Promise<ModelProxy>{
+    if(this.stopped)return Promise.reject(Error('MODEL_PROXY_REFRESH_UNAVAILABLE'));
+    if(this.pending)return this.pending.promise;
+    const id=randomBytes(16).toString('hex');
+    let resolve!:(proxy:ModelProxy)=>void,reject!:(error:Error)=>void;
+    const promise=new Promise<ModelProxy>((yes,no)=>{resolve=yes;reject=no;});
+    const timer=setTimeout(()=>this.fail('MODEL_PROXY_REFRESH_TIMEOUT'),this.timeoutMs);timer.unref();
+    this.pending={id,promise,resolve,reject,timer};this.current={state:'checking'};
+    try{this.send(id);}catch{this.fail('MODEL_PROXY_REFRESH_UNAVAILABLE');}
+    return promise;
+  }
+  private fail(code:string){
+    const pending=this.pending;if(!pending)return;
+    this.pending=undefined;clearTimeout(pending.timer);this.current={state:'unavailable',code};pending.reject(Error(code));
+  }
+  accept(id:string,proxy:unknown,errorCode?:unknown){
+    // Timed-out replies cannot overwrite newer lookups or revive a stopped host.
+    if(!this.pending||this.pending.id!==id)return;
+    if(errorCode!==undefined){this.fail(typeof errorCode==='string'&&modelProxyErrorCodes.has(errorCode)?errorCode:'MODEL_PROXY_CONFIG_INVALID');return;}
+    let validated:ModelProxy;try{validated=validateModelProxy(proxy);}catch{this.fail('MODEL_PROXY_CONFIG_INVALID');return;}
+    const pending=this.pending;this.pending=undefined;clearTimeout(pending.timer);
+    this.current={state:'ready'};pending.resolve(validated);
+  }
+  close(){this.stopped=true;this.fail('MODEL_PROXY_REFRESH_UNAVAILABLE');}
+}
 /** This DTO comes only from the native parent's private bootstrap, never a Worker or renderer. */
 export function validateModelProxy(value:unknown):ModelProxy {
   const fail=():never=>{throw Error('MODEL_PROXY_CONFIG_INVALID');};
@@ -46,9 +85,11 @@ export class ModelTransport {
   constructor(proxy:ModelProxy={}){
     this.proxy=validateModelProxy(proxy);
   }
-  agent(url:URL,signal?:AbortSignal):http.Agent{
-    const direct=bypassModelProxy(url,this.proxy.noProxy);
-    const proxyEnv=direct?{}:{HTTP_PROXY:this.proxy.httpProxy,HTTPS_PROXY:this.proxy.httpsProxy,NO_PROXY:''};
+  agent(url:URL,signal?:AbortSignal,proxy:ModelProxy=this.proxy):http.Agent{
+    // Each request owns its validated snapshot; replacing it never destroys older streams.
+    const snapshot=validateModelProxy(proxy);
+    const direct=bypassModelProxy(url,snapshot.noProxy);
+    const proxyEnv=direct?{}:{HTTP_PROXY:snapshot.httpProxy,HTTPS_PROXY:snapshot.httpsProxy,NO_PROXY:''};
     const options={keepAlive:false,proxyEnv,timeout:15_000};
     const agent=url.protocol==='https:'?new https.Agent(options):new http.Agent(options);
     // Node 24 does not register a CONNECT socket in agent.sockets until the

@@ -455,6 +455,7 @@ fn stop_frame(instance_id: &str) -> Zeroizing<Vec<u8>> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
+    ModelProxyRefreshRequested(String),
     ConnectionUpdatesReady,
     RuntimeUpdatesReady,
     AccountUpdatesReady,
@@ -476,6 +477,18 @@ fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
         return None;
     }
     match value.get("event")?.as_str()? {
+        "modelProxyRefreshRequested" => {
+            let fields = value.as_object()?;
+            if fields.len() != 5 {
+                return None;
+            }
+            let id = value.get("updateId")?.as_str()?;
+            (id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .then(|| Event::ModelProxyRefreshRequested(id.into()))
+        }
         "ready" if value.get("listening").and_then(|v| v.as_bool()) == Some(true) => {
             Some(Event::Ready)
         }
@@ -564,6 +577,46 @@ fn record_metrics(
     tick(&mut state);
 }
 
+/// Only native system/config discovery can populate this response. The child
+/// supplies a correlation ID, never a path, URL, command or environment override.
+fn model_proxy_frame(
+    instance: &str,
+    id: &str,
+    result: crate::config::Result<crate::model_proxy::ModelProxy>,
+) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply<'a> {
+        method: &'static str,
+        protocol: &'static str,
+        instance_id: &'a str,
+        command: &'static str,
+        update_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proxy: Option<crate::model_proxy::ModelProxy>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_code: Option<&'static str>,
+    }
+    let (proxy, error_code) = match result {
+        Ok(proxy) => (Some(proxy), None),
+        Err(error) => (None, Some(error.code)),
+    };
+    let reply = Reply {
+        method: "central/service",
+        protocol: PROTOCOL,
+        instance_id: instance,
+        command: "model-proxy/result",
+        update_id: id,
+        proxy,
+        error_code,
+    };
+    // Bound proxy fields fit without reallocating a secret-bearing buffer.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(64 * 1024));
+    serde_json::to_writer(&mut *bytes, &reply).expect("proxy response serializes");
+    bytes.push(b'\n');
+    bytes
+}
+
 fn actor(state: Shared, commands: mpsc::Receiver<Command>) {
     while let Ok(command) = commands.recv() {
         match command {
@@ -629,6 +682,8 @@ fn supervise(
     let mut forcing: Option<Instant> = None;
     let mut failure: Option<&'static str> = None;
     let mut shutdown = false;
+    let mut proxy_lookup: Option<mpsc::Receiver<Zeroizing<Vec<u8>>>> = None;
+    let mut proxy_reply: Option<Zeroizing<Vec<u8>>> = None;
     let mut account_update: Option<(String, Instant, mpsc::Sender<Result<(), &'static str>>)> =
         None;
     loop {
@@ -670,6 +725,23 @@ fn supervise(
             Ok(events) => {
                 for event in events {
                     match event {
+                        Event::ModelProxyRefreshRequested(id)
+                            if failure.is_none()
+                                && stopping.is_none()
+                                && forcing.is_none()
+                                && proxy_lookup.is_none()
+                                && proxy_reply.is_none() =>
+                        {
+                            // Resolving scutil/registry must not block lifecycle polling or shutdown.
+                            // One lookup per owned generation bounds concurrent native work.
+                            let (send, receive) = mpsc::sync_channel(1);
+                            let owned_instance = instance.to_owned();
+                            thread::spawn(move || {
+                                let result = crate::model_proxy::resolve();
+                                let _ = send.send(model_proxy_frame(&owned_instance, &id, result));
+                            });
+                            proxy_lookup = Some(receive);
+                        }
                         Event::RuntimeUpdatesReady if ready => {
                             update(state, generation, |s| s.runtime_updates_supported = true);
                         }
@@ -759,6 +831,27 @@ fn supervise(
             }
             Err(code) => {
                 failure.get_or_insert(code);
+            }
+        }
+        if let Some(receive) = &proxy_lookup {
+            match receive.try_recv() {
+                Ok(frame) => {
+                    proxy_reply = Some(frame);
+                    proxy_lookup = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    proxy_lookup = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stopping.is_some() || forcing.is_some() || failure.is_some() {
+            proxy_reply = None;
+        } else if let Some(frame) = &proxy_reply {
+            // macOS may still be writing another control frame. Retry only this
+            // configuration reply, never a model task, after the pipe drains.
+            if child.send_account(frame.clone()).is_ok() {
+                proxy_reply = None;
             }
         }
         if !ready && stopping.is_none() && Instant::now() >= start_deadline {
@@ -1549,6 +1642,44 @@ mod tests {
     }
 
     #[test]
+    fn proxy_refresh_accepts_only_current_instance_and_correlation_id() {
+        let mut frame = serde_json::json!({"method":"central/service","protocol":PROTOCOL,
+            "instanceId":"current","event":"modelProxyRefreshRequested","updateId":"a".repeat(32)});
+        let parse = |v: &serde_json::Value, instance: &str| {
+            control_event(&serde_json::to_vec(v).unwrap(), instance)
+        };
+        assert_eq!(
+            parse(&frame, "current"),
+            Some(Event::ModelProxyRefreshRequested("a".repeat(32)))
+        );
+        assert_eq!(parse(&frame, "old"), None);
+        for id in ["short".to_owned(), "A".repeat(32), "g".repeat(32)] {
+            frame["updateId"] = serde_json::json!(id);
+            assert_eq!(parse(&frame, "current"), None);
+        }
+        frame["updateId"] = serde_json::json!("a".repeat(32));
+        frame["path"] = serde_json::json!("must-not-read");
+        assert_eq!(parse(&frame, "current"), None);
+        let success = model_proxy_frame(
+            "current",
+            &"a".repeat(32),
+            Ok(crate::model_proxy::ModelProxy::default()),
+        );
+        let success: serde_json::Value = serde_json::from_slice(&success).unwrap();
+        assert_eq!(success["command"], "model-proxy/result");
+        assert_eq!(success["proxy"], serde_json::json!({}));
+        assert!(success.get("errorCode").is_none());
+        let failure = model_proxy_frame(
+            "current",
+            &"b".repeat(32),
+            Err(crate::config::failure("MODEL_PROXY_SYSTEM_UNAVAILABLE")),
+        );
+        let failure: serde_json::Value = serde_json::from_slice(&failure).unwrap();
+        assert_eq!(failure["errorCode"], "MODEL_PROXY_SYSTEM_UNAVAILABLE");
+        assert!(failure.get("proxy").is_none());
+    }
+
+    #[test]
     fn bootstrap_is_one_json_frame_and_stop_has_no_secret() {
         let frame = bootstrap_frame(
             "0123456789abcdef0123456789abcdef",
@@ -1616,6 +1747,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     emit('accountUpdatesReady');
     emit('runtimeUpdatesReady');
     metric(1,2); metric(1,99); metric(2,3); metric(3,99,'stale-instance');
+    process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event:'modelProxyRefreshRequested',updateId:'a'.repeat(32)})+'\n');
+  } else if(message.command==='model-proxy/result') {
+    if(message.updateId!=='a'.repeat(32)||message.instanceId!==bootstrap.instanceId||Object.hasOwn(message,'proxy')===Object.hasOwn(message,'errorCode'))process.exit(17);
+    metric(3,4); // The native read-only lookup completed through the real private pipe.
   } else if(message.command==='account/update') {
     process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event:'accountUpdated',updateId:message.updateId})+'\n');
   } else if(['stop/idle','update/verify','update/accept'].includes(message.command)) {
@@ -1677,9 +1812,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         };
         let first = service.start(spec("normal")).unwrap();
         let running = wait(&|s| {
-            s.state == State::Running && s.metrics.as_ref().is_some_and(|m| m.sequence == 2)
+            s.state == State::Running && s.metrics.as_ref().is_some_and(|m| m.sequence == 3)
         });
-        assert_eq!(running.metrics.as_ref().unwrap().online_devices, 3);
+        assert_eq!(running.metrics.as_ref().unwrap().online_devices, 4);
         assert!(running.account_updates_supported);
         assert!(running.runtime_updates_supported);
         service.verify_runtime(false).unwrap();

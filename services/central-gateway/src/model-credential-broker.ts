@@ -9,7 +9,7 @@ import {createModelPipeTls, MODEL_PIPE_SERVER_NAME} from "./model-pipe-tls.js";
 import {readWindowsPrivateJson, WindowsPrivateJsonError} from "./windows-private-json.js";
 import {catalogVersion, fetchModelCatalog} from "./model-catalog.js";
 import {ModelTransportError} from './model-transport-error.js';
-import {ModelTransport, type ModelProxy} from './model-proxy.js';
+import {ModelTransport, modelProxyErrorCodes, type ModelProxy} from './model-proxy.js';
 import {imageRoute, validateImageRequest, sanitizeImageResponse, imageProviderError} from './image-generation.js';
 
 type Provider = {id:string;kind:"chatgpt"|"api-key";credentialFile:string;baseUrl?:string};
@@ -21,6 +21,9 @@ export type ModelPipeLease = ModelCredentialLease & {forwardPort:number;serverNa
 export type ModelCredentialBrokerOptions = {
   configFile:string;
   proxy?:ModelProxy;
+  /** Refresh through the owned native controller, never a Worker-selected configuration. */
+  refreshProxy?:()=>Promise<ModelProxy>;
+  proxyStatus?:()=>{state:'checking'|'ready'|'unavailable';code?:string};
   /** Native parent bootstrap only; decrypted secrets remain in central memory. */
   memorySource?:{readConfig:()=>unknown;readCredential:(reference:string)=>unknown};
   /** Every directory writable by a Worker; also enforced on config reloads and missing files. */
@@ -158,6 +161,22 @@ export class ModelCredentialBroker {
     broker.address=`http://127.0.0.1:${address.port}`;return broker;
   }
   get url(){return this.address;}
+  get networkStatus(){return this.options.proxyStatus?.();}
+  private async modelAgent(url:URL,signal:AbortSignal):Promise<http.Agent>{
+    if(!this.options.refreshProxy)return this.transport.agent(url,signal);
+    // A cancelled waiter must not cancel the lookup shared by other users.
+    const proxy=await new Promise<ModelProxy>((resolve,reject)=>{
+      const cancelled=()=>reject(new SafeError(signal.reason?.name==='TimeoutError'?'MODEL_REQUEST_TIMEOUT':'MODEL_REQUEST_CANCELLED'));
+      if(signal.aborted){cancelled();return;}
+      signal.addEventListener('abort',cancelled,{once:true});
+      Promise.resolve().then(()=>this.options.refreshProxy!()).then(resolve,error=>reject(new SafeError(
+        error instanceof Error&&modelProxyErrorCodes.has(error.message)?error.message:'MODEL_PROXY_REFRESH_UNAVAILABLE'
+      ))).finally(()=>signal.removeEventListener('abort',cancelled));
+    });
+    if(signal.aborted)throw new SafeError(signal.reason?.name==='TimeoutError'?'MODEL_REQUEST_TIMEOUT':'MODEL_REQUEST_CANCELLED');
+    if(this.closed)throw new SafeError('MODEL_BROKER_CLOSED');
+    return this.transport.agent(url,signal,proxy);
+  }
   imageGenerationAvailable(userId:string):boolean {
     try{return !this.closed&&this.binding(this.readConfig(),userId).provider.kind==='chatgpt'&&this.status(userId).status==='ready';}catch{return false;}
   }
@@ -307,8 +326,9 @@ export class ModelCredentialBroker {
     const {provider}=this.binding(this.readConfig(),userId),credential=this.credential(provider);
     if(provider.kind!=='chatgpt')throw Error('MODEL_CATALOG_UNSUPPORTED');
     const url=this.endpoint(provider);url.pathname=url.pathname.replace(/\/responses$/,'/models');url.searchParams.set('client_version',version);
-    const signal=AbortSignal.timeout(4500);
-    const body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},signal,this.transport.agent(url,signal));
+    const signal=AbortSignal.timeout(9500);
+    const agent=await this.modelAgent(url,signal);
+    const body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},signal,agent);
     const models=JSON.parse(body.toString('utf8')).models as Array<{slug:string;visibility:string}>;
     return models.filter(model=>model.visibility==='list').map(model=>model.slug);
   }
@@ -357,12 +377,12 @@ export class ModelCredentialBroker {
         if(request.headers['transfer-encoding']||Number(request.headers['content-length']??0)!==0)return fail("MODEL_REQUEST_INVALID",400);
         if(this.requests>=this.concurrent||(this.perUser.get(lease.userId)??0)>=this.userConcurrent)return fail("MODEL_BROKER_BUSY",429);
         controller=new AbortController();lease.controllers.add(controller);this.requests++;this.perUser.set(lease.userId,(this.perUser.get(lease.userId)??0)+1);admitted=true;
-        timer=setTimeout(()=>controller?.abort(new DOMException('Model deadline','TimeoutError')),Math.min(this.timeout,4500));timer.unref();
+        timer=setTimeout(()=>controller?.abort(new DOMException('Model deadline','TimeoutError')),Math.min(this.timeout,9500));timer.unref();
         response.once('close',()=>controller?.abort());
         url.pathname=url.pathname.replace(/\/responses$/,'/models');url.searchParams.set('client_version',version);
         let body:Buffer;
-        try{body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},controller.signal,this.transport.agent(url,controller.signal));}
-        catch(error){return fail(error instanceof ModelTransportError?error.code:'MODEL_CATALOG_UNAVAILABLE');}
+        try{const agent=await this.modelAgent(url,controller.signal);body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},controller.signal,agent);}
+        catch(error){if(error instanceof SafeError)throw error;return fail(error instanceof ModelTransportError?error.code:'MODEL_CATALOG_UNAVAILABLE');}
         this.emit('model.catalog',lease.userId,'succeeded');
         response.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});response.end(body);return;
       }
@@ -405,6 +425,7 @@ export class ModelCredentialBroker {
       for(const name of ["session_id","conversation_id"]){const value=request.headers[name];headers[name]=this.sessionScope(lease.userId,bounded(value,2048)?value:"default");}
       if(image){const turn=request.headers['x-codex-image-turn-id'];if(bounded(turn,256))headers['x-codex-image-turn-id']=this.sessionScope(lease.userId,turn);}
       if(provider.kind==="chatgpt"){headers["chatgpt-account-id"]=credential.accountId!;headers.originator="codex_cli_rs";}
+      const agent=await this.modelAgent(url,controller.signal);
       await new Promise<void>((resolvePromise,rejectPromise)=>{
         const signal=controller!.signal;
         let settled=false,terminalDelivered=false,upstream:http.ClientRequest|undefined,incomingResponse:IncomingMessage|undefined,sseFilter:SafeSse|undefined;
@@ -424,7 +445,7 @@ export class ModelCredentialBroker {
         };
         signal.addEventListener("abort",cancel,{once:true});response.once("close",cancel);
         if(signal.aborted||response.destroyed){cancel();return;}
-        upstream=(url.protocol==="https:"?https:http).request(url,{method:"POST",headers,signal,agent:this.transport.agent(url,signal)},incoming=>{
+        upstream=(url.protocol==="https:"?https:http).request(url,{method:"POST",headers,signal,agent},incoming=>{
           incomingResponse=incoming;
           const status=incoming.statusCode??502;
           const encoding=String(incoming.headers["content-encoding"]??"identity").trim().toLowerCase();

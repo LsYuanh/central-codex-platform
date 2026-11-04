@@ -557,7 +557,7 @@ if(deviceCertificates)auth!.setCertificates(deviceCertificates);
 // Default token mode uses server-authenticated TLS only. Legacy mTLS is explicit;
 // an inherited CA path cannot silently enable it or downgrade a client.
 const tlsOptions = auth ? {cert:nativeService?.tls.cert??readFileSync(process.env.PLATFORM_TLS_CERT ?? ""),key:nativeService?.tls.key??readFileSync(process.env.PLATFORM_TLS_KEY ?? ""),minVersion:"TLSv1.2" as const,...(deviceCertificates?{ca:deviceCertificates.caPem,requestCert:true,rejectUnauthorized:false,secureOptions:cryptoConstants.SSL_OP_NO_TICKET}: {})} : undefined;
-const modelBroker=isolation||windowsWorker?await ModelCredentialBroker.start({configFile:resolve(process.env.PLATFORM_MODEL_BINDINGS!),...(nativeService&&auth?{memorySource:nativeService.modelSource(auth),proxy:nativeService.modelProxy}:{}),forbiddenRoots:[workerRoot],onRevoke:userId=>workers.stopUser(userId),onImageFailure:(userId,turnId,code)=>{for(const [threadId,owner]of threadOwnerById)if(owner===userId)outputs.noteGenerationFailure(threadId,turnId,code);},audit:event=>{audit(event.action,event.status,{userId:event.userId,errorCode:event.errorCode});if(auditFailed)throw Error('AUDIT_STORAGE_UNAVAILABLE');}}):undefined;
+const modelBroker=isolation||windowsWorker?await ModelCredentialBroker.start({configFile:resolve(process.env.PLATFORM_MODEL_BINDINGS!),...(nativeService&&auth?{memorySource:nativeService.modelSource(auth),proxy:nativeService.modelProxy,refreshProxy:()=>nativeService.refreshModelProxy(),proxyStatus:()=>nativeService.modelProxyStatus()}:{}),forbiddenRoots:[workerRoot],onRevoke:userId=>workers.stopUser(userId),onImageFailure:(userId,turnId,code)=>{for(const [threadId,owner]of threadOwnerById)if(owner===userId)outputs.noteGenerationFailure(threadId,turnId,code);},audit:event=>{audit(event.action,event.status,{userId:event.userId,errorCode:event.errorCode});if(auditFailed)throw Error('AUDIT_STORAGE_UNAVAILABLE');}}):undefined;
 const skills = new SkillStore(resolve(dirname(stateFile), "personal-skills.json"));
 const skillUsers = new Set<string>();
 const imageUsers = new Set<string>();
@@ -1158,7 +1158,7 @@ const httpHandler = async (request: IncomingMessage, response: ServerResponse) =
     catch{writeJson(response,404,{ok:false,error:"NOT_FOUND"});}return;
   }
   if(url.pathname==='/model-access'&&auth&&modelBroker&&request.method==='GET'){
-    try{const principal=auth.bearer(request.headers.authorization);writeJson(response,200,{ok:true,modelAccess:modelBroker.status(principal.userId)});}
+    try{const principal=auth.bearer(request.headers.authorization);writeJson(response,200,{ok:true,modelAccess:modelBroker.status(principal.userId),modelNetwork:modelBroker.networkStatus});}
     catch{writeJson(response,401,{ok:false,error:'AUTH_REQUIRED'});}return;
   }
   response.writeHead(404);
