@@ -853,6 +853,8 @@ a {
 
 .conversation-surface {
   --composer-height: 136px;
+  --composer-width: calc(100% - 80px);
+  --composer-max-width: 736px;
   --approval-height: 0px;
   position: relative;
   display: flex;
@@ -1076,8 +1078,8 @@ a {
   flex-direction: column;
   min-height: 0;
   max-height: 50%;
-  width: calc(100% - 80px);
-  max-width: 736px;
+  width: var(--composer-width, calc(100% - 80px));
+  max-width: var(--composer-max-width, 736px);
   padding: 0 0 var(--composer-bottom-gap);
   background: linear-gradient(to top, var(--canvas) var(--composer-bottom-gap), transparent var(--composer-bottom-gap));
   margin: 0 auto;
@@ -2963,8 +2965,8 @@ button.composer-remove-button { display: grid; place-items: center; flex: none; 
   .message-list {
     padding: 20px max(20px,calc((100% - 736px)/2));
   }
+  .conversation-surface { --composer-width: calc(100% - 40px); }
   .composer {
-    width: calc(100% - 40px);
     --composer-bottom-gap: 16px;
   }
   .conversation-error-region {
@@ -2976,8 +2978,8 @@ button.composer-remove-button { display: grid; place-items: center; flex: none; 
   .message-list {
     padding: 20px 16px;
   }
+  .conversation-surface { --composer-width: calc(100% - 32px); }
   .composer {
-    width: calc(100% - 32px);
     --composer-bottom-gap: 12px;
   }
   .conversation-empty-state h1 {
@@ -3195,17 +3197,78 @@ button.result-image-button { display:block; max-width:100%; padding:0; backgroun
 .goal-objective { flex:1; min-width:80px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .goal-summary small { color:var(--ink-muted); }
 .goal-editor { display:grid; gap:10px; padding:10px 0; max-height:40vh; overflow:auto; }
-.goal-editor label,.question-custom { display:grid; gap:6px; font-size:12px; }
-.goal-editor textarea,.goal-editor input,.question-custom input { width:100%; min-width:0; box-sizing:border-box; color:var(--ink); background:var(--canvas); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; }
+.goal-editor label { display:grid; gap:6px; font-size:12px; }
+.goal-editor textarea,.goal-editor input { width:100%; min-width:0; box-sizing:border-box; color:var(--ink); background:var(--canvas); border:1px solid var(--line); border-radius:6px; padding:8px; font:inherit; }
 .goal-editor p { margin:0; font-size:12px; color:var(--ink-muted); }
 .task-control-error { color:var(--danger); font-size:12px; overflow-wrap:anywhere; }
-.user-input-questions { display:grid; gap:12px; max-height:45vh; overflow:auto; }
-.user-input-questions fieldset { border:0; padding:0; margin:0; min-width:0; display:grid; gap:8px; }
-.user-input-questions legend { font-size:14px; line-height:1.5; margin-bottom:8px; }
-.question-option { display:flex; gap:8px; align-items:flex-start; border:1px solid var(--line); border-radius:6px; padding:8px; cursor:pointer; }
-.question-option:has(input:checked) { background:var(--hover); }
-.question-option input { width:auto; margin-top:3px; }
-.question-option small { display:block; color:var(--ink-muted); margin-top:4px; }
+.user-input-questions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  width: var(--composer-width);
+  max-width: var(--composer-max-width);
+  max-height: 45%;
+  min-height: 0;
+  margin: 0 auto 8px;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--composer-border);
+  border-radius: 20px;
+  background: var(--surface-raised);
+}
+.question-header, .question-footer, .question-actions, .question-custom { display: flex; align-items: center; }
+.question-header, .question-footer { flex: none; padding: 0 6px; gap: 8px; }
+.question-header { color: var(--ink-muted); font-size: 12px; }
+.question-header h2 { margin: 0; font-size: 13px; font-weight: 500; }
+.user-input-questions .ui-icon { width: 15px; height: 15px; flex: none; }
+.question-toggle, .question-option { border: 0; background: transparent; color: var(--ink); }
+.question-toggle { display: grid; place-items: center; min-width: var(--control-compact); min-height: var(--control-compact); margin-left: auto; padding: 0; color: var(--ink-muted); }
+.question-body { min-height: 40px; overflow: auto; overscroll-behavior: contain; padding: 2px 2px 4px; }
+.question-body h3 { margin: 4px 6px 8px; font-size: 14px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.question-options { display: grid; gap: 2px; }
+.question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  text-align: left;
+  font-size: 13px;
+  line-height: 20px;
+}
+.question-toggle:hover:not(:disabled), .question-option:is(:hover,:focus-visible):not(:disabled), .question-skip:hover:not(:disabled) { background: var(--hover); }
+.question-option:focus-visible { outline-offset: -2px; }
+.question-option:disabled { background: transparent; color: var(--disabled-ink); }
+.question-option-number {
+  flex: none;
+  min-width: 20px;
+  padding: 0 3px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+.question-option-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.question-option-copy small { display: block; color: var(--ink-muted); font-size: 12px; line-height: 17px; }
+.question-option > .ui-icon { margin-top: 2px; color: var(--ink-muted); opacity: 0; }
+.question-option:is(:hover,:focus-visible) > .ui-icon { opacity: 1; }
+.question-footer { flex-wrap: wrap; margin-top: 4px; }
+.question-custom { flex: 1 1 170px; min-width: 0; gap: 8px; color: var(--ink-muted); }
+.question-custom input { width: 100%; min-height: 32px; padding: 4px; border: 0; border-radius: 5px; background: transparent; color: var(--ink); font-size: 13px; }
+.question-actions { gap: 6px; margin-left: auto; }
+.question-actions button { min-height: var(--control-compact); padding: 4px 9px; border-radius: 999px; font-size: 12px; line-height: 18px; }
+.question-skip { background: transparent; color: var(--ink); border-color: var(--line); }
+.question-send:disabled { background: var(--disabled); color: var(--disabled-ink); }
+.question-error { margin: 6px; color: var(--danger); font-size: 13px; }
+@media (pointer: coarse) {
+  .user-input-questions { --control-compact: 44px; }
+  .question-option, .question-custom input { min-height: 44px; }
+}
 .turn-process-plan { border-left:2px solid var(--line); }
 @media (pointer:coarse) { .goal-panel button,.plan-mode-notice button,.collaboration-picker select { min-height:44px; } }
 

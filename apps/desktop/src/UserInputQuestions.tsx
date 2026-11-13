@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { t, useLocale } from "./i18n";
+import { UiIcon } from "./UiIcon";
 
 interface Question { id: string; header?: string; question: string; options?: {label:string;description?:string}[]; isSecret?: boolean }
 export function inputQuestions(params: unknown): Question[] | undefined {
@@ -16,24 +17,71 @@ export function inputQuestions(params: unknown): Question[] | undefined {
 }
 export function UserInputQuestions({params, disabled, submit}: {params:unknown;disabled:boolean;submit:(response:unknown)=>void}) {
   useLocale();
-  const prefix = useId(), questions = inputQuestions(params);
-  const [answers,setAnswers] = useState<Record<string,string>>({});
-  if (!questions) return <div role="alert">{t("问题格式不兼容，请停止本轮后重试。")}</div>;
-  return <form className="user-input-questions" onSubmit={event=>{
-    event.preventDefault();
-    submit({answers:Object.fromEntries(questions.map(q=>[q.id,{answers:answers[q.id]?.trim() ? [answers[q.id].trim()] : []}]))});
-  }}>
-    {questions.map(q=><fieldset key={q.id} disabled={disabled}>
-      <legend>{q.question}</legend>
-      {q.options?.map((option,index)=><label className="question-option" key={index}>
-        <input type="radio" name={`${prefix}-${q.id}`} checked={answers[q.id]===option.label} onChange={()=>setAnswers(a=>({...a,[q.id]:option.label}))}/>
-        <span>{option.label}{option.description&&<small>{option.description}</small>}</span>
-      </label>)}
-      <label className="question-custom">{t("补充回答")}
-        <input type={q.isSecret ? "password" : "text"} autoComplete="off" value={answers[q.id]??""} onChange={event=>setAnswers(a=>({...a,[q.id]:event.target.value}))}/>
-      </label>
-    </fieldset>)}
-    <div className="button-row"><button type="submit" disabled={disabled}>{t("提交回答")}</button>
-      <button type="button" className="button-secondary" disabled={disabled} onClick={()=>submit({answers:{}})}>{t("跳过问题")}</button></div>
-  </form>;
+  const titleId = useId(), promptId = useId();
+  const [answers, setAnswers] = useState<(string | null)[]>([]);
+  const [draft, setDraft] = useState("");
+  const [collapsed, setCollapsed] = useState(false);
+  const questionPrompt = useRef<HTMLHeadingElement>(null);
+  const cardToggle = useRef<HTMLButtonElement>(null);
+  const focusAfterChange = useRef(false);
+  const questions = inputQuestions(params);
+  const question = questions?.[answers.length];
+
+  useLayoutEffect(() => {
+    if (!focusAfterChange.current) return;
+    focusAfterChange.current = false;
+    (collapsed ? cardToggle.current : questionPrompt.current ?? cardToggle.current)?.focus();
+  }, [collapsed, question?.id]);
+
+  function answer(value: string | null) {
+    if (disabled || !questions || !question) return;
+    const next = [...answers, value];
+    if (next.length < questions.length) {
+      focusAfterChange.current = true;
+      setDraft("");
+      setAnswers(next);
+      return;
+    }
+    // One request expects a single reply for the whole batch of questions.
+    const result = next.every(value => value === null) ? {} : Object.fromEntries(questions.map((row, index) => {
+      const value = next[index];
+      return [row.id, { answers: value === null ? [] : [value] }];
+    }));
+    submit({ answers: result });
+  }
+
+  const customLabel = t("或自行撰写回复");
+  const toggleLabel = collapsed ? t("展开问题") : t("收起问题");
+  return <section className="user-input-questions" aria-labelledby={titleId}>
+    <header className="question-header">
+      <UiIcon name="question" />
+      <h2 id={titleId}>{t("问题")}</h2>
+      {questions && questions.length > 1 && <span aria-label={t("第 {{p0}} 题，共 {{p1}} 题", { p0: answers.length + 1, p1: questions.length })}>{answers.length + 1}/{questions.length}</span>}
+      <button ref={cardToggle} className="question-toggle" type="button" aria-expanded={!collapsed} aria-label={toggleLabel} title={toggleLabel} onClick={() => {
+        focusAfterChange.current = true;
+        setCollapsed(!collapsed);
+      }}><UiIcon name={collapsed ? "chevronDown" : "close"} /></button>
+    </header>
+    {!collapsed && (question ? <>
+      <div className="question-body" key={question.id}>
+        <h3 id={promptId} ref={questionPrompt} tabIndex={-1}>{question.question}</h3>
+        {Boolean(question.options?.length) && <div className="question-options" role="group" aria-labelledby={promptId}>
+          {question.options?.map((option, index) => <button className="question-option" key={index} type="button" disabled={disabled} onClick={() => answer(option.label)}>
+            <span className="question-option-number" aria-hidden="true">{index + 1}</span>
+            <span className="question-option-copy">{option.label}{typeof option.description === "string" && option.description && <small>{option.description}</small>}</span>
+            <UiIcon name="arrowRight" />
+          </button>)}
+        </div>}
+      </div>
+      <div className="question-footer">
+        <label className="question-custom"><UiIcon name="edit" />
+          <input key={question.id} aria-label={customLabel} placeholder={customLabel} type={question.isSecret ? "password" : "text"} autoComplete="off" disabled={disabled} value={draft} onChange={event => setDraft(event.target.value)} />
+        </label>
+        <div className="question-actions">
+          <button className="question-skip" type="button" disabled={disabled} onClick={() => answer(null)}>{t("跳过")}</button>
+          <button className="question-send" type="button" disabled={disabled || !draft.trim()} onClick={() => answer(draft.trim())}>{t("发送")}</button>
+        </div>
+      </div>
+    </> : <p className="question-error" role="alert">{t("问题格式不兼容，请停止本轮后重试。")}</p>)}
+  </section>;
 }

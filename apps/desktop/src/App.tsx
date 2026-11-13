@@ -790,7 +790,7 @@ export default function App() {
         const { kind } = event.approval;
         setApprovals((current) => [...current.filter((item) => item.id !== event.approval.id), event.approval]);
         setApprovalResponse(kind === "user-input" ? '{"answers":{}}' : '{"decision":"accept"}');
-        if (eventThreadId) updateThreadMessages(eventThreadId, (current) => [...current, { id: crypto.randomUUID(), role: "system", content: t("App Server 请求审批或用户输入"), uiMessage: uiMessage("App Server 请求审批或用户输入") }]);
+        if (eventThreadId && kind !== "user-input") updateThreadMessages(eventThreadId, (current) => [...current, { id: crypto.randomUUID(), role: "system", content: t("App Server 请求审批或用户输入"), uiMessage: uiMessage("App Server 请求审批或用户输入") }]);
         if (eventThreadId && eventThreadId !== threadIdRef.current) {
           setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, message: uiMessage("后台对话需要你的确认") }].slice(-3));
         }
@@ -1199,11 +1199,14 @@ export default function App() {
     const composerElement = composerRef.current;
     const messagesElement = messageListRef.current;
     if (!surface || !composerElement || !messagesElement) return;
-    const approvalElement = surface.querySelector<HTMLElement>(".approval-card");
+    const approvalElement = surface.querySelector<HTMLElement>(".approval-card, .user-input-questions");
     let frame = 0;
     const measure = () => {
       surface.style.setProperty("--composer-height", `${composerElement.getBoundingClientRect().height}px`);
-      surface.style.setProperty("--approval-height", `${approvalElement ? approvalElement.getBoundingClientRect().height + 16 : 0}px`);
+      if (approvalElement) {
+        const { marginTop, marginBottom } = getComputedStyle(approvalElement);
+        surface.style.setProperty("--approval-height", `${approvalElement.getBoundingClientRect().height + parseFloat(marginTop) + parseFloat(marginBottom)}px`);
+      } else surface.style.setProperty("--approval-height", "0px");
       window.cancelAnimationFrame(frame);
       if (followMessagesRef.current) frame = window.requestAnimationFrame(() => {
         messagesElement.scrollTo({ top: messagesElement.scrollHeight, behavior: "auto" });
@@ -1215,7 +1218,7 @@ export default function App() {
     if (approvalElement) observer.observe(approvalElement);
     measure();
     return () => { observer.disconnect(); window.cancelAnimationFrame(frame); };
-  }, [activePage, Boolean(approval)]);
+  }, [activePage, approval?.id]);
 
   useEffect(() => {
     const element = messageListRef.current;
@@ -1755,11 +1758,12 @@ export default function App() {
                 element?.focus({ preventScroll: true });
               }}><UiIcon name="arrowDown" /></button>}
 
-              {approval && (
+              {approval?.kind === "user-input" ? (
+                <UserInputQuestions key={String(approval.id)} params={approval.params} disabled={appState !== "online"} submit={sendApprovalResponse} />
+              ) : approval && (
                 <div className="approval-card" role="alert" aria-live="assertive">
-                  <div className="approval-heading"><span className="approval-icon">!</span><div><strong>{t("需要你的确认")}</strong><p>{approval.kind === "user-input" ? t("Codex 需要补充输入") : t("Codex 请求执行一项操作")}</p>{approval.kind!=="user-input"&&<><code className="approval-method">{approval.method}</code>{approval.method === "device/fileChange/requestApproval" && <p>{t("仅批准本次客户端补丁；Local Agent 将在执行前重新核对文件版本。目标设备、工作区及完整补丁如下。")}</p>}<pre>{JSON.stringify(approval.params, null, 2)}</pre></>}</div></div>
-                  {approval.kind === "user-input" ? <UserInputQuestions key={String(approval.id)} params={approval.params} disabled={appState!=="online"} submit={sendApprovalResponse}/> :
-                  approval.kind === "approval" ? (
+                  <div className="approval-heading"><span className="approval-icon">!</span><div><strong>{t("需要你的确认")}</strong><p>{t("Codex 请求执行一项操作")}</p><code className="approval-method">{approval.method}</code>{approval.method === "device/fileChange/requestApproval" && <p>{t("仅批准本次客户端补丁；Local Agent 将在执行前重新核对文件版本。目标设备、工作区及完整补丁如下。")}</p>}<pre>{JSON.stringify(approval.params, null, 2)}</pre></div></div>
+                  {approval.kind === "approval" ? (
                     <div className="button-row"><button onClick={() => decideApproval("accept")}>{t("允许一次")}</button>{!approval.method.startsWith("device/") && <button className="button-secondary" onClick={() => decideApproval("acceptForSession")}>{t("本会话允许")}</button>}<button className="button-secondary" onClick={() => decideApproval("decline")}>{t("拒绝")}</button><button className="button-quiet" onClick={() => decideApproval("cancel")}>{t("取消")}</button></div>
                   ) : (
                     <div className="custom-response"><p>{t("该请求需要自定义 JSON 响应。")}</p><textarea value={approvalResponse} onChange={(event) => setApprovalResponse(event.target.value)} rows={4} /><button onClick={sendCustomApprovalResponse}>{t("发送 JSON 响应")}</button></div>

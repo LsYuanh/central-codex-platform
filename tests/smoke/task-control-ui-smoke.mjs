@@ -13,9 +13,15 @@ await mkdir('target',{recursive:true});const output=await mkdtemp(resolve('targe
 let capabilities={planMode:true,goals:true,deviceApproval:true},permissionMode="auto",permissionError=false;
 let delayGoalRead=false;
 let sequence=0,goal=null,goalError=false,threadExists=false,selectedMode='default',turn=0,pendingQuestion;
-const calls=[],unexpected=[],threads=[],sockets=[];
+const calls=[],unexpected=[],threads=[],sockets=[],questionReplies=[];
+const questionReplyWaiters=new Map();
+const waitForQuestionReply=id=>new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(new Error(`Missing response to ${id}`)),5000);
+  questionReplyWaiters.set(id,result=>{clearTimeout(timer);resolve(result);});
+});
 const gateway=new WebSocketServer({host:'127.0.0.1',port:0});await new Promise(r=>gateway.once('listening',r));
 const emit=(socket,name,data)=>socket.send(JSON.stringify({type:'event',name,eventType:'codex.notification',data,sequence:++sequence}));
+const ask=(socket,requestId,questions)=>socket.send(JSON.stringify({type:'approval.request',requestId,method:'item/tool/requestUserInput',kind:'user-input',data:{threadId:'qa-thread',questions}}));
 const finish=(socket,id,plan)=>{
   const item={id:`answer-${id}`,type:plan?'plan':'agentMessage',text:plan?'## 实施计划\n\n1. 读取客户端文件\n2. 修改并验证':'Implementation complete.',phase:'final_answer'};
   emit(socket,'item/completed',{threadId:'qa-thread',turnId:id,item});
@@ -24,7 +30,14 @@ const finish=(socket,id,plan)=>{
 };
 gateway.on('connection',socket=>{sockets.push(socket);socket.on('message',raw=>{
   const q=JSON.parse(String(raw));
-  if(q.type==='approval.response'){assert.deepEqual(q.result??q.response,{answers:{scope:{answers:['仅当前项目']}}});finish(socket,pendingQuestion,true);return;}
+  if(q.type==='approval.response'){
+    const result=q.result??q.response;
+    questionReplies.push({id:q.requestId,result});
+    questionReplyWaiters.get(q.requestId)?.(result);
+    questionReplyWaiters.delete(q.requestId);
+    if(q.requestId==='question-1')finish(socket,pendingQuestion,true);
+    return;
+  }
   if(q.type!=='request')return;
   calls.push(q);let data={},error;
   switch(q.operation){
@@ -38,7 +51,7 @@ gateway.on('connection',socket=>{sockets.push(socket);socket.on('message',raw=>{
       assert.equal(q.payload.collaborationMode.settings.developer_instructions,null);
       selectedMode=q.payload.collaborationMode.mode;const id=`turn-${++turn}`;data={turn:{id},submission:{status:'sent',turnId:id}};
       setTimeout(()=>{emit(socket,'turn/started',{threadId:'qa-thread',turn:{id,status:'inProgress'}});
-        if(selectedMode==='plan'){pendingQuestion=id;socket.send(JSON.stringify({type:'approval.request',requestId:'question-1',method:'item/tool/requestUserInput',kind:'user-input',data:{threadId:'qa-thread',questions:[{id:'scope',question:'本次修改范围？',options:[{label:'仅当前项目',description:'保留其他项目'},{label:'全部项目',description:'范围更广'}]}]}}));}
+        if(selectedMode==='plan'){pendingQuestion=id;ask(socket,'question-1',[{id:'scope',question:'本次修改范围？',options:[{label:'仅当前项目',description:'保留其他项目'},{label:'全部项目',description:'范围更广'}]}]);}
         else finish(socket,id,false);
       },30);break;
     }
@@ -93,16 +106,68 @@ try{
   await page.getByRole('menuitemcheckbox',{name:/计划模式/}).click();
   await page.locator('[contenteditable="true"]').fill('先规划改动');
   await page.locator('[contenteditable="true"]').press('Enter');
-  await page.getByText('本次修改范围？',{exact:true}).waitFor();
+  const questionCard=page.getByRole('region',{name:'问题',exact:true});
+  await questionCard.getByRole('heading',{name:'本次修改范围？'}).waitFor();
   assert.equal(await page.getByText('发送 JSON 响应',{exact:true}).count(),0);
-  await page.getByLabel('仅当前项目保留其他项目').check();
-  await page.getByRole('button',{name:'提交回答',exact:true}).click();
+  assert.equal(await page.getByText('App Server 请求审批或用户输入',{exact:true}).count(),0);
+  assert.equal(await page.locator('.approval-card').count(),0);
+  assert.equal(await questionCard.getByRole('button',{name:'发送',exact:true}).isEnabled(),false);
+  await questionCard.getByRole('button',{name:/^仅当前项目/}).click();
   await page.getByRole('button',{name:'开始实施',exact:true}).waitFor();
+  assert.deepEqual(questionReplies,[{id:'question-1',result:{answers:{scope:{answers:['仅当前项目']}}}}]);
   assert(await page.getByRole('heading',{name:'实施计划',exact:true}).isVisible());
   await page.waitForFunction(()=>!document.querySelector('.implement-plan-button')?.disabled);
   await page.screenshot({animations:'disabled',path:join(output,'plan-light.png')});
   await page.getByRole('button',{name:'开始实施',exact:true}).click();
   await page.getByText('Implementation complete.',{exact:true}).waitFor();
+  const socket=sockets.at(-1);
+  ask(socket,'question-batch',[
+    {id:'choice',question:'今天开心吗？',options:[{label:'开心',description:'有开心的事'},{label:'还行'},{label:'不太开心'}]},
+    {id:'skip',question:'要补充原因吗？'},
+    {id:'secret',question:'填写测试口令',isSecret:true},
+  ]);
+  await questionCard.getByRole('heading',{name:'今天开心吗？'}).waitFor();
+  const questionBox=await questionCard.boundingBox(),composerBox=await page.locator('.composer-shell').boundingBox();
+  assert(Math.abs(questionBox.x-composerBox.x)<2&&Math.abs(questionBox.width-composerBox.width)<2);
+  assert(questionBox.y+questionBox.height<=composerBox.y);
+  const firstOption=questionCard.getByRole('button',{name:/^开心/});
+  await firstOption.hover();
+  await page.screenshot({animations:'disabled',path:join(output,'question-light.png')});
+  await page.setViewportSize({width:400,height:600});
+  await page.evaluate(()=>{document.documentElement.dataset.theme='dark';});
+  const narrowCard=await questionCard.boundingBox(),narrowComposer=await page.locator('.composer-shell').boundingBox();
+  assert(Math.abs(narrowCard.x-narrowComposer.x)<2&&Math.abs(narrowCard.width-narrowComposer.width)<2);
+  assert(narrowCard.x>=0&&narrowCard.x+narrowCard.width<=400);
+  assert(await questionCard.getByRole('button',{name:'跳过',exact:true}).isVisible());
+  await page.screenshot({animations:'disabled',path:join(output,'question-narrow-dark.png')});
+  await page.setViewportSize({width:1100,height:820});
+  await page.evaluate(()=>{document.documentElement.dataset.theme='light';});
+  await firstOption.press('Enter');
+  const nextQuestion=questionCard.getByRole('heading',{name:'要补充原因吗？'});
+  await nextQuestion.waitFor();
+  assert(await nextQuestion.evaluate(el=>el===document.activeElement));
+  await questionCard.getByRole('button',{name:'跳过',exact:true}).click();
+  await questionCard.getByRole('heading',{name:'填写测试口令'}).waitFor();
+  assert.equal(questionReplies.length,1);
+  const custom=questionCard.getByLabel('或自行撰写回复');
+  assert.equal(await custom.getAttribute('type'),'password');
+  await custom.fill('  测试答复  ');
+  await questionCard.getByRole('button',{name:'收起问题'}).click();
+  assert.equal(await custom.count(),0);
+  await questionCard.getByRole('button',{name:'展开问题'}).click();
+  assert.equal(await custom.inputValue(),'  测试答复  ');
+  await custom.press('Enter');
+  assert.equal(questionReplies.length,1);
+  const batchReply=waitForQuestionReply('question-batch');
+  await questionCard.getByRole('button',{name:'发送',exact:true}).click();
+  await questionCard.waitFor({state:'hidden'});
+  assert.deepEqual(await batchReply,{answers:{choice:{answers:['开心']},skip:{answers:[]},secret:{answers:['测试答复']}}});
+  ask(socket,'question-skip',[{id:'skip',question:'跳过测试'}]);
+  const skipReply=waitForQuestionReply('question-skip');
+  await questionCard.getByRole('button',{name:'跳过',exact:true}).click();
+  await questionCard.waitFor({state:'hidden'});
+  assert.deepEqual(await skipReply,{answers:{}});
+  assert.deepEqual(questionReplies.map(({id})=>id),['question-1','question-batch','question-skip']);
   await permission.click();await page.getByRole('button',{name:/^请求批准/}).click();
   await page.waitForFunction(()=>document.querySelector('.permission-picker summary')?.textContent==='请求批准');
   assert.equal(permissionMode,'ask');permissionError=true;
