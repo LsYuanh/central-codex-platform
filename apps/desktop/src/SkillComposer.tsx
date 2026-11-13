@@ -83,11 +83,13 @@ export function SkillComposer({value,onChange,editorRef,service,disabled,skillsD
   const locale = useLocale();
   const [trigger,setTrigger]=useState<{start:number;end:number;query:string}|null>(null);
   const [active,setActive]=useState(0),[focused,setFocused]=useState(false);
+  // The placeholder also depends on preedit text, which is not part of the draft yet.
+  const [isComposing,setIsComposing]=useState(false);
   const composing=useRef(false),savedSelection=useRef<{start:number;end:number}|null>(null),dismissed=useRef<string|null>(null);
   const listId=useId(),popupRef=useRef<HTMLDivElement>(null);
   const rows=service.rows.filter(s=>s.enabled&&(!trigger?.query||`${s.name} ${s.displayName??''} ${s.description}`.toLocaleLowerCase().includes(trigger.query.toLocaleLowerCase())));
   const selectable=service.available&&!service.loading&&!service.error&&!skillsDisabled;
-  const open=!!trigger&&focused&&!disabled&&!composing.current;
+  const open=!!trigger&&focused&&!disabled&&!isComposing;
   const selected=Math.min(active,Math.max(0,rows.length-1));
   function detect(){
     const root=editorRef.current;if(!root||composing.current)return;
@@ -129,10 +131,11 @@ export function SkillComposer({value,onChange,editorRef,service,disabled,skillsD
   const host=editorRef.current?.closest('.composer-shell');
   return <><div ref={editorRef} className="composer-editor" role="textbox" aria-label={t("发送消息")} aria-multiline="true" aria-disabled={disabled}
     aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={open} aria-controls={open?listId:undefined} aria-activedescendant={open&&selectable&&rows.length?`${listId}-${selected}`:undefined}
-    contentEditable={!disabled} suppressContentEditableWarning tabIndex={disabled?-1:0} data-placeholder={placeholder} data-empty={!value.text}
+    contentEditable={!disabled} suppressContentEditableWarning tabIndex={disabled?-1:0} data-placeholder={placeholder} data-empty={!value.text&&!isComposing}
     onFocus={()=>{setFocused(true);detect();}} onBlur={e=>{if(!popupRef.current?.contains(e.relatedTarget as Node))setFocused(false);}}
     onInput={()=>{if(!composing.current){dismissed.current=null;sync();}}}
-    onCompositionStart={()=>{composing.current=true;setTrigger(null);}} onCompositionEnd={()=>{composing.current=false;sync();}}
+    onCompositionStart={()=>{composing.current=true;setIsComposing(true);setTrigger(null);}}
+    onCompositionEnd={()=>{composing.current=false;setIsComposing(false);sync();}}
     onPaste={e=>{onPaste(e);if(!e.defaultPrevented){e.preventDefault();insertText(e.clipboardData.getData('text/plain'));}}}
     onCopy={e=>{const root=editorRef.current,selection=root&&selectionOffsets(root);if(root&&selection){e.preventDefault();e.clipboardData.setData('text/plain',readDocument(root).text.slice(selection.start,selection.end));}}}
     onCut={e=>{const root=editorRef.current,selection=root&&selectionOffsets(root);if(root&&selection){e.preventDefault();e.clipboardData.setData('text/plain',readDocument(root).text.slice(selection.start,selection.end));if(!disabled){document.execCommand('delete');sync();}}}}

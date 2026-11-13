@@ -33,6 +33,34 @@ const errors=[];page.on('pageerror',e=>errors.push(e.message));
 const check=async(fn)=>{await page.waitForFunction(fn,null,{timeout:5000});};
 try {
  await page.goto(server.resolvedUrls.local[0]);const editor=page.getByRole('textbox',{name:'发送消息'});await editor.waitFor();
+ const cdp=await page.context().newCDPSession(page);
+ const hint=()=>editor.evaluate(el=>getComputedStyle(el,'::before').content);
+ const preedit=(text)=>cdp.send('Input.imeSetComposition',{text,selectionStart:text.length,selectionEnd:text.length});
+ await editor.focus();
+ const emptyHint=await hint();
+ assert.match(emptyHint,/描述任务/);
+
+ await preedit("ni'hao");
+ assert.equal(await editor.textContent(),"ni'hao");
+ assert.equal(await page.evaluate(()=>window.qa.doc.text),'');
+ assert.equal(await hint(),'none');
+ await editor.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true,cancelable:true})));
+ assert.equal(await page.evaluate(()=>window.qa.sent.length),0);
+ await cdp.send('Input.insertText',{text:'你好'});
+ await check(()=>window.qa.doc.text==='你好');
+ assert.equal(await hint(),'none');
+
+ await editor.press('Control+a');
+ await editor.press('Backspace');
+ await check(()=>window.qa.doc.text==='');
+ assert.equal(await hint(),emptyHint);
+
+ await preedit('ni');
+ assert.equal(await hint(),'none');
+ await preedit('');
+ assert.equal(await editor.textContent(),'');
+ assert.equal(await hint(),emptyHint);
+
  await editor.fill('$');await page.getByRole('listbox').waitFor();assert.equal(await page.getByRole('option').count(),16);
  for(const theme of ['light','dark']){await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);await page.screenshot({path:join(output,'suggestions-'+theme+'.png')});}
  await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');await check(()=>window.qa.doc.mentions[0]?.name==='document-report');assert.equal(await page.evaluate(()=>window.qa.sent.length),0);
@@ -49,7 +77,6 @@ try {
  await editor.press('Control+a');const copied=await editor.evaluate(el=>{const data=new DataTransfer();el.dispatchEvent(new ClipboardEvent('copy',{clipboardData:data,bubbles:true,cancelable:true}));return data.getData('text/plain');});assert.equal(copied,'请用$disk-cleanup 你好');
  await editor.evaluate(el=>{el.dispatchEvent(new ClipboardEvent('cut',{clipboardData:new DataTransfer(),bubbles:true,cancelable:true}));});await check(()=>window.qa.doc.text==='');
  await editor.fill('测试');await page.keyboard.press('Shift+Enter');await page.keyboard.insertText('第二行');await check(()=>window.qa.doc.text==='测试\n第二行');
- await editor.evaluate(el=>{el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}));el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));});assert.equal(await page.evaluate(()=>window.qa.sent.length),0);
  await editor.evaluate(el=>{const data=new DataTransfer();data.setData('text/html','<b>formatted</b>');data.setData('text/plain','纯文本');el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});await check(()=>window.qa.doc.text.endsWith('纯文本'));assert.equal(await editor.locator('b').count(),0);
  await editor.evaluate(el=>{const data=new DataTransfer();data.items.add(new File(['fixture'],'test.png',{type:'image/png'}));el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});assert.equal(await page.evaluate(()=>window.qa.imagePasted),true);
  await editor.fill('$disk');await page.getByRole('option').click();await check(()=>window.qa.doc.mentions[0]?.id==='id-0');await editor.press('Enter');await check(()=>window.qa.sent.length===1);assert.equal((await page.evaluate(()=>window.qa.sent[0])).mentions[0].revision,3);
