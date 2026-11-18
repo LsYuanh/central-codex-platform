@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 if(process.platform!=='win32')throw Error('WINDOWS_REQUIRED');
 const model=process.env.CENTRAL_QA_MODEL??'gpt-6-astra';
-if(!['gpt-6-astra','gpt-6-sol'].includes(model))throw Error('INVALID_QA_MODEL');
+if(!['gpt-6-astra','gpt-6-sol','gpt-6.2-sol','gpt-6.2-astra'].includes(model))throw Error('INVALID_QA_MODEL');
 const remote=remoteRoot();
 // The deployed Mac checkout is migrated separately from this local workspace.
 const remoteLayout=process.env.CENTRAL_REMOTE_SOURCE_LAYOUT??'root';
@@ -43,6 +43,7 @@ const config={gateway:formalGateway(),caPath:bundled?'':path.join(root,'target/c
 if(projects)config.projects=true;
 if(skills)config.skills=true;
 if(creator)config.creator=creator;
+if(process.argv.includes('--read-only'))config.readOnly=true;
 const bytes=Buffer.from(JSON.stringify(config)+'\n');child.stdin.write(bytes,()=>bytes.fill(0));pair.code='';config.code='';
 let buffer='',deviceId,failed=false;const phases=[];
 child.stdout.on('data',chunk=>{buffer+=chunk;let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);try{

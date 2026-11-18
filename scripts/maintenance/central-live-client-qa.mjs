@@ -83,7 +83,7 @@ function gatewayMessage(message){
   if(message.eventType==='turn.completed')turnDone=data.turn;
   if(message.eventType==='device.tool.started'){
     emit({phase:'model-tool',tool:data.tool});
-    const allowedTools=config.creator?['device_skill_load','device_skill_draft','device_write_file','device_read_text','device_workspace_read_text']:['device_workspace_context','device_workspace_read_text','device_exec',...(config.skills?['device_skill_load']:[]),...(config.legacyWorkspace?['device_workspace_apply_patch']:[])];
+    const allowedTools=config.readOnly?['device_workspace_context','device_workspace_read_text']:config.creator?['device_skill_load','device_skill_draft','device_write_file','device_read_text','device_workspace_read_text']:['device_workspace_context','device_workspace_read_text','device_exec',...(config.skills?['device_skill_load']:[]),...(config.legacyWorkspace?['device_workspace_apply_patch']:[])];
     if(!allowedTools.includes(data.tool)){fail('QA_UNEXPECTED_TOOL');return;}
     if(data.tool==='device_exec'&&(data.program!==config.powershell||data.cwd!==config.toolCwd))fail('QA_UNEXPECTED_COMMAND');
     if(toolCalls.size>=(config.creator?20:12))fail('QA_TOO_MANY_TOOLS');
@@ -113,14 +113,15 @@ async function cleanup(){
 try{
   check(process.platform==='win32'&&(process.argv.length===2||formal4510),'QA_WINDOWS_STDIN_ONLY');
   await Promise.race([bootstrap,new Promise((_,reject)=>setTimeout(()=>reject(Error('QA_BOOTSTRAP_TIMEOUT')),15000).unref())]);
-  check(config&&Object.keys(config).every(key=>['gateway','caPath','code','agentBinary','helperBinary','workspace','output','model','legacyWorkspace','projects','skills','creator','permissionMode','updatePreflight'].includes(key)),'QA_BOOTSTRAP_FIELDS');
+  check(config&&Object.keys(config).every(key=>['gateway','caPath','code','agentBinary','helperBinary','workspace','output','model','legacyWorkspace','projects','skills','creator','permissionMode','updatePreflight','readOnly'].includes(key)),'QA_BOOTSTRAP_FIELDS');
+  check(config.readOnly===undefined||config.readOnly===true&&!config.legacyWorkspace&&!config.projects&&!config.skills&&!config.creator&&!config.permissionMode&&!config.updatePreflight,'QA_READ_ONLY_MODE_INVALID');
   check(config.updatePreflight===undefined||typeof config.updatePreflight==='boolean','QA_UPDATE_PROBE_INVALID');
   check(config.permissionMode===undefined||['ask','auto','full'].includes(config.permissionMode)&&!config.creator&&!config.skills&&!config.legacyWorkspace,'QA_PERMISSION_MODE_INVALID');
   check(config.creator===undefined||['explicit','implicit'].includes(config.creator)&&!config.skills&&!config.projects&&!config.legacyWorkspace,'QA_CREATOR_MODE_INVALID');
   const gateway=new URL(config.gateway);check(gateway.protocol==='wss:'&&(formal4510?gateway.hostname===formalHost()&&gateway.port==='4510':['localhost','127.0.0.1'].includes(gateway.hostname)&&gateway.port&&gateway.port!=='4510')&&gateway.pathname==='/ws'&&!gateway.search&&!gateway.hash&&!gateway.username&&!gateway.password,'QA_TARGET_INVALID');
   config.agentBinary=regular(config.agentBinary);config.helperBinary=regular(config.helperBinary);if(config.caPath)config.caPath=regular(config.caPath);else check(config.code?.startsWith("yzpair1."),"QA_CA_REQUIRED");
   check(path.isAbsolute(config.workspace)&&path.isAbsolute(config.output)&&!existsSync(config.output),'QA_OUTPUT_INVALID');
-  check(['gpt-6-astra','gpt-6-sol','gpt-6.1-sol'].includes(config.model),'QA_MODEL_INVALID');
+  check(['gpt-6-astra','gpt-6-sol','gpt-6.1-sol','gpt-6.2-sol','gpt-6.2-astra'].includes(config.model),'QA_MODEL_INVALID');
   check(typeof config.code==='string'&&(/^[A-Za-z0-9_-]{43}$/.test(config.code)||config.code.length<=98304&&/^yzpair1\.[A-Za-z0-9_-]+$/.test(config.code)),'QA_PAIR_CODE_INVALID');
   const workspace=realpathSync(config.workspace),root=path.dirname(workspace),tokenRoot=path.join(root,'central-live-token-data');
   check(lstatSync(workspace).isDirectory()&&!lstatSync(config.workspace).isSymbolicLink()&&!existsSync(tokenRoot),'QA_WORKSPACE_INVALID');
@@ -195,7 +196,24 @@ try{
   }
   emit({phase:'paired',deviceId});
   let evidence,summary;
-  if(config.creator){
+  if(config.readOnly){
+    const thread=await request('conversation.create',{model:config.model});
+    threadId=thread?.thread?.id;
+    check(typeof threadId==='string','QA_THREAD_MISSING');
+    const prompt=`Read ${JSON.stringify(directPath)} with device_workspace_read_text and reply with the exact text. This QA run authorizes only reading this file.`;
+    const turn=await request('conversation.turn.create',{threadId,model:config.model,effort:'low',clientMessageId:randomUUID(),input:[{type:'text',text:prompt}]});
+    turnId=turn?.turn?.id;
+    await until(()=>turnDone,180000,'QA_MODEL_TURN_TIMEOUT');
+    check(turnDone.status==='completed'&&!turnDone.error,'QA_MODEL_TURN_FAILED');
+    const reads=[...toolCalls.values()].filter(call=>call.tool==='device_workspace_read_text'&&call.done&&call.succeeded);
+    check(reads.length>0&&assistant.includes(inputMarker),'QA_RANDOM_PROOF_NOT_REPRODUCED');
+    await request('conversation.resume',{threadId});
+    const history=await request('conversation.read',{threadId,includeTurns:true});
+    check(history.thread?.turns?.some(row=>row.id===turnId&&row.status==='completed'),'QA_RESUMED_HISTORY_MISSING');
+    await request('conversation.archive',{threadId});
+    evidence={actualLocalAgent:true,modelToolReadVerified:true,randomProofVerified:true,turnCompleted:true,resumeHistoryVerified:true};
+    summary={inputSha256:hash(inputMarker),toolReadCount:reads.length,marker};
+  } else if(config.creator){
     const catalog=await request('skill.list');
     const creator=catalog.skills.find(s=>s.id==='yuan-zhou-skill-creator');
     check(creator?.source==='builtin'&&creator.enabled&&creator.automatic,'QA_BUILTIN_CREATOR_MISSING');

@@ -45,7 +45,7 @@ export function validateRemotePayload(payload: Record<string, unknown>): void {
   if ("deferGoalContinuation" in payload) throw new Error("REMOTE_POLICY_OVERRIDE: goal recovery is managed by the gateway");
   if (Array.isArray(payload.input) && payload.input.some(v => v && typeof v === "object" && v.type === "skill")) throw new Error("REMOTE_SKILL_INPUT_DENIED: submit an owned skill ID and revision, never a host path");
   if ("clientProject" in payload) throw new Error("REMOTE_POLICY_OVERRIDE: clientProject is managed by the gateway");
-  for (const key of ["cwd", "sandbox", "sandboxPolicy", "approvalPolicy", "approvalsReviewer", "config", "baseInstructions", "developerInstructions", "dynamicTools", "mcpServers", "remoteWorkspace", "environment", "permissions", "serviceName"]) {
+  for (const key of ["cwd", "sandbox", "sandboxPolicy", "approvalPolicy", "approvalsReviewer", "config", "baseInstructions", "developerInstructions", "dynamicTools", "mcpServers", "remoteWorkspace", "environment", "permissions", "serviceName", "responsesapiClientMetadataPatch"]) {
     if (key in payload) throw new Error(`REMOTE_POLICY_OVERRIDE: ${key} is managed by the gateway`);
   }
 }

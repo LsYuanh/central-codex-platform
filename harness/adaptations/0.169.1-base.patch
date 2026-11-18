@@ -1,0 +1,1175 @@
+diff --git a/codex-rs/app-server/src/extensions.rs b/codex-rs/app-server/src/extensions.rs
+index ff31e9e..9a12b8a 100644
+--- a/codex-rs/app-server/src/extensions.rs
++++ b/codex-rs/app-server/src/extensions.rs
+@@ -79,6 +79,43 @@ pub(crate) fn thread_extensions(
+     if let Some(admission) = turn_start_admission {
+         builder.turn_start_admission(admission);
+     }
++    if codex_core::remote_workspace::enabled() {
++        if codex_core::remote_workspace::image_generation_enabled() {
++            // The extension emits inline bytes; client persistence belongs to Local Agent.
++            codex_image_generation_extension::install(&mut builder, auth_manager.clone(), |_| None);
++        }
++        if let Some(state_db) = state_db {
++            codex_goal_extension::install_with_backend(
++                &mut builder,
++                state_db,
++                analytics_events_client,
++                codex_otel::global(),
++                thread_manager.clone(),
++                goal_service,
++                |config: &Config| GoalExtensionConfig {
++                    enabled: config.features.enabled(codex_features::Feature::Goals),
++                    max_goal_token_budget: config.max_goal_token_budget,
++                },
++            );
++        }
++        let providers = codex_skills_extension::SkillProviders::new()
++            .with_host_provider(Arc::new(codex_skills_extension::HostSkillProvider::new()));
++        codex_skills_extension::install_with_providers_and_metrics(
++            &mut builder,
++            providers,
++            codex_otel::global(),
++            |config: &Config| codex_skills_extension::SkillsExtensionConfig {
++                catalog_deltas_enabled: false,
++                omit_descriptions: false,
++                include_instructions: config.include_skill_instructions,
++                max_context_tokens: config.skill_max_context_tokens,
++                bundled_skills_enabled: false,
++                orchestrator_skills_enabled: false,
++                shadow_selection_enabled: false,
++            },
++        );
++        return Arc::new(builder.build());
++    }
+     if let Some(queue_service) = queue_service {
+         codex_queue_extension::install(&mut builder, queue_service);
+     }
+diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+index 7a2892b..85d8f9d 100644
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -520,6 +520,12 @@ pub async fn run_main_with_transport_options(
+     auth: WebsocketAuthSettings,
+     runtime_options: AppServerRuntimeOptions,
+ ) -> IoResult<AppServerExit> {
++    let mut runtime_options = runtime_options;
++    if codex_core::remote_workspace::enabled() {
++        runtime_options.cloud_skills_snapshot = None;
++        runtime_options.plugin_startup_tasks = PluginStartupTasks::Skip;
++        runtime_options.remote_control_startup_mode = RemoteControlStartupMode::DisabledEphemeral;
++    }
+     let cloud_skill_provider = match runtime_options.cloud_skills_snapshot {
+         Some(path) => {
+             let provider = tokio::task::spawn_blocking(move || {
+diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
+index 4bf10fc..17146a4 100644
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -1007,6 +1007,20 @@ impl MessageProcessor {
+         request_context: RequestContext,
+     ) -> Result<(), JSONRPCErrorError> {
+         let connection_id = connection_request_id.connection_id;
++        if codex_core::remote_workspace::enabled() {
++            let value = serde_json::to_value(&codex_request).map_err(|e| JSONRPCErrorError {
++                code: -32602,
++                message: e.to_string(),
++                data: None,
++            })?;
++            codex_core::remote_workspace::validate_request(&value).map_err(|message| {
++                JSONRPCErrorError {
++                    code: -32602,
++                    message,
++                    data: None,
++                }
++            })?;
++        }
+         if let ClientRequest::Initialize { request_id, params } = codex_request {
+             let connection_initialized = self
+                 .initialize_processor
+diff --git a/codex-rs/app-server/src/request_processors/initialize_processor.rs b/codex-rs/app-server/src/request_processors/initialize_processor.rs
+index f6b282e..603f91b 100644
+--- a/codex-rs/app-server/src/request_processors/initialize_processor.rs
++++ b/codex-rs/app-server/src/request_processors/initialize_processor.rs
+@@ -211,7 +211,20 @@ impl InitializeRequestProcessor {
+             }
+         }
+ 
+-        let user_agent = get_codex_user_agent();
++        let user_agent = if codex_core::remote_workspace::enabled() {
++            format!(
++                "{} {}{}",
++                get_codex_user_agent(),
++                codex_core::remote_workspace::MARKER,
++                if codex_core::remote_workspace::image_generation_enabled() {
++                    " yuan-zhou-image-generation/1"
++                } else {
++                    ""
++                }
++            )
++        } else {
++            get_codex_user_agent()
++        };
+         let response = InitializeResponse {
+             user_agent,
+             codex_home,
+diff --git a/codex-rs/codex-home/src/instructions/mod.rs b/codex-rs/codex-home/src/instructions/mod.rs
+index a16ad66..1779fa7 100644
+--- a/codex-rs/codex-home/src/instructions/mod.rs
++++ b/codex-rs/codex-home/src/instructions/mod.rs
+@@ -39,6 +39,9 @@ impl CodexHomeUserInstructionsProvider {
+ 
+     #[tracing::instrument(name = "instructions.load", skip_all, fields(provider = "global"))]
+     async fn load_from_codex_home(&self) -> LoadedUserInstructions {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return LoadedUserInstructions::default();
++        }
+         let mut warnings = Vec::new();
+         for candidate in [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME] {
+             let path = self.codex_home.join(candidate);
+diff --git a/codex-rs/codex-mcp/src/connection_manager.rs b/codex-rs/codex-mcp/src/connection_manager.rs
+index 493320a..87205cc 100644
+--- a/codex-rs/codex-mcp/src/connection_manager.rs
++++ b/codex-rs/codex-mcp/src/connection_manager.rs
+@@ -358,6 +358,9 @@ impl McpConnectionSet {
+         input: McpRuntimeInput,
+         elicitation_router: ElicitationRequestRouter,
+     ) -> Self {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return Self::empty(input.config.prefix_mcp_tool_names);
++        }
+         let same_owner = previous.as_ref().is_some_and(|state| state.same_owner);
+         let previous = previous.map(|state| state.connections);
+         let trusted_access = TrustedAccessContext::from_runtime(&input);
+diff --git a/codex-rs/config/src/loader/mod.rs b/codex-rs/config/src/loader/mod.rs
+index bdc19e6..535090f 100644
+--- a/codex-rs/config/src/loader/mod.rs
++++ b/codex-rs/config/src/loader/mod.rs
+@@ -152,6 +152,11 @@ pub async fn load_config_layers_state(
+     options: impl Into<ConfigLoadOptions>,
+     thread_config_loader: &dyn ThreadConfigLoader,
+ ) -> io::Result<ConfigLayerStack> {
++    let cwd = if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++        None
++    } else {
++        cwd
++    };
+     let ConfigLoadOptions {
+         loader_overrides: overrides,
+         strict_config,
+diff --git a/codex-rs/core-plugins/src/manager.rs b/codex-rs/core-plugins/src/manager.rs
+index 02b7f35..d61b642 100644
+--- a/codex-rs/core-plugins/src/manager.rs
++++ b/codex-rs/core-plugins/src/manager.rs
+@@ -915,6 +915,9 @@ impl PluginsManager {
+         )
+     )]
+     pub async fn plugins_for_config(&self, config: &PluginsConfigInput) -> PluginLoadOutcome {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return PluginLoadOutcome::default();
++        }
+         if !config.plugins_enabled {
+             return PluginLoadOutcome::default();
+         }
+diff --git a/codex-rs/core/src/agents_md.rs b/codex-rs/core/src/agents_md.rs
+index 08983d7..0417f73 100644
+--- a/codex-rs/core/src/agents_md.rs
++++ b/codex-rs/core/src/agents_md.rs
+@@ -62,6 +62,9 @@ pub(crate) async fn load_project_instructions(
+     warnings: &mut Vec<String>,
+ ) -> io::Result<LoadedAgentsMd> {
+     let mut loaded = LoadedAgentsMd::default();
++    if crate::remote_workspace::enabled() {
++        return Ok(loaded);
++    }
+     if config.active_project.is_untrusted() || config.project_doc_max_bytes == 0 {
+         return Ok(loaded);
+     }
+diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
+index baf6aa6..6f1bb53 100644
+--- a/codex-rs/core/src/config/mod.rs
++++ b/codex-rs/core/src/config/mod.rs
+@@ -1626,6 +1626,9 @@ impl ConfigBuilder {
+         };
+         let cli_overrides = cli_overrides.unwrap_or_default();
+         let mut harness_overrides = harness_overrides.unwrap_or_default();
++        if crate::remote_workspace::enabled() {
++            harness_overrides.cwd = Some(std::env::current_dir()?);
++        }
+         let loader_overrides = loader_overrides.unwrap_or_default();
+         let cwd_override = harness_overrides
+             .cwd
+@@ -3366,6 +3369,11 @@ impl Config {
+         config_layer_stack.validate_project_mitm_profiles()?;
+         // Keep the large config-construction future off small test thread stacks.
+         Box::pin(async move {
++        if crate::remote_workspace::enabled() {
++            cfg.notify = None;
++            cfg.model_instructions_file = None;
++            cfg.mcp_servers.clear();
++        }
+         if cfg.experimental_thread_store_endpoint.is_some() {
+             return Err(std::io::Error::new(
+                 std::io::ErrorKind::InvalidInput,
+@@ -4055,8 +4063,9 @@ impl Config {
+             .unwrap_or_default();
+         let terminal_resize_reflow = resolve_terminal_resize_reflow_config(&cfg);
+ 
+-        let agent_roles =
+-            load_agent_roles(fs, &cfg, &config_layer_stack, &mut startup_warnings).await?;
++        let agent_roles = if crate::remote_workspace::enabled() { Default::default() } else {
++            load_agent_roles(fs, &cfg, &config_layer_stack, &mut startup_warnings).await?
++        };
+ 
+         let openai_base_url = cfg
+             .openai_base_url
+diff --git a/codex-rs/core/src/context/world_state/environment.rs b/codex-rs/core/src/context/world_state/environment.rs
+index f9f8c49..665c0db 100644
+--- a/codex-rs/core/src/context/world_state/environment.rs
++++ b/codex-rs/core/src/context/world_state/environment.rs
+@@ -50,6 +50,9 @@ impl EnvironmentsState {
+         environments: &TurnEnvironmentSnapshot,
+         current_date: Option<String>,
+     ) -> Self {
++        if crate::remote_workspace::enabled() {
++            return Self::default();
++        }
+         let shell_version = if turn_context
+             .config
+             .features
+diff --git a/codex-rs/core/src/exec_policy.rs b/codex-rs/core/src/exec_policy.rs
+index fce3479..85c7892 100644
+--- a/codex-rs/core/src/exec_policy.rs
++++ b/codex-rs/core/src/exec_policy.rs
+@@ -770,6 +770,9 @@ async fn policy_files(stack: &ConfigLayerStack) -> Result<Vec<PathBuf>, ExecPoli
+ }
+ 
+ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy, ExecPolicyError> {
++    if crate::remote_workspace::enabled() {
++        return Ok(PolicyParser::new().build());
++    }
+     let policy_paths = policy_files(config_stack).await?;
+     tracing::trace!(
+         policy_paths = ?policy_paths,
+diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs
+index d684b39..ac2c38c 100644
+--- a/codex-rs/core/src/lib.rs
++++ b/codex-rs/core/src/lib.rs
+@@ -114,6 +114,7 @@ mod mcp_tool_approval_templates;
+ mod mcp_tool_exposure;
+ mod model_search;
+ mod network_policy_decision;
++pub mod remote_workspace;
+ pub use mcp::McpManager;
+ pub use mcp::McpServersDisabled;
+ mod original_image_detail;
+diff --git a/codex-rs/core/src/remote_workspace.rs b/codex-rs/core/src/remote_workspace.rs
+new file mode 100644
+index 0000000..9be80c2
+--- /dev/null
++++ b/codex-rs/core/src/remote_workspace.rs
+@@ -0,0 +1,322 @@
++//! Yuan Zhou's process-wide, fail-closed workspace boundary.
++//! This module is added to the pinned upstream codex-core by the patch generator.
++use serde_json::Value;
++use std::sync::OnceLock;
++
++pub const MARKER: &str =
++    "yuan-zhou-remote-workspace/1 yuan-zhou-managed-skills/1 yuan-zhou-conversation-read/1 yuan-zhou-plan-goal/1";
++
++/// These device operations inspect client state. General exec is deliberately
++/// excluded: a shell string cannot reliably prove that it has no side effects.
++pub fn plan_tool(name: &str) -> bool {
++    matches!(name, "device_workspace_list" | "device_read_file" | "device_read_text"
++        | "device_workspace_context" | "device_workspace_search" | "device_workspace_read_text"
++        | "device_workspace_git_status" | "device_workspace_git_diff" | "conversation_read")
++}
++
++pub fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1"))
++}
++
++/// Only the reviewed Mac credential-broker transport may advertise native images.
++pub fn image_generation_enabled() -> bool {
++    enabled() && cfg!(target_os = "macos")
++        && std::env::var("CODEX_REMOTE_AUTH_MODE").as_deref() == Ok("broker")
++        && std::env::var("CODEX_REMOTE_IMAGE_GENERATION").as_deref() == Ok("1")
++}
++
++pub fn device_tool(name: &str) -> bool {
++    matches!(
++        name,
++        "device_workspace_list"
++            | "device_read_file"
++            | "device_exec"
++            | "device_read_text"
++            | "device_write_file"
++            | "device_copy_file"
++            | "device_publish_file"
++            | "device_output_paths"
++            | "device_list_outputs"
++            | "device_workspace_context"
++            | "device_workspace_search"
++            | "device_workspace_read_text"
++            | "device_workspace_git_status"
++            | "device_workspace_git_diff"
++            | "device_workspace_apply_patch"
++            | "device_skill_load"
++            | "device_skill_draft"
++            | "conversation_read"
++    )
++}
++
++pub fn validate_request(request: &Value) -> Result<(), String> {
++    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
++    if !matches!(
++        method,
++        "initialize"
++            | "thread/start"
++            | "thread/resume"
++            | "thread/read"
++            | "thread/list"
++            | "thread/loaded/list"
++            | "thread/name/set"
++            | "thread/archive"
++            | "thread/delete"
++            | "thread/unarchive"
++            | "thread/unsubscribe"
++            | "turn/start"
++            | "turn/steer"
++            | "turn/interrupt"
++            | "model/list"
++            | "account/read"
++            | "account/rateLimits/read"
++            | "skills/list"
++            | "collaborationMode/list"
++            | "thread/goal/get"
++            | "thread/goal/set"
++            | "thread/goal/clear"
++    ) {
++        return Err(format!("REMOTE_WORKSPACE_UNSUPPORTED: {method}"));
++    }
++    // Deletion is limited to the Worker's own persisted conversation history.
++    // Never accept a caller-supplied file path or execution-policy override.
++    if method == "thread/delete"
++        && !request
++            .get("params")
++            .and_then(Value::as_object)
++            .is_some_and(|params| {
++                params.len() == 1
++                    && params
++                        .get("threadId")
++                        .and_then(Value::as_str)
++                        .is_some_and(|id| !id.is_empty())
++            })
++    {
++        return Err("REMOTE_THREAD_DELETE_INVALID: expected threadId only".into());
++    }
++    let Some(params) = request.get("params").and_then(Value::as_object) else {
++        return Ok(());
++    };
++    if let Some(mode) = params.get("collaborationMode").filter(|v| !v.is_null()) {
++        if !matches!(mode.get("mode").and_then(Value::as_str), Some("default" | "plan"))
++            || mode.get("settings").and_then(|v| v.get("developer_instructions")).is_some_and(|v| !v.is_null())
++        {
++            return Err("REMOTE_COLLABORATION_INVALID: use built-in mode instructions".into());
++        }
++    }
++    if method == "skills/list" {
++        // Discovery never accepts client-controlled host roots or cwd values.
++        if params
++            .keys()
++            .any(|key| key != "forceReload" && key != "cwds")
++            || params
++                .get("cwds")
++                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
++        {
++            return Err("REMOTE_SKILL_SCOPE_DENIED".into());
++        }
++    }
++    for key in [
++        "config",
++        "permissions",
++        "sandboxPolicy",
++        "sandbox",
++        "approvalPolicy",
++        "approvalsReviewer",
++        "environment",
++        "environments",
++        "path",
++        "forkFrom",
++    ] {
++        if params.get(key).is_some_and(|v| !v.is_null()) {
++            return Err(format!("REMOTE_WORKSPACE_OVERRIDE_DENIED: {key}"));
++        }
++    }
++    if let Some(cwd) = params.get("cwd").filter(|v| !v.is_null()) {
++        let worker = std::env::current_dir().map_err(|e| e.to_string())?;
++        if cwd.as_str() != worker.to_str() {
++            return Err("REMOTE_WORKSPACE_OVERRIDE_DENIED: cwd".into());
++        }
++    }
++    if let Some(input) = params.get("input").and_then(Value::as_array) {
++        for item in input {
++            if !matches!(
++                item.get("type").and_then(Value::as_str),
++                Some("text" | "image" | "skill")
++            ) {
++                return Err("REMOTE_WORKSPACE_UNSUPPORTED: local input or skill".into());
++            }
++            if item.get("type").and_then(Value::as_str) == Some("skill") {
++                let raw = item
++                    .get("path")
++                    .and_then(Value::as_str)
++                    .ok_or("REMOTE_SKILL_PATH_DENIED")?;
++                let root = std::env::current_dir()
++                    .map_err(|e| e.to_string())?
++                    .join("managed-skills");
++                let canonical_cwd =
++                    std::fs::canonicalize(std::env::current_dir().map_err(|e| e.to_string())?)
++                        .map_err(|_| "REMOTE_SKILL_PATH_DENIED")?;
++                let canonical_root =
++                    std::fs::canonicalize(&root).map_err(|_| "REMOTE_SKILL_PATH_DENIED")?;
++                if canonical_root != canonical_cwd.join("managed-skills")
++                    || std::fs::canonicalize(root.join("catalog.json")).ok()
++                        != Some(canonical_root.join("catalog.json"))
++                {
++                    return Err("REMOTE_SKILL_PATH_DENIED".into());
++                }
++                let path = std::path::Path::new(raw);
++                let canonical =
++                    std::fs::canonicalize(path).map_err(|_| "REMOTE_SKILL_PATH_DENIED")?;
++                let relative = path
++                    .strip_prefix(&root)
++                    .map_err(|_| "REMOTE_SKILL_PATH_DENIED")?;
++                if relative.components().count() != 3
++                    || relative
++                        .components()
++                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
++                    || path.file_name().and_then(|v| v.to_str()) != Some("SKILL.md")
++                    || canonical
++                        != std::fs::canonicalize(&root)
++                            .map_err(|_| "REMOTE_SKILL_PATH_DENIED")?
++                            .join(relative)
++                {
++                    return Err("REMOTE_SKILL_PATH_DENIED".into());
++                }
++                let catalog: Value = serde_json::from_slice(
++                    &std::fs::read(root.join("catalog.json"))
++                        .map_err(|_| "REMOTE_SKILL_PATH_DENIED")?,
++                )
++                .map_err(|_| "REMOTE_SKILL_PATH_DENIED")?;
++                let key = relative
++                    .parent()
++                    .ok_or("REMOTE_SKILL_PATH_DENIED")?
++                    .to_string_lossy()
++                    .replace('\\', "/");
++                if !catalog
++                    .as_array()
++                    .is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(&key)))
++                {
++                    return Err("REMOTE_SKILL_PATH_DENIED".into());
++                }
++            }
++            if item.get("type").and_then(Value::as_str) == Some("image")
++                && !item
++                    .get("url")
++                    .and_then(Value::as_str)
++                    .is_some_and(|url| url.starts_with("data:image/"))
++            {
++                return Err("REMOTE_WORKSPACE_UNSUPPORTED: only inline images".into());
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn thread_delete_accepts_only_a_thread_id() {
++        assert!(validate_request(&json!({"method":"thread/delete","params":{"threadId":"019b0000-0000-7000-8000-000000000001"}})).is_ok());
++        for params in [
++            json!(null),
++            json!({}),
++            json!({"threadId":""}),
++            json!({"threadId":123}),
++            json!({"threadIds":["thread"]}),
++        ] {
++            assert!(validate_request(&json!({"method":"thread/delete","params":params})).is_err());
++        }
++        for key in ["path", "cwd", "config", "sandbox", "force"] {
++            assert!(
++                validate_request(
++                    &json!({"method":"thread/delete","params":{"threadId":"thread",key:"/private"}})
++                )
++                .is_err()
++            );
++        }
++        for method in [
++            "thread/deleteAll",
++            "thread/delete/extra",
++            "fs/delete",
++            "command/exec",
++        ] {
++            assert!(
++                validate_request(&json!({"method":method,"params":{"threadId":"thread"}})).is_err()
++            );
++        }
++    }
++
++    #[test]
++    fn rejects_workspace_rpc_and_overrides() {
++        for method in [
++            "command/exec",
++            "fs/readFile",
++            "fuzzyFileSearch",
++            "review/start",
++            "thread/fork",
++            "mcpServer/reload",
++        ] {
++            assert!(validate_request(&json!({"method": method})).is_err());
++        }
++        for key in [
++            "cwd",
++            "config",
++            "sandbox",
++            "approvalPolicy",
++            "path",
++            "environments",
++        ] {
++            assert!(
++                validate_request(&json!({"method":"thread/start", "params":{key:"/private"}}))
++                    .is_err()
++            );
++        }
++        assert!(validate_request(&json!({"method":"turn/start","params":{"input":[{"type":"localImage","path":"/private/image.png"}]}})).is_err());
++        assert!(
++            validate_request(
++                &json!({"method":"turn/start","params":{"input":[{"type":"text","text":"test"}]}})
++            )
++            .is_ok()
++        );
++    }
++
++    #[test]
++    fn allowlist_is_exact() {
++        assert!(device_tool("device_exec"));
++        assert!(device_tool("device_skill_draft"));
++        assert!(device_tool("conversation_read"));
++        for name in [
++            "exec_command",
++            "apply_patch",
++            "device_mcp_exec",
++            "device_exec_extra",
++            "spawn_agent",
++        ] {
++            assert!(!device_tool(name));
++        }
++    }
++
++    #[test]
++    fn managed_skill_discovery_rejects_host_overrides() {
++        assert!(
++            validate_request(
++                &json!({"method":"skills/list","params":{"forceReload":true,"cwds":[]}})
++            )
++            .is_ok()
++        );
++        assert!(
++            validate_request(&json!({"method":"skills/list","params":{"cwds":["/private"]}}))
++                .is_err()
++        );
++        assert!(
++            validate_request(&json!({"method":"skills/list","params":{"perCwdExtraUserRoots":[]}}))
++                .is_err()
++        );
++        assert!(validate_request(&json!({"method":"turn/start","params":{"input":[{"type":"skill","name":"forged","path":"/private/SKILL.md"}]}})).is_err());
++    }
++}
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index ce93060..f850d83 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -6147,6 +6147,9 @@ async fn build_hooks_config(
+     environment: Option<&TurnEnvironment>,
+     disabled_plugin_ids: &[String],
+ ) -> HooksConfig {
++    if crate::remote_workspace::enabled() {
++        return HooksConfig::default();
++    }
+     let (hook_shell_program, hook_shell_argv) = environment
+         .and_then(|environment| environment.shell.as_ref())
+         .map(|shell| {
+diff --git a/codex-rs/core/src/session/session.rs b/codex-rs/core/src/session/session.rs
+index fba4ce1..f0672ed 100644
+--- a/codex-rs/core/src/session/session.rs
++++ b/codex-rs/core/src/session/session.rs
+@@ -704,6 +704,9 @@ async fn warm_plugins_and_skills_for_session_init(
+     extensions: &codex_extension_api::ExtensionRegistry<Config>,
+     session_source: &SessionSource,
+ ) -> Vec<SkillError> {
++    if crate::remote_workspace::enabled() {
++        return Vec::new();
++    }
+     // Guardian does not consume skills, including the legacy empty-registry catalog.
+     if crate::guardian::is_basic_session_source(session_source) {
+         return Vec::new();
+@@ -1570,10 +1573,14 @@ impl Session {
+                 &crate::config::legacy_multi_agent_disabled_sources(&config.config_layer_stack),
+             );
+ 
+-            let default_shell = session_configuration
+-                .user_shell_override
+-                .clone()
+-                .unwrap_or_else(shell::default_user_shell);
++            let default_shell = if crate::remote_workspace::enabled() {
++                shell::Shell { shell_type: shell::ShellType::Bash, shell_path: std::path::PathBuf::from("/bin/false") }
++            } else {
++                session_configuration
++                    .user_shell_override
++                    .clone()
++                    .unwrap_or_else(shell::default_user_shell)
++            };
+             let credential_broker_available = (config.features.enabled(Feature::NetworkProxy)
+                 || config.features.enabled(Feature::CredentialMasking))
+                 && config
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index b7d841c..d5ac8cc 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -1426,6 +1426,11 @@ impl ThreadManager {
+         history: InitialHistory,
+         inherited_instructions: Option<SessionInstructions>,
+     ) -> CodexResult<NewThread> {
++        if crate::remote_workspace::enabled() {
++            return Err(CodexErr::InvalidRequest(
++                "REMOTE_WORKSPACE_UNSUPPORTED: internal subagent".into(),
++            ));
++        }
+         if !matches!(options.session_source, Some(SessionSource::Internal(_))) {
+             return Err(CodexErr::InvalidRequest(
+                 "internal sessions require an internal session source".to_string(),
+@@ -1501,6 +1506,11 @@ impl ThreadManager {
+         forked_from_thread_id: ThreadId,
+         mut options: StartThreadOptions,
+     ) -> CodexResult<NewThread> {
++        if crate::remote_workspace::enabled() {
++            return Err(CodexErr::InvalidRequest(
++                "REMOTE_WORKSPACE_UNSUPPORTED: subagent".into(),
++            ));
++        }
+         let fork_source = self.get_thread(forked_from_thread_id).await?;
+         // Persist queued rollout updates before reading the fork snapshot.
+         fork_source.ensure_rollout_materialized().await;
+diff --git a/codex-rs/core/src/tools/handlers/dynamic.rs b/codex-rs/core/src/tools/handlers/dynamic.rs
+index 0eac846..e2ad043 100644
+--- a/codex-rs/core/src/tools/handlers/dynamic.rs
++++ b/codex-rs/core/src/tools/handlers/dynamic.rs
+@@ -174,6 +174,11 @@ impl DynamicToolHandler {
+ }
+ 
+ impl CoreToolRuntime for DynamicToolHandler {
++    fn remote_workspace_safe(&self) -> bool {
++        self.tool_name.is_default_namespace()
++            && crate::remote_workspace::device_tool(&self.tool_name.name)
++    }
++
+     fn finishes_on_cancellation(&self) -> bool {
+         true
+     }
+diff --git a/codex-rs/core/src/tools/handlers/extension_tools.rs b/codex-rs/core/src/tools/handlers/extension_tools.rs
+index fbe65a7..3e4af6c 100644
+--- a/codex-rs/core/src/tools/handlers/extension_tools.rs
++++ b/codex-rs/core/src/tools/handlers/extension_tools.rs
+@@ -105,6 +105,17 @@ impl ToolExecutor<ToolInvocation> for ExtensionToolAdapter {
+ }
+ 
+ impl CoreToolRuntime for ExtensionToolAdapter {
++    fn remote_workspace_safe(&self) -> bool {
++        let name = self.0.tool_name();
++        (name.is_default_namespace()
++            && matches!(
++                name.name.as_str(),
++                "get_goal" | "create_goal" | "update_goal"
++            ))
++            || (crate::remote_workspace::image_generation_enabled()
++                && name.namespace.as_deref() == Some("image_gen")
++                && name.name == "imagegen")
++    }
+     fn environments_for_input(
+         &self,
+         invocation: &ToolInvocation,
+diff --git a/codex-rs/core/src/tools/handlers/plan.rs b/codex-rs/core/src/tools/handlers/plan.rs
+index 3495656..71d5083 100644
+--- a/codex-rs/core/src/tools/handlers/plan.rs
++++ b/codex-rs/core/src/tools/handlers/plan.rs
+@@ -100,6 +100,9 @@ impl PlanHandler {
+ }
+ 
+ impl CoreToolRuntime for PlanHandler {
++    fn remote_workspace_safe(&self) -> bool {
++        true
++    }
+     fn is_builtin_control_tool(&self) -> bool {
+         true
+     }
+diff --git a/codex-rs/core/src/tools/handlers/request_user_input.rs b/codex-rs/core/src/tools/handlers/request_user_input.rs
+index 0bac1b1..b2d316c 100644
+--- a/codex-rs/core/src/tools/handlers/request_user_input.rs
++++ b/codex-rs/core/src/tools/handlers/request_user_input.rs
+@@ -153,6 +153,9 @@ impl RequestUserInputHandler {
+ }
+ 
+ impl CoreToolRuntime for RequestUserInputHandler {
++    fn remote_workspace_safe(&self) -> bool {
++        true
++    }
+     fn is_builtin_control_tool(&self) -> bool {
+         true
+     }
+diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
+index 1976726..a8ba442 100644
+--- a/codex-rs/core/src/tools/registry.rs
++++ b/codex-rs/core/src/tools/registry.rs
+@@ -62,6 +62,10 @@ pub use codex_tools::ToolExposure;
+ /// Implementers provide the shared `ToolExecutor` behavior plus optional
+ /// core-owned metadata for hooks, telemetry, tool search, and argument diffs.
+ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
++    /// Only the audited external device-tool runtime may opt into remote dispatch.
++    fn remote_workspace_safe(&self) -> bool {
++        false
++    }
+     /// The handler observes its cancellation token and must finish before dispatch is aborted.
+     fn finishes_on_cancellation(&self) -> bool {
+         false
+@@ -794,6 +798,26 @@ impl ToolRegistry {
+         };
+         let tool = Arc::clone(&registered_tool.runtime);
+         let telemetry_tags = tool.telemetry_tags(&invocation);
++        if crate::remote_workspace::enabled() && !tool.remote_workspace_safe() {
++            return Err(FunctionCallError::RespondToModel(
++                "REMOTE_WORKSPACE_UNSUPPORTED: local or unadapted tool".into(),
++            ));
++        }
++        if crate::remote_workspace::enabled()
++            && invocation.turn.collaboration_mode().mode
++                == codex_protocol::config_types::ModeKind::Plan
++        {
++            let name = tool.tool_name();
++            if !name.is_default_namespace()
++                || !(crate::remote_workspace::plan_tool(&name.name)
++                    || matches!(
++                        name.name.as_str(),
++                        "update_plan" | "request_user_input" | "get_goal"
++                    ))
++            {
++                return Err(FunctionCallError::RespondToModel("PLAN_MODE_READ_ONLY: confirm the plan and switch to default mode before executing changes or commands".into()));
++            }
++        }
+         let mut tool_result_tags = Vec::with_capacity(2 + telemetry_tags.len() + 1);
+         let mut extra_trace_fields = Vec::new();
+         sandbox_tags.append_metric_tags(&mut tool_result_tags);
+diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
+index 68ddcca..d83d87a 100644
+--- a/codex-rs/core/src/tools/spec_plan.rs
++++ b/codex-rs/core/src/tools/spec_plan.rs
+@@ -130,6 +130,52 @@ pub(crate) fn build_tool_router(
+     tool_suggest_candidates: Option<&crate::tools::router::ToolSuggestCandidates>,
+     dynamic_tools: &[DynamicToolSpec],
+ ) -> CodexResult<ToolRouter> {
++    if crate::remote_workspace::enabled() {
++        let mut registry = ToolRegistry::default();
++        registry.add(PlanHandler);
++        registry.add_with_exposure(
++            RequestUserInputHandler {
++                available_modes: vec![
++                    codex_protocol::config_types::ModeKind::Plan,
++                    codex_protocol::config_types::ModeKind::Default,
++                ],
++            },
++            ToolExposure::DirectModelOnly,
++        );
++        for executor in extension_tool_executors(session, step_store) {
++            let name = executor.tool_name();
++            if (name.is_default_namespace()
++                && matches!(
++                    name.name.as_str(),
++                    "get_goal" | "create_goal" | "update_goal"
++                ))
++                || (crate::remote_workspace::image_generation_enabled()
++                    && name.namespace.as_deref() == Some("image_gen")
++                    && name.name == "imagegen")
++            {
++                registry.register_external(Arc::new(ExtensionToolAdapter::new(executor)));
++            }
++        }
++        append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
++        let denied: Vec<_> = registry
++            .entries()
++            .filter(|tool| !tool.runtime.remote_workspace_safe())
++            .map(|tool| tool.runtime.tool_name())
++            .collect();
++        for name in denied {
++            registry.remove(&name);
++        }
++        let specs = registry.entries().map(|tool| tool.runtime.spec()).collect();
++        return Ok(ToolRouter::from_parts(
++            registry,
++            specs,
++            ToolMode::Direct,
++            BTreeMap::new(),
++            None,
++            None,
++            &[],
++        ));
++    }
+     let default_agent_type_description =
+         crate::agent::role::spawn_tool_spec::build(&std::collections::BTreeMap::new());
+     let wait_for_environment_tool_config = session
+diff --git a/codex-rs/exec-server/src/environment.rs b/codex-rs/exec-server/src/environment.rs
+index a5adfb7..725359a 100644
+--- a/codex-rs/exec-server/src/environment.rs
++++ b/codex-rs/exec-server/src/environment.rs
+@@ -199,6 +199,13 @@ impl EnvironmentManager {
+     pub async fn prepare_from_codex_home(
+         codex_home: impl AsRef<std::path::Path>,
+     ) -> Result<PreparedEnvironmentManager, ExecServerError> {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return Ok(PreparedEnvironmentManager {
++                source: PreparedEnvironmentSource::Snapshot(
++                    DefaultEnvironmentProvider::new(Some("none".into())).snapshot_inner(),
++                ),
++            });
++        }
+         let source = if let Some(config) = noise_environment_config_from_env()? {
+             PreparedEnvironmentSource::Noise(config)
+         } else {
+@@ -221,6 +228,13 @@ impl EnvironmentManager {
+ 
+     /// Discovers environment-variable environments without starting connections.
+     pub async fn prepare_from_env() -> Result<PreparedEnvironmentManager, ExecServerError> {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return Ok(PreparedEnvironmentManager {
++                source: PreparedEnvironmentSource::Snapshot(
++                    DefaultEnvironmentProvider::new(Some("none".into())).snapshot_inner(),
++                ),
++            });
++        }
+         let source = if let Some(config) = noise_environment_config_from_env()? {
+             PreparedEnvironmentSource::Noise(config)
+         } else {
+diff --git a/codex-rs/ext/image-generation/src/extension.rs b/codex-rs/ext/image-generation/src/extension.rs
+index e240e4a..d7219ae 100644
+--- a/codex-rs/ext/image-generation/src/extension.rs
++++ b/codex-rs/ext/image-generation/src/extension.rs
+@@ -41,6 +41,8 @@ impl ImageGenerationExtensionConfig {
+     fn from_config(config: &Config, resolve_save_root: &SaveRootResolver) -> Self {
+         Self {
+             available: config.model_provider.is_openai()
++                || (codex_core::remote_workspace::image_generation_enabled()
++                    && config.model_provider_id == "yuan_broker")
+                 || config.model_provider.requires_openai_auth
+                 || config.model_provider.uses_openai_actor_authorization(),
+             gif_enabled: config.features.image_generation_animation_enabled(),
+diff --git a/codex-rs/ext/image-generation/src/tool.rs b/codex-rs/ext/image-generation/src/tool.rs
+index 162b421..6270bb4 100644
+--- a/codex-rs/ext/image-generation/src/tool.rs
++++ b/codex-rs/ext/image-generation/src/tool.rs
+@@ -366,6 +366,10 @@ async fn save_image_generation_result(
+     call_id: &str,
+     result: &str,
+ ) -> Option<AbsolutePathBuf> {
++    // Both LOCAL_FS and executor fallback are forbidden for remote image output.
++    if codex_core::remote_workspace::enabled() {
++        return None;
++    }
+     let (output_dir, save_result) = match save_root {
+         Some(save_root) => {
+             let path = image_generation_artifact_path(
+@@ -517,6 +521,9 @@ async fn request_for_call_args(
+         ImageBackground::Opaque
+     };
+     let paths = args.referenced_image_paths.as_deref().unwrap_or_default();
++    if codex_core::remote_workspace::enabled() && !paths.is_empty() {
++        return Err(FunctionCallError::RespondToModel("REMOTE_IMAGE_PATH_DENIED: attach client images through Local Agent and use num_last_images_to_include".into()));
++    }
+     if paths.len() > MAX_EDIT_IMAGES {
+         return Err(FunctionCallError::RespondToModel(format!(
+             "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths"
+diff --git a/codex-rs/ext/skills/src/host_service.rs b/codex-rs/ext/skills/src/host_service.rs
+index 105e360..1c712ce 100644
+--- a/codex-rs/ext/skills/src/host_service.rs
++++ b/codex-rs/ext/skills/src/host_service.rs
+@@ -141,6 +141,104 @@ impl HostSkillsRequest<'_> {
+ }
+ 
+ impl HostSkillsService {
++    // Platform-owned projections contain only SKILL.md and invocation metadata.
++    // They never contain executable scripts or business files. Read a fresh
++    // catalog for every turn: disabled/deleted skills cannot survive a cache hit.
++    async fn managed_snapshot(&self, input: &HostSkillsLoadInput) -> HostSkillsSnapshot {
++        let empty = || HostSkillsSnapshot::new(Arc::new(Default::default()));
++        let Ok(cwd) = std::env::current_dir() else {
++            return empty();
++        };
++        let root = cwd.join("managed-skills");
++        let Ok(canonical_root) = std::fs::canonicalize(&root) else {
++            return empty();
++        };
++        let Ok(canonical_cwd) = std::fs::canonicalize(&cwd) else {
++            return empty();
++        };
++        if canonical_root != canonical_cwd.join("managed-skills") {
++            return empty();
++        }
++        if std::fs::canonicalize(root.join("catalog.json")).ok()
++            != Some(canonical_root.join("catalog.json"))
++        {
++            return empty();
++        }
++        let Ok(bytes) = std::fs::read(root.join("catalog.json")) else {
++            return empty();
++        };
++        // Managed catalog size follows the App Server/runtime capacity.
++        // Ownership and canonical path checks below still apply.
++        // Do not impose a separate platform product quota here.
++        let Ok(entries) = serde_json::from_slice::<Vec<String>>(&bytes) else {
++            return empty();
++        };
++        // All managed skill entries remain available to the native catalog.
++        // Ownership and canonical path checks below still apply.
++        // Do not impose a separate platform product quota here.
++        let filesystem = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
++        let mut roots = Vec::new();
++        for entry in entries {
++            let relative = std::path::Path::new(&entry);
++            if relative.components().count() != 2
++                || relative
++                    .components()
++                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
++            {
++                return empty();
++            }
++            let path = root.join(relative);
++            let Ok(canonical) = std::fs::canonicalize(&path) else {
++                return empty();
++            };
++            if canonical != canonical_root.join(relative) {
++                return empty();
++            }
++            // Reject links and unexpected files before the upstream recursive scanner.
++            let Ok(children) = std::fs::read_dir(&path) else {
++                return empty();
++            };
++            for child in children {
++                let Ok(child) = child else {
++                    return empty();
++                };
++                let Ok(kind) = child.file_type() else {
++                    return empty();
++                };
++                if kind.is_file() && child.file_name() == "SKILL.md" {
++                    if child.metadata().map(|m| m.len() > 65536).unwrap_or(true) {
++                        return empty();
++                    }
++                } else if kind.is_dir() && child.file_name() == "agents" {
++                    let Ok(metadata) = std::fs::read_dir(child.path()) else {
++                        return empty();
++                    };
++                    for item in metadata {
++                        let Ok(item) = item else {
++                            return empty();
++                        };
++                        if item.file_name() != "openai.yaml"
++                            || !item.file_type().map(|t| t.is_file()).unwrap_or(false)
++                            || item.metadata().map(|m| m.len() > 4096).unwrap_or(true)
++                        {
++                            return empty();
++                        }
++                    }
++                } else {
++                    return empty();
++                }
++            }
++            let Ok(path) = AbsolutePathBuf::try_from(path) else {
++                return empty();
++            };
++            roots.push(HostSkillRoot::host(path, SkillScope::User, &filesystem));
++        }
++        let rules = skill_config_rules_from_stack(&input.config_layer_stack);
++        HostSkillsSnapshot::new(Arc::new(
++            self.build_skill_outcome(input, roots, &rules, None).await,
++        ))
++    }
++
+     pub fn new(codex_home: AbsolutePathBuf, bundled_skills_enabled: bool) -> Self {
+         Self::new_with_restriction_product(codex_home, bundled_skills_enabled, Some(Product::Codex))
+     }
+@@ -232,6 +330,9 @@ impl HostSkillsService {
+         repository: Option<&dyn EnvironmentAccess>,
+         project_markers: Option<&dyn EnvironmentAccess>,
+     ) -> HostSkillsSnapshot {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return self.managed_snapshot(input).await;
++        }
+         // User and plugin roots retain host authority independently of the selected executor.
+         let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
+         let roots = self
+@@ -265,6 +366,9 @@ impl HostSkillsService {
+         input: &HostSkillsLoadInput,
+         fs: Arc<dyn ExecutorFileSystem>,
+     ) -> Vec<AbsolutePathBuf> {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return Vec::new();
++        }
+         let repository = FileSystemEnvironmentAccessor::unrestricted(&fs);
+         let host = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);
+         self.skill_roots_for_config(
+@@ -317,6 +421,9 @@ impl HostSkillsService {
+         repository: Option<&dyn EnvironmentAccess>,
+         request_root_snapshots: Option<&RequestSkillRootSnapshots>,
+     ) -> HostSkillsSnapshot {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return self.managed_snapshot(input).await;
++        }
+         let bundled_skills_enabled = bundled_skills_enabled_from_stack(&input.config_layer_stack);
+         if bundled_skills_enabled {
+             self.ensure_system_skills_installed();
+@@ -500,6 +607,9 @@ impl HostSkillsService {
+     }
+ 
+     fn ensure_system_skills_installed(&self) {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return;
++        }
+         if let Err(err) = install_system_skills(&self.codex_home) {
+             tracing::error!("failed to install system skills: {err}");
+         }
+diff --git a/codex-rs/features/src/lib.rs b/codex-rs/features/src/lib.rs
+index a1620ec..c4500f7 100644
+--- a/codex-rs/features/src/lib.rs
++++ b/codex-rs/features/src/lib.rs
+@@ -649,6 +649,9 @@ impl Features {
+     }
+ 
+     pub fn enabled(&self, f: Feature) -> bool {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++            return matches!(f, Feature::Goals);
++        }
+         self.enabled.contains(&f)
+     }
+ 
+diff --git a/codex-rs/git-utils/src/git_process.rs b/codex-rs/git-utils/src/git_process.rs
+index 80c3d18..a9dd362 100644
+--- a/codex-rs/git-utils/src/git_process.rs
++++ b/codex-rs/git-utils/src/git_process.rs
+@@ -30,6 +30,9 @@ impl Drop for KillGitProcessTreeOnDrop {
+ }
+ 
+ fn spawn_git_command(command: &mut Command) -> Option<(Child, KillGitProcessTreeOnDrop)> {
++    if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++        return None;
++    }
+     scrub_non_inheritable_env_vars(command.as_std_mut());
+     #[cfg(unix)]
+     command.process_group(0);
+diff --git a/codex-rs/git-utils/src/info.rs b/codex-rs/git-utils/src/info.rs
+index 3465016..12e0c2d 100644
+--- a/codex-rs/git-utils/src/info.rs
++++ b/codex-rs/git-utils/src/info.rs
+@@ -29,6 +29,9 @@ use crate::git_process::run_git_command_with_timeout_output;
+ /// directory. If you need Codex to work from such a checkout simply pass the
+ /// `--allow-no-git-exec` CLI flag that disables the repo requirement.
+ pub fn get_git_repo_root(base_dir: &Path) -> Option<PathBuf> {
++    if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++        return None;
++    }
+     let base = if base_dir.is_dir() {
+         base_dir
+     } else {
+@@ -77,6 +80,9 @@ pub async fn get_git_origin_url(cwd: &Path) -> Option<SanitizedGitUrl> {
+ /// Uses timeouts to prevent freezing on large repositories.
+ /// All git commands (except the initial repo check) run in parallel for better performance.
+ pub async fn collect_git_info(cwd: &Path) -> Option<GitInfo> {
++    if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++        return None;
++    }
+     // Check if we're in a git repository first
+     let is_git_repo = run_git_command_with_timeout(&["rev-parse", "--git-dir"], cwd)
+         .await?
+@@ -782,6 +788,9 @@ async fn diff_against_sha(git: &Path, cwd: &Path, sha: &GitSha) -> Option<String
+ mod diff_tests;
+ 
+ fn find_ancestor_git_entry(base_dir: &Path) -> Option<(PathBuf, PathBuf)> {
++    if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1") {
++        return None;
++    }
+     let mut dir = base_dir.to_path_buf();
+ 
+     loop {
+diff --git a/codex-rs/models-manager/src/manager.rs b/codex-rs/models-manager/src/manager.rs
+index cdc890e..14aef54 100644
+--- a/codex-rs/models-manager/src/manager.rs
++++ b/codex-rs/models-manager/src/manager.rs
+@@ -268,7 +268,13 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
+         let uses_codex_backend = self
+             .auth_manager()
+             .is_some_and(AuthManager::current_auth_uses_codex_backend);
+-        presets = ModelPreset::filter_by_auth(presets, uses_codex_backend);
++        presets = ModelPreset::filter_by_auth(
++            presets,
++            uses_codex_backend
++                || (std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1")
++                    && std::env::var("CODEX_REMOTE_AUTH_MODE").as_deref() == Ok("broker")
++                    && std::env::var("CODEX_REMOTE_MODEL_CATALOG").as_deref() == Ok("1")),
++        );
+ 
+         ModelPreset::mark_default_by_picker_visibility(&mut presets);
+ 
+@@ -939,6 +945,15 @@ impl OpenAiModelsManager {
+ 
+     // A runtime opt-out must hide catalogs fetched before the flag was disabled, too.
+     fn api_key_discovery_disabled(&self) -> bool {
++        // Broker catalogs serve remote clients; apply the exception to both refresh
++        // and cache reads, while retaining the caller's provider identity checks.
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1")
++            && std::env::var("CODEX_REMOTE_AUTH_MODE").as_deref() == Ok("broker")
++            && std::env::var("CODEX_REMOTE_MODEL_CATALOG").as_deref() == Ok("1")
++        {
++            return false;
++        }
++
+         self.uses_api_key_auth()
+             && !self.endpoint_client.has_command_auth()
+             && (!self.endpoint_client.supports_api_key_models()
+@@ -954,6 +969,12 @@ impl OpenAiModelsManager {
+     }
+ 
+     async fn should_refresh_models(&self) -> bool {
++        if std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1")
++            && std::env::var("CODEX_REMOTE_AUTH_MODE").as_deref() == Ok("broker")
++            && std::env::var("CODEX_REMOTE_MODEL_CATALOG").as_deref() == Ok("1")
++        {
++            return true;
++        }
+         self.endpoint_client.supports_gateway_catalog()
+             || self.endpoint_client.uses_codex_backend().await
+             || self.endpoint_client.has_command_auth()
+@@ -980,7 +1001,10 @@ impl OpenAiModelsManager {
+             .models
+             .iter()
+             .any(|model| model.visibility == ModelVisibility::List)
+-            && (self.supports_api_key_discovery()
++            && ((std::env::var("CODEX_REMOTE_WORKSPACE").as_deref() == Ok("1")
++                && std::env::var("CODEX_REMOTE_AUTH_MODE").as_deref() == Ok("broker")
++                && std::env::var("CODEX_REMOTE_MODEL_CATALOG").as_deref() == Ok("1"))
++                || self.supports_api_key_discovery()
+                 || self.auth_manager.as_ref().is_some_and(|auth_manager| {
+                     auth_manager
+                         .auth_mode()

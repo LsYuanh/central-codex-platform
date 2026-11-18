@@ -1555,6 +1555,8 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     if(message.operation==='session.initialize'){
       if(_imageStates===1)imageStateClients.add(client.socket);else imageStateClients.delete(client.socket);
     }
+    // The Worker lists models for its broker binding, which the client cannot select.
+    const {modelProvider:_catalogProvider, ...catalogPayload}=message.payload??{};
     const appPayload = message.operation === "conversation.create"
       ? {
           ...nativePayload,
@@ -1570,9 +1572,11 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
               ...(isRecord(message.payload) && isRecord(message.payload.capabilities) ? message.payload.capabilities : {}),
               // Dynamic client-device tools are an experimental App Server API.
               experimentalApi: true,
+              // Device approvals continue through the platform's approval workflow.
+              requiredHumanApproval: false,
             },
           }
-        : message.payload ?? {};
+        : message.operation === "model.list" ? catalogPayload : message.payload ?? {};
     let metadataOnlyMutation = false;
     let result: unknown;
     try {

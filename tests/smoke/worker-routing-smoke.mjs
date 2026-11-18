@@ -35,8 +35,8 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  const q=JSON.parse(line);if(!q.method){responses.push(q);fs.writeFileSync('responses.json',JSON.stringify(responses));return;}
  if(q.method==='model/list'&&q.params.fixture==='crash')process.exit(27);
  let result={};
- if(q.method==='initialize')result={userAgent:'routing-protocol-fixture yuan-zhou-remote-workspace/1'+(q.params.clientInfo?.name==='legacy-runtime'?'':' yuan-zhou-conversation-read/1')+(process.env.TEST_DEVICE_REVIEW==='1'?' yuan-zhou-device-approval/1':'')};
- if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes};
+ if(q.method==='initialize')result={userAgent:'routing-protocol-fixture yuan-zhou-remote-workspace/1'+(q.params.clientInfo?.name==='legacy-runtime'?'':' yuan-zhou-conversation-read/1')+(process.env.TEST_DEVICE_REVIEW==='1'?' yuan-zhou-device-approval/1':''),requiredHumanApproval:q.params.capabilities?.requiredHumanApproval};
+ if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes,catalogParams:q.params};
  if(q.method==='thread/delete'){
    deletes.push(q.params.threadId);
    if(fs.existsSync('deny-delete')){out([{id:q.id,error:{code:-32602,message:'REMOTE_WORKSPACE_UNSUPPORTED: thread/delete'}}]);return;}
@@ -68,7 +68,11 @@ async function device(login){if(testClientUpdates)return tokenDevice(login);cons
  socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'routing-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','workspace/context','workspace/read_text','workspace/apply_patch']}})));await until(()=>ready,'Agent fixture hello');return paired;}
 async function emit(index,messages){const path=join(runtimeDirs[index],'inbox.json'),temp=path+'.tmp';await writeFile(temp,JSON.stringify(messages));await rename(temp,path);await until(async()=>{try{await access(path);return false;}catch{return true;}},'fixture reads message batch');}
 const approval=threadId=>({id:'reused-upstream-approval',method:'item/tool/requestUserInput',params:{threadId,questions:[{id:'secret',question:'ALICE_PRIVATE_PROMPT'}]}});
-async function init(ui,name='worker-routing-protocol-fixture'){await ui.request('session.initialize',{clientInfo:{name,version:'1'}});const info=await ui.request('model.list');workerPids.add(info.pid);return info.pid;}
+async function init(ui,name='worker-routing-protocol-fixture'){
+ const initialized=await ui.request('session.initialize',{clientInfo:{name,version:'1'},capabilities:{requiredHumanApproval:true}});
+ assert.equal(initialized.requiredHumanApproval,false);
+ const info=await ui.request('model.list');workerPids.add(info.pid);return info.pid;
+}
 
 async function tokenDevice(login){
  const user=(await post('/auth/me',{},login.accessToken)).user;
@@ -113,7 +117,12 @@ try{
  adminToken=la.accessToken;
  const da=await device(la),db=await device(lb);let a=await client(la,da);const b=await client(lb,db);
  const pidA=await init(a),pidB=await init(b,'legacy-runtime');assert.notEqual(pidA,pidB);
+ const catalogOptions={cursor:'page-two',limit:20,includeHidden:false};
+ const catalog=await a.request('model.list',{...catalogOptions,modelProvider:'other-provider'});
+ assert.deepEqual(catalog.catalogParams,catalogOptions);
+ pass('model.list keeps the Worker provider and forwards pagination');
  const threadId=(await a.request('conversation.create')).thread.id;
+ await assert.rejects(a.request('conversation.turn.create',{threadId,responsesapiClientMetadataPatch:{fixture:'unexpected'}}),/REMOTE_POLICY_OVERRIDE/);
  const otherDevice=await device(la),other=await client(la,otherDevice);await init(other);
  const targetId=(await other.request('conversation.create')).thread.id;
  await other.request('conversation.archive',{threadId:targetId});

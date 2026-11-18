@@ -92,6 +92,24 @@
         "path": "adaptations/0.163.0-device-approval.patch",
         "sha256": "e68ad75829f257cc90a2795833e7c9f8e2d492e9a77fa2be1386570e000deec6"
       }
+    },
+    "0.169.1": {
+      "commit": "c376cf7396eff83ce4c6ac61b9553df142e7a0be",
+      "archiveSha256": "fa1b77e49aad2309cf6f5f9d343911aef047c266f68da81d6fbf40ce5f3206d3",
+      "path": "adaptations/0.159.2.patch",
+      "sha256": "3c58220a3654691ea028cdf7a22d1917be10c57b06253b09c801a89e629c2e89",
+      "platforms": [
+        "darwin"
+      ],
+      "scope": "Mac GPT-6.2 model catalog upgrade with remote workspace restrictions adapted to the refactored tool, skill, project discovery and model catalog entry points. Synchronous device approval uses the updated Guardian request fields.",
+      "basePatch": {
+        "path": "adaptations/0.169.1-base.patch",
+        "sha256": "104e81e2ee159eaa289c8d9c1ab703c0e46fa7d32a910cce36ca38e6a1d9cbde"
+      },
+      "deviceApprovalPatch": {
+        "path": "adaptations/0.169.1-device-approval.patch",
+        "sha256": "e19b2ff7ddb03014a693ddec065930796223172a122b2b0d979dd83df27f8696"
+      }
     }
   }
 }

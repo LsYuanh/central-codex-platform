@@ -1,0 +1,58 @@
+{
+  "date": "2026-11-18",
+  "status": "deployed",
+  "catalogProbe": {
+    "sameCentralAccount": true,
+    "0.163.0": { "modelCount": 10, "gpt62Reported": [] },
+    "0.169.1": { "modelCount": 12, "gpt62Reported": ["gpt-6.2-sol", "gpt-6.2-astra"] },
+    "minimumClientVersionForBoth": "0.166.0"
+  },
+  "central": {
+    "appVersion": "0.1.12",
+    "runtimeVersion": "0.169.1",
+    "runtimeCommit": "c376cf7396eff83ce4c6ac61b9553df142e7a0be",
+    "packageId": "macos-arm64-node24-qa1-9262957363a8e5f4",
+    "manifestSha256": "9262957363a8e5f4be907de54bc1a54d660e3b86046e50b65d52f860346e6069",
+    "fileCount": 876,
+    "updateSequenceFloor": 1794971470926,
+    "revisionBefore": 23,
+    "revisionAfter": 24,
+    "dmg": { "bytes": 229683499, "sha256": "41fb6277cb03a3851af25e324851871fbd6835c9ec740328889e7e9c565e0613" },
+    "previousAppAndCompleteProfileBackedUp": true,
+    "installedGatewayMatchesListeningProcess": true,
+    "otherCentralConfigurationVerified": true,
+    "clientUpdateManifestMatchesBackup": true,
+    "finalClients": 1,
+    "finalDevices": 1,
+    "finalActiveTurns": 0,
+    "finalModelAccess": "ready"
+  },
+  "validation": {
+    "sourceReplayAndSchemaVerified": true,
+    "combinedPatchSha256": "f03d7ea17267d90161af6f425b33de6354513c9749ab183fbf7300f68a0c6b0a",
+    "macCandidateBuildStepsPassed": 19,
+    "strictAdHocSignatureAndDmgVerified": true,
+    "nativePackagePreflightAndSwitchPassed": true,
+    "gatewayTypeScriptAndWorkerRoutingPassed": true,
+    "isolated": {
+      "gpt-6.2-sol": { "turnCompleted": true, "fileReads": 2, "powershellRuns": 1, "historyResumed": true },
+      "gpt-6.2-astra": { "turnCompleted": true, "fileReads": 2, "powershellRuns": 1, "historyResumed": true }
+    },
+    "formal": {
+      "gpt-6.2-sol": { "turnCompleted": true, "fileReads": 2, "powershellRuns": 1, "historyResumed": true },
+      "gpt-6.2-astra": {
+        "readOnlyTurnCompleted": true,
+        "fileReadsInCompletedTurn": 1,
+        "historyResumed": true,
+        "multiStepAttemptOutcomes": ["device tool failure", "response stream disconnected after successful Windows file and PowerShell operations"]
+      }
+    },
+    "temporaryDevicesRevoked": true,
+    "isolatedGatewayStopped": true
+  },
+  "remaining": [
+    "The formal Astra turn that included PowerShell did not complete. The separate formal read-only turn and full isolated turn completed.",
+    "The existing browser picker smoke failed the 400 px layout assertion after its desktop selections.",
+    "Windows central runtime, Developer ID signing, notarization and long-running network stability are outside this acceptance."
+  ]
+}

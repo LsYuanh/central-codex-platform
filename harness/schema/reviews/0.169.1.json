@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "version": "0.169.1",
+  "commit": "c376cf7396eff83ce4c6ac61b9553df142e7a0be",
+  "schema": {
+    "stable": {
+      "baseSha256": "dfd6f7197d4caa6a240c49984d6d2441ba768ca38a657dc92e2d48f726548476",
+      "sha256": "0213200411a08a1e60a132241ed97376af7312b518d9a3097183b35bf24fcf86"
+    },
+    "experimental": {
+      "baseSha256": "d12fa7acdd7a0067879e7ae2b228cd19a4256b9a18dc6a6557676fcfa500a6ce",
+      "sha256": "015daa0d0c1f645c1085ca11ae8e2057d02df357b50f2eaa5fc3b6726972014f"
+    }
+  },
+  "review": [
+    "Compared both precomputed snapshots against the exact 0.163.0 review. The platform and remote runtime keep the same RPC allowlists. Provider configuration, feedback, account security, thread sections and queues, human-command approvals, and raw environment or turn settings operations remain outside the supported platform contract.",
+    "ModelListParams gains optional modelProvider. The gateway keeps selection bound to the Worker provider and forwards existing pagination and visibility options. Model descriptors and reasoning efforts retain their wire fields.",
+    "Initialization introduces requiredHumanApproval. The gateway keeps it off; existing device approvals continue through the platform and synchronous remote Guardian. Turn metadata patches are rejected on the remote gateway routes, and steering retains its existing allowed parameters.",
+    "History changes add item timestamps, answer presentation metadata, image input metadata, and optional filters. Existing thread, turn, item and pagination identifiers are preserved. Turn completion remains turn/completed and does not depend on telemetry. Attached-thread and environment settings operations remain unavailable.",
+    "Changes to hook, OAuth, account, MCP and process notifications are metadata. New error variants still follow the existing turn failure path. Native validation and real model/device acceptance are separate gates for this Mac candidate."
+  ]
+}

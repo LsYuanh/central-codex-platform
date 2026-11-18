@@ -17,6 +17,20 @@ The source tar, extracted repository, build products and logs are excluded by `.
 
 ## Build and protocol
 
+### 0.169.1 Mac deployment for GPT-6.2 (2026-11-18)
+
+The same central Codex account returned 10 catalog entries to 0.163.0 and 12
+to 0.169.1. The two additional entries were GPT-6.2 Sol and Astra, both with
+`minimal_client_version: 0.166.0`. The Darwin-only candidate pins the exact
+0.169.1 source and protocol snapshots, adapts the remote workspace patch to
+refactored tool, skill, project discovery and model catalog entry points, and
+sets the new Guardian permission-context field to absent for client-device
+operations. The gateway keeps model discovery tied to the Worker provider and
+continues to route device approvals through the platform. The Mac candidate
+passed all 19 release steps and shipped in the locally trusted central bundle.
+See the [model authentication manual](../docs/模型认证维护手册.md) and
+[validation record](verification/gpt62-central-01691-20261118.json).
+
 ### v2 channel and native activation (2026-10-22)
 
 Source `cde1b12` passed hosted run `39723948841` and protected signing publication.
