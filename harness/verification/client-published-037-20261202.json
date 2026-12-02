@@ -1,0 +1,113 @@
+{
+  "version": "0.3.7",
+  "date": "2026-12-02",
+  "sourceCommit": "f930009e9030cbd85ec59434a1ad117316ad3f98",
+  "github": {
+    "url": "https://github.com/LsYuanh/central-codex-platform/releases/tag/v0.3.7",
+    "releaseId": 465694055,
+    "tag": "v0.3.7",
+    "assets": [
+      {
+        "file": "SHA256SUMS.txt",
+        "bytes": 804,
+        "sha256": "9da4d115c73992abd6ad9632c109e8eaad295a802350ee09dfb6fa01523c8c3d",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-aarch64.app.tar.gz",
+        "bytes": 21389144,
+        "sha256": "43b9ba9c51b412579984577c7ef1993c5de208dcf298e1422d5a4e2c31ef934d",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-aarch64.app.tar.gz.sig",
+        "bytes": 424,
+        "sha256": "59bf6656ddd910ce528b6694512ef2c7abce736039a016e8b7ce4e8083c9b1aa",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-macos-aarch64.dmg",
+        "bytes": 24209300,
+        "sha256": "14a7d4b21731185c3ebd6bd3fae204db99f2bc3738d9dce75cf02275a2eade26",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-macos-x64.dmg",
+        "bytes": 25863547,
+        "sha256": "a0db0abfed8f2673476df2b054359ca8280c290a12b81e5df49eb075ab9b97ef",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-windows-x64-setup.exe",
+        "bytes": 15229420,
+        "sha256": "984b63d58d21fc643f503741df3d95c60ee4f33f9f6f1863c965cbae12cd019a",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-windows-x64-setup.exe.sig",
+        "bytes": 416,
+        "sha256": "77ec7c72904b9b78a68b26291064f6883fa5222ba8f2db723eea4cc521e545c9",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-x64.app.tar.gz",
+        "bytes": 22827746,
+        "sha256": "754ca82efa87f8e6c93671737d833cfb3ec9209382112a21ea44bdaac476a5d7",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.7-x64.app.tar.gz.sig",
+        "bytes": 420,
+        "sha256": "2843520d120a754901a52e3f5bcb5e0f5b9acf1409f76c1fe4a529c5a2c95276",
+        "publicDownloadVerified": true
+      }
+    ],
+    "latestVerified": true
+  },
+  "channel": {
+    "previousVersion": "0.3.6",
+    "authenticatedCentralDownloads": true,
+    "authenticatedLanDownloads": true,
+    "windowsNativeRelayDownloadVerified": true,
+    "fixedUpdaterPublicKeyVerified": true,
+    "releaseFiles": [
+      {
+        "file": "0.3.7-windows-x86_64.exe",
+        "sha256": "984b63d58d21fc643f503741df3d95c60ee4f33f9f6f1863c965cbae12cd019a",
+        "bytes": 15229420
+      },
+      {
+        "file": "0.3.7-darwin-aarch64.app.tar.gz",
+        "sha256": "43b9ba9c51b412579984577c7ef1993c5de208dcf298e1422d5a4e2c31ef934d",
+        "bytes": 21389144
+      },
+      {
+        "file": "0.3.7-darwin-x86_64.app.tar.gz",
+        "sha256": "754ca82efa87f8e6c93671737d833cfb3ec9209382112a21ea44bdaac476a5d7",
+        "bytes": 22827746
+      }
+    ],
+    "testDevicesRevoked": true,
+    "centralServiceRestarted": false,
+    "relayRestarted": false
+  },
+  "packaging": {
+    "windowsPayloadMatched": true,
+    "privateBuildPathCheck": true,
+    "macAdHocCodeSignAndDmgVerified": true,
+    "packagedAgentDocumentRegression": [
+      "windows-x86_64",
+      "darwin-aarch64",
+      "darwin-x86_64"
+    ],
+    "minimumMacOS": {
+      "appleSiliconApp": "11.0",
+      "intelApp": "13.0",
+      "pdfium": "12.0"
+    }
+  },
+  "unverified": [
+    "fullInstalledClientUpgrade",
+    "physicalIntelMacOnVentura"
+  ]
+}
