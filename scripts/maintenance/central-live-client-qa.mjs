@@ -47,7 +47,15 @@ async function request(operation,payload={},timeout=45000){
   const requestId=randomUUID();let resolve,reject;const response=new Promise((r,j)=>{resolve=r;reject=j;});
   pending.set(requestId,{resolve,reject,operation});send({type:'request',requestId,operation,payload});
   const timer=setTimeout(()=>{pending.delete(requestId);reject(Error('QA_RPC_TIMEOUT'));},timeout);
-  try{return await response;}finally{clearTimeout(timer);pending.delete(requestId);}
+  try{
+    const result=await response;
+    // A catalog entry alone cannot prove that the Worker selected the requested model.
+    if(operation==='conversation.create'&&payload.model){
+      check(result?.model===payload.model,'QA_THREAD_MODEL_MISMATCH');
+      emit({phase:'model-selected',model:result.model});
+    }
+    return result;
+  }finally{clearTimeout(timer);pending.delete(requestId);}
 }
 function gatewayMessage(message){
   if(message.type==='response'){
@@ -121,7 +129,7 @@ try{
   const gateway=new URL(config.gateway);check(gateway.protocol==='wss:'&&(formal4510?gateway.hostname===formalHost()&&gateway.port==='4510':['localhost','127.0.0.1'].includes(gateway.hostname)&&gateway.port&&gateway.port!=='4510')&&gateway.pathname==='/ws'&&!gateway.search&&!gateway.hash&&!gateway.username&&!gateway.password,'QA_TARGET_INVALID');
   config.agentBinary=regular(config.agentBinary);config.helperBinary=regular(config.helperBinary);if(config.caPath)config.caPath=regular(config.caPath);else check(config.code?.startsWith("yzpair1."),"QA_CA_REQUIRED");
   check(path.isAbsolute(config.workspace)&&path.isAbsolute(config.output)&&!existsSync(config.output),'QA_OUTPUT_INVALID');
-  check(['gpt-6-astra','gpt-6-sol','gpt-6.1-sol','gpt-6.2-sol','gpt-6.2-astra'].includes(config.model),'QA_MODEL_INVALID');
+  check(['gpt-6-astra','gpt-6-sol','gpt-6.1-sol','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra'].includes(config.model),'QA_MODEL_INVALID');
   check(typeof config.code==='string'&&(/^[A-Za-z0-9_-]{43}$/.test(config.code)||config.code.length<=98304&&/^yzpair1\.[A-Za-z0-9_-]+$/.test(config.code)),'QA_PAIR_CODE_INVALID');
   const workspace=realpathSync(config.workspace),root=path.dirname(workspace),tokenRoot=path.join(root,'central-live-token-data');
   check(lstatSync(workspace).isDirectory()&&!lstatSync(config.workspace).isSymbolicLink()&&!existsSync(tokenRoot),'QA_WORKSPACE_INVALID');

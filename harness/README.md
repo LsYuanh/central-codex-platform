@@ -17,6 +17,25 @@ The source tar, extracted repository, build products and logs are excluded by `.
 
 ## Build and protocol
 
+### Mac App Server 0.177.4 for GPT-6.3 Astra (2026-12-14)
+
+The central account returned 12 entries for 0.169.1 and 13 for 0.177.4.
+The new `gpt-6.3-astra` entry requires `minimal_client_version: 0.177.0`.
+The Broker continues to report the actual runtime version. The desktop
+reads the authenticated catalog and does not need a model-specific change.
+
+The Darwin candidate uses Rust 1.99.1 and three pinned patches. Request
+validation runs before both initialization and ordinary dispatch. The image
+extension receives the broker capability from the host. Remote question
+tools keep their plain name in both the tool definition and the dispatcher
+so plan-mode questions continue to reach existing clients. Goal tools share
+the upstream `goals` namespace and only `get_goal` is available for use
+in plan mode. Device review
+accepts only successful text content from the prepared operation. A null
+side-chat field on a typed delete request cannot authorize other deletions.
+See the [protocol review](schema/reviews/0.177.4.json) and the
+[model access manual](../docs/模型认证维护手册.md).
+
 ### 0.169.1 Mac deployment for GPT-6.2 (2026-11-18)
 
 The same central Codex account returned 10 catalog entries to 0.163.0 and 12

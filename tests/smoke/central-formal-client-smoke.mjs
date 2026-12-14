@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 if(process.platform!=='win32')throw Error('WINDOWS_REQUIRED');
 const model=process.env.CENTRAL_QA_MODEL??'gpt-6-astra';
-if(!['gpt-6-astra','gpt-6-sol','gpt-6.2-sol','gpt-6.2-astra'].includes(model))throw Error('INVALID_QA_MODEL');
+if(!['gpt-6-astra','gpt-6-sol','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra'].includes(model))throw Error('INVALID_QA_MODEL');
 const remote=remoteRoot();
 // The deployed Mac checkout is migrated separately from this local workspace.
 const remoteLayout=process.env.CENTRAL_REMOTE_SOURCE_LAYOUT??'root';

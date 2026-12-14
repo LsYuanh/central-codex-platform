@@ -1,0 +1,22 @@
+diff --git a/codex-rs/app-server/src/lib.rs b/codex-rs/app-server/src/lib.rs
+index 194719f..30c0c1a 100644
+--- a/codex-rs/app-server/src/lib.rs
++++ b/codex-rs/app-server/src/lib.rs
+@@ -546,6 +546,17 @@ pub async fn run_main_with_transport_options(
+         loader_overrides,
+         test_user_config_file_from_env(),
+     )?;
++    #[cfg(target_os = "macos")]
++    let loader_overrides = {
++        let mut overrides = loader_overrides;
++        if codex_core::remote_workspace::enabled() {
++            // Isolated Workers use explicit policy inputs, not host preference IPC.
++            // Preserve supplied managed policy and all file-based requirements.
++            overrides.managed_preferences_base64.get_or_insert_with(String::new);
++            overrides.macos_managed_config_requirements_base64.get_or_insert_with(String::new);
++        }
++        overrides
++    };
+     let (transport_event_tx, mut transport_event_rx) =
+         mpsc::channel::<TransportEvent>(CHANNEL_CAPACITY);
+     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(CHANNEL_CAPACITY);

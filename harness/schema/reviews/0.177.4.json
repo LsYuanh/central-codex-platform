@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "version": "0.177.4",
+  "commit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+  "schema": {
+    "stable": {
+      "baseSha256": "dfd6f7197d4caa6a240c49984d6d2441ba768ca38a657dc92e2d48f726548476",
+      "sha256": "fd1beb9526f57e089e6c0391cd3c0966e2687fda3cc7763c6e5b91a985a3ce32"
+    },
+    "experimental": {
+      "baseSha256": "d12fa7acdd7a0067879e7ae2b228cd19a4256b9a18dc6a6557676fcfa500a6ce",
+      "sha256": "e1bcb9e0dcd6034d2f05b342c34033b10728124f2d1b0d9ef029c668fcc148b0"
+    }
+  },
+  "review": [
+    "Compared stable and experimental exports with the reviewed 0.169.1 snapshots. Model list adds access metadata. Model IDs, catalog pagination, reasoning efforts, and the Worker provider binding remain unchanged.",
+    "Dynamic calls now advertise a supported result format. The existing contentItems and success response remains valid. Device preparation accepts only successful text content from that variant. Structured results cannot authorize device execution.",
+    "Thread deletion may serialize savedSideChatIds as null, but no list is allowed. Search MCP and program enrollment overrides are denied. New environment attachment, filesystem, account voice, provider, search, and metadata APIs remain outside the remote method allowlist. The removed experimental current time method was unused.",
+    "Thread and turn payloads add metadata and item variants. Existing turn/completed, thread identifiers, tool events and history pagination remain in use. No new host input or execution capabilities are enabled."
+  ]
+}

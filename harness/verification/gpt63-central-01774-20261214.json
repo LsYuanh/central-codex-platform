@@ -1,0 +1,61 @@
+{
+  "date": "2026-12-14",
+  "status": "deployed",
+  "model": "gpt-6.3-astra",
+  "catalogProbe": {
+    "sameCentralAccount": true,
+    "0.169.1": { "modelCount": 12, "astra63Listed": false },
+    "0.177.4": { "modelCount": 13, "astra63Listed": true },
+    "minimumClientVersion": "0.177.0"
+  },
+  "central": {
+    "appVersion": "0.1.12",
+    "runtimeVersion": "0.177.4",
+    "runtimeCommit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+    "packageId": "macos-arm64-node24-qa1-099b9d41298ebe50",
+    "manifestSha256": "099b9d41298ebe50460239ca8bebbcd0a2e3903a266475ed19332b72b1f6c052",
+    "fileCount": 876,
+    "updateSequenceFloor": 1797216214222,
+    "revisionBefore": 24,
+    "revisionAfter": 25,
+    "dmg": { "bytes": 244143603, "sha256": "e446c99af20baa7508a238fa017c97d10ad3c493fe6171a6ca7c3bc57fe58e3c" },
+    "previousAppAndCompleteProfileBackedUp": true,
+    "stoppedProfileComparedBeforeSwitch": true,
+    "installedGatewayMatchesListeningProcess": true,
+    "otherCentralConfigurationVerified": true,
+    "clientUpdateManifestMatchesBackup": true,
+    "finalClients": 1,
+    "finalDevices": 1,
+    "finalActiveTurns": 0,
+    "finalModelAccess": "ready"
+  },
+  "validation": {
+    "combinedPatchSha256": "1f7d67d4ddf525065b7b43c2e0d3598380b2c5572742550e4f963949d650537b",
+    "sourceReplayAndSchemaVerified": true,
+    "macCandidateBuildStepsPassed": 19,
+    "strictAdHocSignatureAndDmgVerified": true,
+    "nativePackagePreflightAndSwitchPassed": true,
+    "localRuntimeTestsPassed": 25,
+    "windowsWorkerRoutingChecksPassed": 11,
+    "isolated": {
+      "selectedModelVerified": true, "turnCompleted": true, "fileReads": 2,
+      "powershellRuns": 1, "randomProofVerified": true, "historyResumed": true
+    },
+    "formal": {
+      "selectedModelVerified": true,
+      "agentReconnectVerified": true,
+      "firstScriptAttempt": "DEVICE_REVIEW_DENIED due to possible duplicate execution. No retry of the script.",
+      "fileOnly": { "turnCompleted": true, "fileReads": 1, "randomProofVerified": true, "historyResumed": true },
+      "independentReadOnlyCommand": {
+        "turnCompleted": true, "fileReads": 1, "powershellGetContentRuns": 1,
+        "randomProofVerified": true, "historyResumed": true
+      }
+    },
+    "temporaryDevicesRevoked": true,
+    "isolatedGatewayStopped": true
+  },
+  "remaining": [
+    "The formal script-writing scenario did not pass. The successful formal command only read a separate test file.",
+    "No desktop UI, persistent-mode, Windows central, Developer ID, notarization or rollback drill acceptance in this run."
+  ]
+}

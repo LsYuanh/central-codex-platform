@@ -19,7 +19,16 @@ const rpc=(method,params={})=>new Promise((resolve,reject)=>{
   pending.set(id,{resolve:r=>{clearTimeout(timer);r.error?reject(Error(JSON.stringify(r.error))):resolve(r.result);}});send({id,method,params});
 });
 const until=async(test,label)=>{const deadline=Date.now()+35000;while(!test()){if(failure)throw failure;if(Date.now()>deadline)throw Error(`timeout ${label}: ${stderr.slice(-2000)}`);await new Promise(r=>setTimeout(r,50));}};
-const tool=(name,args)=>({type:'function_call',call_id:`call-${requests.length}`,name,arguments:JSON.stringify(args)});
+const tool=(name,args)=>{
+  // Follow the actual advertised wire name on both sides of the 0.177 namespace change.
+  const goals=requests.at(-1).body.tools.filter(t=>t.type==='namespace'&&t.name==='goals');
+  if(name==='update_goal'&&goals.length){
+    assert.equal(goals.length,1);
+    assert(goals[0].tools.some(t=>t.name===name));
+    return {type:'function_call',namespace:'goals',call_id:`call-${requests.length}`,name,arguments:JSON.stringify(args)};
+  }
+  return {type:'function_call',call_id:`call-${requests.length}`,name,arguments:JSON.stringify(args)};
+};
 const answer=text=>({type:'message',id:`answer-${requests.length}`,role:'assistant',content:[{type:'output_text',text}]});
 const model=createServer(async(req,res)=>{
   try{

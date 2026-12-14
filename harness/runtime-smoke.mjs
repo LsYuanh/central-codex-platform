@@ -86,6 +86,10 @@ try {
     ['thread/readState/update',{threadId:'fixture',expectedRevision:'fixture',operation:{type:'read'}}],
     ['account/gatewayOAuth/read',null],['account/gatewayOAuth/login',null],['account/gatewayOAuth/cancel',null],
     ['account/bedrock/checkGovCloudRequirements',{}],
+    ['fs/createUniqueDirectory',{path:sideEffect}],
+    ['thread/environment/attach',{threadId:'fixture',turnId:'fixture',environmentId:'fixture',cwd:worker}],
+    ['modelProvider/default/set',{providerId:'fixture'}],
+    ['account/voiceSettings/read',null],
   ]) {
     // Older pinned runtimes can reject unknown methods during deserialization;
     // known routes must reach our denylist with valid required parameters.
@@ -127,7 +131,12 @@ try {
   assert.equal(completed.params.turn.status,'completed',JSON.stringify(completed));
   assert.equal(requests.length,4);
   assert.match(JSON.stringify(requests[0]),/MANAGED_SKILL_BODY_NATIVE_LOADED/);
-  const tools=requests[0].tools.map(tool=>tool.name);
+  const tools=requests[0].tools.flatMap(tool=>{
+    if(tool.type!=='namespace'||tool.name!=='goals')return [tool.name];
+    const names=tool.tools.map(t=>t.name);
+    assert(names.length&&names.every(name=>['get_goal','create_goal','update_goal'].includes(name)));
+    return names;
+  });
   for(const name of ['device_workspace_context','device_skill_draft','update_plan','request_user_input'])assert(tools.includes(name),name);
   assert(tools.every(name=>['device_workspace_context','device_skill_draft','update_plan','request_user_input','get_goal','create_goal','update_goal'].includes(name)),JSON.stringify(tools));
   assert.equal(dynamicCalls,2);

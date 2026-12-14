@@ -110,6 +110,24 @@
         "path": "adaptations/0.169.1-device-approval.patch",
         "sha256": "e19b2ff7ddb03014a693ddec065930796223172a122b2b0d979dd83df27f8696"
       }
+    },
+    "0.177.4": {
+      "commit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+      "archiveSha256": "0c71bd9178da8c80ff6a5bd020ff599b505fb78b9a8e5e866f2f557588417192",
+      "path": "adaptations/0.177.4-policy.patch",
+      "sha256": "2e850205a463454131bb009e38a593e09edf94050426780c6127d23a955cfe09",
+      "platforms": [
+        "darwin"
+      ],
+      "scope": "Mac GPT-6.3 Astra catalog. Validate typed requests before initialization and dispatch, isolate environment context and image generation, retain managed preferences and synchronous device review for content-item replies.",
+      "basePatch": {
+        "path": "adaptations/0.177.4-base.patch",
+        "sha256": "3d3591258e6692054dc343528a5514ae32be662fbd8833ba151b932069effa26"
+      },
+      "deviceApprovalPatch": {
+        "path": "adaptations/0.177.4-device-approval.patch",
+        "sha256": "65e1ea90bf8389d4490d1eddad643d8adceeda4e2f3fabdfb239d65eb45bb5ba"
+      }
     }
   }
 }

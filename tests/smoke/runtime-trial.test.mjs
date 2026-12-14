@@ -90,7 +90,20 @@ test('0.163.0 preserves the older adaptation and changes only cancellation/shell
     'a/codex-rs/core/src/session/session.rs',
   ]);
 });
-for(const version of ['0.159.2','0.163.0'])test(`reviewed ${version} schema requires exact release, commit, baseline and candidate bytes`,()=>{
+test('GPT-6.3 Astra Mac runtime binds the reviewed protocol and all three overlays',()=>{
+  const pin=JSON.parse(readFileSync(new URL('../../harness/upstream.json',import.meta.url)));
+  const review=JSON.parse(readFileSync(new URL('../../harness/schema/reviews/0.177.4.json',import.meta.url)));
+  const candidate=pin.candidatePatches[review.version];
+  const patches=upstreamPatches(pin,review.version,review.commit,'darwin');
+  assert.deepEqual(patches,[candidate.basePatch,candidate,candidate.deviceApprovalPatch]);
+  assert.throws(()=>upstreamPatches(pin,review.version,review.commit,'win32'),/PLATFORM_UNREVIEWED/);
+  for(const spec of patches){
+    const bytes=readFileSync(new URL('../../harness/'+spec.path,import.meta.url));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'),spec.sha256);
+  }
+});
+
+for(const version of ['0.159.2','0.163.0','0.177.4'])test(`reviewed ${version} schema requires exact release, commit, baseline and candidate bytes`,()=>{
   const review=JSON.parse(readFileSync(new URL(`../../harness/schema/reviews/${version}.json`,import.meta.url)));
   const candidate={version:review.version,commit:review.commit};
   for(const mode of ['stable','experimental']){
