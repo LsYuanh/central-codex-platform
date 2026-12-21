@@ -13,8 +13,9 @@ import {WebSocket} from 'ws';
 import {PlatformAuth} from '../../services/central-gateway/dist/platform-auth.js';
 
 const testTransport=process.argv.includes('--transport');
+const testAgents=process.argv.includes('--agents');
 const testClientUpdates=process.argv.includes('--client-updates')||testTransport;
-const testDeviceReview=process.argv.includes('--device-approval')||testClientUpdates;
+const testDeviceReview=process.argv.includes('--device-approval')||testClientUpdates||testAgents;
 let adminToken;
 const root=await mkdtemp(join(tmpdir(),'worker-routing-'));
 const sockets=[],processes=[],workerPids=new Set(),checks=[],agentRequests=[];
@@ -30,6 +31,7 @@ const users=[await auth.createUser('alice',password,'admin'),await auth.createUs
 const fixtureCode=String.raw`
 const fs=require('node:fs'),rl=require('node:readline');let responses=[],next=0,reads=0,lastTools=[],deletes=[];
 const receiptHistory=new Map();let receiptCalls=0;
+const agentCalls=[];let agentTurn=0;
 fs.writeFileSync('pid',String(process.pid));
 const out=messages=>process.stdout.write(messages.map(m=>JSON.stringify(m)+'\n').join(''));
 rl.createInterface({input:process.stdin}).on('line',line=>{
@@ -38,6 +40,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  let result={};
  if(q.method==='initialize')result={userAgent:'routing-protocol-fixture yuan-zhou-remote-workspace/1'+(q.params.clientInfo?.name==='legacy-runtime'?'':' yuan-zhou-conversation-read/1')+(process.env.TEST_DEVICE_REVIEW==='1'?' yuan-zhou-device-approval/1':''),requiredHumanApproval:q.params.capabilities?.requiredHumanApproval};
  if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes,catalogParams:q.params};
+ if(${testAgents}&&q.method==='model/list')Object.assign(result,{data:[{model:'primary',isDefault:true},{model:'review'}],agentCalls});
  if(q.method==='model/list'&&q.params.fixture==='receipt-count')result={receiptCalls};
  if(q.method==='model/list'&&q.params.fixture==='confirm-receipt'){
    receiptHistory.get(q.params.threadId).at(-1).items[0].type='userMessage';
@@ -48,6 +51,15 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  }
  if(q.method==='thread/start'){lastTools=(q.params.dynamicTools??[]).map(t=>t.name);result={thread:{id:'routing-'+process.pid+'-'+ ++next}};}
  if(q.method==='turn/start')result={turn:{id:'update-race',status:'inProgress'}};
+ if(${testAgents}){
+   if(['thread/start','thread/archive','thread/delete','turn/start','turn/steer','turn/interrupt'].includes(q.method))agentCalls.push({method:q.method,params:q.params});
+   if(q.method==='turn/start'){
+     result={turn:{id:'agent-turn-'+(++agentTurn),status:'inProgress'}};
+     out([{method:'turn/started',params:{threadId:q.params.threadId,turn:result.turn}}]);
+   }
+   if(q.method==='turn/steer')result={turnId:q.params.expectedTurnId};
+   if(q.method==='turn/interrupt')out([{method:'turn/completed',params:{threadId:q.params.threadId,turn:{id:q.params.turnId,status:'interrupted'}}}]);
+ }
  if(q.method==='turn/start'&&q.params.input?.[0]?.text?.startsWith('receipt-test-')){
    const {threadId,input}=q.params,id='receipt-'+(++receiptCalls);
    const turns=receiptHistory.get(threadId)||[];
@@ -211,11 +223,29 @@ try{
  pass('offline owner approval is rejected on its Worker and never leaks to last-active foreign user');
 
  a=await client(la,da);
+ let verifyAgentCrash;
+ if(testAgents){
+   await init(a);
+   const parent=(await a.request('conversation.create')).thread.id;
+   const act=(action,params={})=>a.request('agent.action',{threadId:parent,action,...params});
+   const payload={requestId:randomUUID(),role:'Failure recovery',task:'Never replay this operation',readOnly:true};
+   const accepted=await act('spawn',payload);
+   await until(async()=>(await act('list')).records[0]?.status==='running','child active before Worker termination');
+   verifyAgentCrash=async()=>{
+     const report=await act('collect');
+     assert.equal(report.unfinished,1);
+     assert.equal(report.records[0].status,'orphaned');
+     assert.equal((await act('spawn',payload)).id,accepted.id);
+     assert.equal((await a.request('model.list')).agentCalls.length,0,'never replay a task on a replacement Worker');
+     pass('exited Worker leaves a discoverable orphan with an idempotent retry and no duplicate inference');
+   };
+ }
  await emit(0,[approval(threadId)]);await until(()=>a.events.some(e=>e.type==='approval.request'),'first generation approval');
  const old=a.events.find(e=>e.type==='approval.request');
  await assert.rejects(a.request('model.list',{fixture:'crash'}),/exited|unavailable/i);
  await until(()=>a.events.some(e=>e.eventType==='gateway.runtime_unavailable'),'owner sees Worker failure');
  await until(async()=>{try{return(await init(a))!==pidA;}catch{return false;}},'replacement Worker initializes');
+ await verifyAgentCrash?.();
  assert.equal((await b.request('model.list')).pid,pidB);
  const boundary=a.events.length;await emit(0,[approval(threadId)]);
  await until(()=>a.events.slice(boundary).some(e=>e.type==='approval.request'),'replacement approval with reused upstream id');
@@ -290,6 +320,10 @@ try{
    await until(async()=>{const r=(await a.request('model.list')).responses.find(r=>r.id==='review-bypass');return r?.result.success===false;},'unwrapped mutation denied');
    assert.equal(agentRequests.length,beforeBypass);
    pass('device permissions persist per thread; native auto/full execution, manual/unavailable confirmation, deny, replay and raw-exec bypass prevention');
+   if(testAgents){
+     const { checkAgentRouting }=await import('../support/agent-routing.mjs');
+     await checkAgentRouting({a,b,emit,until,pass,agentRequests});
+   }
    if(testClientUpdates){
      const begin=async()=>{da.mode='running';da.sessionId=randomUUID();assert.equal((await completeAction(await prepareAction('full',{program:'powershell',args:['-Command','fixture'],yieldMs:0}),'approved')).success,true);};
      const allowed=async(device=da)=>{const r=await updateRequest(device);assert.equal(r.status,200,JSON.stringify(r));assert(r.body.token);await updateRequest(device,'release',r.body.token);};

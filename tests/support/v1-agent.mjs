@@ -33,7 +33,7 @@ export async function startV1Agent({workspaceRoot,env={}}={}) {
     }
   }
   try{await peer.waitReady();}catch(err){await close();throw err;}
-  return Object.assign(peer,{root,output,close});
+  return Object.assign(peer,{root,output,close,pid:agent.pid});
 }
 
 // Shared by the standalone Agent and the Agent launched by the isolated Tauri

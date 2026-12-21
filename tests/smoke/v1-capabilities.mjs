@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
+import {test} from 'node:test';
+import {AGENTRPC_MESSAGE_TYPES,AGENTRPC_METHODS,createEnvelope,validCapabilityReport,validateEnvelope} from '@central-codex-spike/agentrpc-types';
+import {CapabilityCatalog,operation,modelInput,workbenchInstructions} from '../../services/central-gateway/dist/capability-catalog.js';
+import {startV1Agent} from '../support/v1-agent.mjs';
+const report={revision:1,features:[
+  {id:'git',version:1,operations:['inspect','push','ci','other'],unavailable:{ci:'GH_MISSING'}},
+  {id:'terminal',version:1,operations:['read','write']},
+  {id:'unreviewed',version:1,operations:['exec']},
+]};
+const config={userId:'one',deviceId:'pc',session:'socket',connected:true,authenticated:true,policy:true,report,worker:false,plans:false,skills:false,images:false};
+const command={family:'git',action:'inspect',params:{path:'.'},operationId:randomUUID()};
+
+test('agent methods and messages match reviewed JSON Schema',async()=>{
+  const schema=JSON.parse(await readFile('packages/agentrpc-types/schema/agentrpc-v1.schema.json','utf8'));
+  assert.deepEqual(new Set(schema.properties.type.enum),new Set(AGENTRPC_MESSAGE_TYPES));
+  const row=schema.allOf.find(item=>item.if.properties.type.const==='agent.request');
+  assert.deepEqual(new Set(row.then.properties.payload.properties.method.enum),new Set(AGENTRPC_METHODS));
+  assert(!validateEnvelope(createEnvelope('agent.capabilities',report)));
+  for (const bad of [{...report,revision:0},{...report,features:[...report.features,report.features[0]]},
+    {revision:2,features:[{id:'git',version:1,operations:['list','list']}]},
+    {revision:1,features:[{id:'fake',version:1,operations:[],unavailable:{read:'bad'}}]}]) {
+    assert(validateEnvelope(createEnvelope('agent.capabilities',bad)));
+  }
+});
+test('device-only actions need no Worker, unsupported, untrusted and stale actions fail closed',()=>{
+  const registry=new CapabilityCatalog(), client={};
+  const original=registry.snapshot(client,config);
+  const input={...command,revision:original.revision};
+  assert.equal(registry.snapshot(client,config).revision,original.revision);
+  assert.equal(operation(original,input,'desktop',true).risk,'read');
+  for(const change of [{action:'other'},{family:'__proto__'},{action:'ci'},{params:{__sessionOwner:'forged'}},
+    {action:'push'},{family:'unreviewed',action:'exec'}])
+    assert.throws(()=>operation(original,{...input,...change},'desktop',false));
+  const accepted={...input,action:'push',params:{confirmed:true}};
+  assert.throws(()=>operation(original,accepted,'desktop',true),/PLAN_MODE/);
+  assert.equal(operation(original,accepted,'desktop',false).risk,'confirm');
+  const renewal=registry.snapshot(client,{...config,session:'new'});
+  assert(renewal.generation>original.generation);
+  assert.throws(()=>operation(renewal,input,'desktop',false),/CAPABILITIES_CHANGED/);
+  for (const extra of [{authenticated:false},{connected:false},{report:undefined},{policy:false}]) {
+    const v=registry.snapshot(client,{...config,...extra});
+    assert.throws(()=>operation(v,{...accepted,revision:v.revision},'desktop',false));
+  }
+});
+test('model cannot set own approval, impersonate the UI terminal, or register arbitrary tools',()=>{
+  const a=new CapabilityCatalog().snapshot({},config);
+  const request=modelInput(['git','push','{"confirmed":true,"path":"."}']);
+  const parsed=operation(a,request,'model',false);
+  assert.equal(parsed.params.confirmed,undefined);
+  assert.equal(parsed.risk,'confirm');
+  assert.throws(()=>operation(a,{family:'terminal',action:'read'},'model',false));
+  assert.doesNotMatch(workbenchInstructions(report),/terminal|unreviewed|other|ci,/);
+});
+test('real Local Agent capability report and ownership validation',async()=>{
+  const agent=await startV1Agent();
+  try {
+    assert(validCapabilityReport(agent.report));
+    const view=new CapabilityCatalog().snapshot({},{...config,report:agent.report});
+    for (const family of agent.report.features) {
+      const feature=view.capabilities.find(f=>f.id===family.id);
+      assert(feature,family.id);
+      assert.deepEqual(new Set([...feature.operations,...Object.keys(feature.unavailable)]),new Set(family.operations));
+    }
+    await assert.rejects(agent.call('files','inspect',{path:'.'},{override:{__threadId:'other'}}),/OWNER_MISMATCH/);
+    await assert.rejects(agent.call('files','inspect',{path:'.'},{override:{__remoteWorkspace:{}}}),/BINDING_MISMATCH/);
+    assert.equal((await agent.call('files','inspect',{path:'.'})).source,'client');
+  }finally{await agent.close();}
+});

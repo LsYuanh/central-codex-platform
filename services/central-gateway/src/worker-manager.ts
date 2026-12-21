@@ -149,6 +149,29 @@ export class WorkerManager {
     const worker=this.workers.get(this.key(userId));
     return worker&&!worker.stopping&&(worker.starting||worker.bridge?.alive)?worker.epoch:undefined;
   }
+  ownsBridge(userId:string,bridge:WorkerBridge) {
+    return this.workers.get(this.key(userId))?.bridge===bridge;
+  }
+  admittedTurn(userId:string,threadId:string,turnId:string|undefined,bridge:WorkerBridge):boolean {
+    const w=this.workers.get(this.key(userId)), active=w?.turns.get(threadId);
+    if(!turnId||!w||w.stopping||w.bridge!==bridge||!active)return false;
+    return active.id===turnId||!!(active.pendingStart&&active.dispatched&&active.startedBeforeResponse.has(turnId)&&!active.completedBeforeResponse.has(turnId));
+  }
+  /** Children queue outside their parent's tool response and outside the
+   * interactive submission deadline. Ordinary admission rechecks all limits. */
+  async waitForAgentCapacity(userId:string,guard:()=>void):Promise<void>{
+    const worker=this.workers.get(this.key(userId));
+    if(!worker)throw Error("WORKER_UNAVAILABLE");
+    worker.queued++;
+    try{
+      while(true){
+        guard();
+        if(this.closed||this.updateQuiesced||worker.stopping||worker!==this.workers.get(this.key(userId)))throw Error("WORKER_STOPPING");
+        if(worker.turns.size<this.options.perUserTurns&&[...this.workers.values()].reduce((n,w)=>n+w.turns.size,0)<this.options.totalTurns)return;
+        await this.waitForCapacity(guard);
+      }
+    }finally{worker.queued--;this.changed();}
+  }
   private async waitForCapacity(guard?:()=>void) {
     guard?.();
     if(this.closed||this.updateQuiesced)throw Error("WORKER_MANAGER_UNAVAILABLE: queued operation was not sent");
