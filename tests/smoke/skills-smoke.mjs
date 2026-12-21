@@ -43,7 +43,16 @@ if(q.method==='turn/start'){const t=threads.get(q.params.threadId);t.input=q.par
 if(q.method==='turn/steer'){threads.get(q.params.threadId).input=q.params.input;result={turnId:q.params.expectedTurnId};}
 if(q.method==='turn/interrupt')emit('turn/completed',{threadId:q.params.threadId,turn:{id:q.params.turnId,status:'interrupted'}});
 process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
-if(q.method==='turn/start'){const text=q.params.input[0]?.text;let tool;try{tool=JSON.parse(text);}catch{};if(tool?.skill||tool?.tool){const id='tool-'+ ++n;pending.set(id,{threadId:q.params.threadId,turnId:result.turn.id});process.stdout.write(JSON.stringify({id,method:'item/tool/call',params:{threadId:q.params.threadId,turnId:result.turn.id,tool:tool.tool??'device_skill_load',arguments:tool.arguments??{name:tool.skill}}})+'\\n');}else if(text!=='hold-for-steering')emit('turn/completed',{threadId:q.params.threadId,turn:{...result.turn,status:'completed'}});}
+if(q.method==='turn/start'){const text=q.params.input[0]?.text;let tool;try{tool=JSON.parse(text);}catch{};if(text==='hold-cached-skill'){
+ const link={threadId:q.params.threadId,turnId:result.turn.id};
+ const timer=setInterval(()=>{
+   if(!fs.existsSync('load-after-reactivation'))return;
+   clearInterval(timer);
+   const id='reload-'+ ++n;
+   pending.set(id,link);
+   process.stdout.write(JSON.stringify({id,method:'item/tool/call',params:{...link,tool:'device_skill_load',arguments:{name:'skill-proof'}}})+'\\n');
+ },25);
+}else if(tool?.skill||tool?.tool){const id='tool-'+ ++n;pending.set(id,{threadId:q.params.threadId,turnId:result.turn.id});process.stdout.write(JSON.stringify({id,method:'item/tool/call',params:{threadId:q.params.threadId,turnId:result.turn.id,tool:tool.tool??'device_skill_load',arguments:tool.arguments??{name:tool.skill}}})+'\\n');}else if(text!=='hold-for-steering')emit('turn/completed',{threadId:q.params.threadId,turn:{...result.turn,status:'completed'}});}
 });`;
 for(const user of [admin,alice,bob]){const dir=join(root,'workers',hash(user.id),'runtime');await mkdir(dir,{recursive:true});await writeFile(join(dir,'app-server'),fixture);}
 const probe=net.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
@@ -149,9 +158,18 @@ try{
  const edit1=await req('skill.draft',{creationKey:randomUUID(),skillId:saved.id}),edit2=await a2.request('skill.draft',{creationKey:randomUUID(),skillId:saved.id});
  const p1=await req('skill.preview',{id:edit1.draft.id}),p2=await a2.request('skill.preview',{id:edit2.draft.id});
  const updated=(await req('skill.save',{previewId:p1.previewId})).skill;await assert.rejects(a2.request('skill.save',{previewId:p2.previewId}),/VERSION_CONFLICT/);
+ const cached=(await req('conversation.create')).thread;
+ await req('conversation.turn.create',{threadId:cached.id,clientMessageId:randomUUID(),input:[{type:'text',text:'hold-cached-skill'}],skills:[{id:saved.id,revision:updated.revision}]});
+ assert((await req('conversation.read',{threadId:cached.id})).thread.input.some(i=>i.type==='skill'&&i.name==='skill-proof'));
  const disabled=(await req('skill.update',{id:saved.id,revision:updated.revision,enabled:false,automatic:false})).skill;
  await assert.rejects(req('conversation.turn.create',{threadId:thread.id,clientMessageId:randomUUID(),input:[{type:'text',text:'$skill-proof'}]}),/DISABLED/);
  const enabled=(await req('skill.update',{id:saved.id,revision:disabled.revision,enabled:true,automatic:false})).skill;
+ await writeFile(join(root,'workers',hash(alice.id),'runtime','load-after-reactivation'),'go');
+ let oldLoad;
+ await until(async()=>{oldLoad=(await req('conversation.read',{threadId:cached.id})).thread.lastTool;return !!oldLoad;},'previous turn version recheck');
+ assert.equal(oldLoad.success,false);
+ assert.match(oldLoad.contentItems[0].text,/SKILL_VERSION_CONFLICT/);
+ pass('disable and re-enable cannot revive a package already prepared and cached in another turn');
  const projection=join(root,'workers',hash(alice.id),'runtime','managed-skills',saved.id,String(enabled.revision));assert.match(await readFile(join(projection,'agents/openai.yaml'),'utf8'),/false/);assert.deepEqual((await readdir(projection)).sort(),['SKILL.md','agents']);
  pass('editing conflicts are rejected; disabled skills cannot start; automatic matching policy reaches minimal native projection');
  const store=new SkillStore(join(root,'personal-skills.json'));assert.equal(store.list(alice.id).find(s=>s.id===saved.id).revision,enabled.revision);assert.throws(()=>store.resolve(alice.id,saved.id,1),/VERSION_CONFLICT/);

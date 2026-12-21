@@ -61,6 +61,7 @@
     "dev:central-browser": "concurrently -k -n central-gateway,web -c cyan,green \"npm run dev:gateway\" \"npm run web:dev --workspace @central-codex-spike/desktop\"",
     "legacy:setup-env": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/maintenance/setup-env.ps1",
     "legacy:db-init": "node scripts/maintenance/init-sqlite.mjs",
+    "verify:v1": "node scripts/maintenance/verify-v1.mjs",
     "layout:check": "node tests/smoke/repository-layout-smoke.mjs"
   },
   "devDependencies": {

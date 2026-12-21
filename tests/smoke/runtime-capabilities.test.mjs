@@ -49,3 +49,22 @@ test("response-only changes are visible, environment shape does not prove routin
   assert.equal(report.changes[0].adapter,null);
   assert.ok(report.changes[0].tests.includes("T08"));
 });
+
+test("response hints include nullable and no-parameter requests but exclude notifications",()=>{
+  const before=snapshot([]);
+  const after=snapshot(["account/rateLimits/read","configRequirements/read","thread/metadata/list","account/voiceSettings/read"]);
+  const methods=JSON.parse(after.json_schema["ClientRequest.json"]);
+  methods.definitions.GetAccountRateLimitsParams={type:"object"};
+  methods.oneOf[0].properties.params={anyOf:[{$ref:"#/definitions/GetAccountRateLimitsParams"},{type:"null"}]};
+  methods.oneOf[1].properties.params={type:"null"};
+  after.json_schema["ClientRequest.json"]=JSON.stringify(methods);
+  after.json_schema["ServerNotification.json"]=JSON.stringify(methods);
+  for(const type of ["ConfigRequirements","GetAccountRateLimits"])after.json_schema[type+"ReadResponse.json"]="{}";
+  const diff=methodDiff(before,after);
+  assert.equal(diff.changes.find(x=>x.name==="thread/metadata/list").capability,"C03");
+  assert.equal(diff.changes.find(x=>x.name==="account/voiceSettings/read").capability,"M05");
+  assert.deepEqual(diff.responses.map(r=>r.candidateMethods),[["ClientRequest:configRequirements/read"],[]]);
+  after.json_schema["GetAccountRateLimitsResponse.json"]="{}";
+  const result=methodDiff(before,after);
+  assert.deepEqual(result.responses.find(r=>r.file==="GetAccountRateLimitsResponse.json").candidateMethods,["ClientRequest:account/rateLimits/read"]);
+});

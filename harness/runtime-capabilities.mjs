@@ -37,8 +37,13 @@ export function methodIndex(snapshot) {
       const name=method?.const??method?.enum?.[0];
       const key=kind+":"+name;
       if(typeof name!=="string"||!name||index.has(key)||method?.enum?.length>1)throw Error("RUNTIME_SCHEMA_METHOD_INVALID");
-      const parameter=entry.properties?.params?.$ref?.split("/").at(-1);
-      index.set(key,{kind,name,parameter,signature:reachable(schema,entry)});
+      const params=entry.properties?.params;
+      const parameter=params?.$ref?.split("/").at(-1);
+      // A nullable request can put its only type reference inside a union.
+      // Keep top-level alternatives only, never child fields of a parameter.
+      const parameters=[params,...(params?.anyOf??[]),...(params?.oneOf??[])]
+        .flatMap(p=>typeof p?.$ref==="string"?[p.$ref.split("/").at(-1)]:[]);
+      index.set(key,{kind,name,parameter,parameters,noParams:params?.type==="null",signature:reachable(schema,entry)});
     }
   }
   return index;
@@ -50,10 +55,11 @@ function classify(name) {
     [/^thread\/(archive|unarchive|delete)/,"C02","conversation"],
     [/^remoteControl\//,"E11","external-service"],
     [/^thread\/guardianReview/,"C06","review"],
-    [/^thread\/(turns|items|list|search)/,"C03","history"],
+    [/^thread\/(turns|items|list|search|metadata\/list)/,"C03","history"],
     [/^thread\/(resume|read|loaded)/,"C04","recovery"],
     [/^(thread\/memory|memory\/)/,"E07","personal-context"],
     [/^thread\/realtime\//,"M05","media"],
+    [/^account\/voiceSettings\//,"M05","voice-settings"],
     [/^(process|command|thread\/shellCommand|thread\/backgroundTerminals)/,"D03","device-only"],
     [/^(fs\/|file\/|item\/fileChange)/,"D01","device-only"],
     [/^(mcp|item\/mcp)/i,"E04","extension"],
@@ -82,9 +88,14 @@ function responseDiff(before,after,methods) {
   const result=[];
   for(const file of [...new Set([...a.keys(),...b.keys()])].sort()){
     if(a.get(file)===b.get(file))continue;
-    const expected=file.split("/").at(-1).replace(/Response\.json$/,"Params");
-    const candidates=[...new Set(methods.filter(m=>m.parameter?.replace(/^Nullable/,"")===expected)
-      .map(m=>m.kind+":"+m.name))].sort();
+    const stem=file.split("/").at(-1).replace(/Response\.json$/,"");
+    const candidates=[...new Set(methods.filter(m=>{
+      if(!m.kind.endsWith("Request"))return false;
+      if(m.parameters.some(type=>type.replace(/^Nullable/,"")===stem+"Params"))return true;
+      // Null requests have no parameter schema. Match the entire method name
+      // as an inspection hint only (e.g. configRequirements/read).
+      return m.noParams && m.name.split("/").map(part=>part.charAt(0).toUpperCase()+part.slice(1)).join("")===stem;
+    }).map(m=>m.kind+":"+m.name))].sort();
     result.push({file,change:!a.has(file)?"added":!b.has(file)?"removed":"modified",candidateMethods:candidates});
   }
   return result;
@@ -98,6 +109,7 @@ const routes={
   "device-only":["remote-workspace.ts","client",["T03","T08","T09","T11"]],
   extension:["capability-catalog.ts","client",["T08","T11","T13"]],
   media:["capability-catalog.ts","client/provider",["T13","T17","T18"]],
+  "voice-settings":["model-credential-broker.ts","broker/provider",["T08","T11","T13","T17"]],
   review:["device-approvals.ts","gateway/client",["T07","T09","T15"]],
   identity:["model-credential-broker.ts","broker",["T08","T11","T13"]],
   "personal-context":["personal-memory.ts","gateway",["T08","T13"]],

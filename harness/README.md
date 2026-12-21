@@ -17,6 +17,8 @@ The source tar, extracted repository, build products and logs are excluded by `.
 
 ## 运行时能力差异（2026-12-21）
 
+响应匹配会识别直接类型、可空参数的顶层联合类型，以及无参数请求的完整方法名。通知不产生响应候选。一个响应可以关联多个请求，仍需对照上游源文件确认。0.177.4 的实验搜索和流式搜索共用响应，取消接口也共用响应。账号语音设置归入 M05，执行位置由授权服务核实，不能据此推断设备支持实时录音。
+
 网关只暴露已经适配的业务操作。`check-runtime-schema.mjs` 在原有压缩包摘要、基线、提交号及人工评审约束下，附带稳定与实验协议的 `capabilityReport`。对已评审版本，可另运行下列只读对照，参数目录都指向对应源码的 `codex-rs/app-server-protocol/schema/precomputed`。
 
 ```powershell
