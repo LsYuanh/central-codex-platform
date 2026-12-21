@@ -190,7 +190,7 @@ try{
   pass('Config disablement terminates an already running stream through periodic binding reload');
   const safeAudit=JSON.stringify(audit);
   for(const secret of [secretA,secretB,chatToken,alice.token,bob.token,'FAKE_ONLY_NEVER_SEND_REFRESH'])assert(!safeAudit.includes(secret));
-  assert(audit.every(event=>Object.keys(event).every(k=>['action','userId','status','errorCode'].includes(k))));
+  assert(audit.every(event=>Object.keys(event).every(k=>['action','userId','status','errorCode','requestId'].includes(k))));
   pass('Audit records contain metadata only, without raw credentials, leases, URLs, or model content');
   const callbackCount=revoked.length;const released=broker.createLease('bob');released.release();assert.equal(revoked.length,callbackCount);
   assert.equal((await request(released.token)).status,401);assert.equal((await request(bob.token)).status,200);

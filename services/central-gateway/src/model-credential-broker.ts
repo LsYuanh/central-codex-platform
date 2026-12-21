@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import {randomBytes, createHash} from "node:crypto";
+import {randomBytes, randomUUID, createHash} from "node:crypto";
+import {setTimeout as delay} from "node:timers/promises";
 import {constants, openSync, closeSync, fstatSync, readFileSync, realpathSync} from "node:fs";
 import {resolve, isAbsolute, dirname, basename, join, relative} from "node:path";
 import http, {type IncomingMessage, type ServerResponse} from "node:http";
@@ -9,6 +10,7 @@ import {createModelPipeTls, MODEL_PIPE_SERVER_NAME} from "./model-pipe-tls.js";
 import {readWindowsPrivateJson, WindowsPrivateJsonError} from "./windows-private-json.js";
 import {catalogVersion, fetchModelCatalog} from "./model-catalog.js";
 import {ModelTransportError} from './model-transport-error.js';
+import {providerErrorCategory, transientConnectError} from './model-stream-policy.js';
 import {ModelTransport, modelProxyErrorCodes, type ModelProxy} from './model-proxy.js';
 import {imageRoute, validateImageRequest, sanitizeImageResponse, imageProviderError} from './image-generation.js';
 
@@ -32,13 +34,14 @@ export type ModelCredentialBrokerOptions = {
   /** Protocol fixtures only: never enabled from process.env. */
   allowLoopbackTestProviders?:boolean;
   maxBodyBytes?:number;maxConcurrent?:number;maxConcurrentPerUser?:number;timeoutMs?:number;
-  audit?:(event:{action:string;userId?:string;status:"succeeded"|"failed";errorCode?:string})=>void;
+  audit?:(event:{action:string;userId?:string;status:"started"|"succeeded"|"failed";errorCode?:string;requestId?:string})=>void;
   /** Stop the user's Worker when an automatic binding reload invalidates its capability. */
   onRevoke?:(userId:string)=>void;
   /** Scoped diagnostic only; the gateway correlates it with a unique image output. */
   onImageFailure?:(userId:string,turnId:string,code:string)=>void;
 };
 class SafeError extends Error {constructor(readonly code:string,readonly status=503){super(code);}}
+class UnsentConnectError extends SafeError {}
 const obj=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==="object"&&!Array.isArray(value);
 const bounded=(value:unknown,max=4096):value is string=>typeof value==="string"&&value.length>0&&value.length<=max&&!/[\x00-\x1f\x7f]/.test(value);
 const fail=(code:string,status=503):never=>{throw new SafeError(code,status);};
@@ -77,6 +80,7 @@ function providerHttpError(status:number,bytes?:Buffer,image=false):SafeError{
 class SafeSse extends Transform {
   private buffer:Buffer=Buffer.alloc(0);
   private sawData=false;
+  private sawDone=false;
   private outputBytes=0;
   successfulTerminalEnd=0;
   private frame(bytes:Buffer){
@@ -84,15 +88,22 @@ class SafeSse extends Transform {
     let text:string;try{text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);}catch{throw new SafeError("MODEL_PROVIDER_SSE_FORMAT_INVALID",502);}
     const lines=text.split(/\r?\n/);
     if(lines.some(line=>line!==""&&!line.startsWith(":")&&!/^(?:data|event|id|retry)(?::|$)/.test(line)))throw new SafeError("MODEL_PROVIDER_SSE_FORMAT_INVALID",502);
-    if(lines.some(line=>/^event:\s*error\s*$/.test(line)))throw new SafeError("MODEL_PROVIDER_SSE_ERROR_EVENT",502);
-    if(lines.some(line=>/^event:\s*response\.failed\s*$/.test(line)))throw new SafeError("MODEL_PROVIDER_SSE_RESPONSE_FAILED",502);
+    const namedFailure=lines.some(line=>/^event:\s*error\s*$/.test(line))?"ERROR_EVENT":
+      lines.some(line=>/^event:\s*response\.failed\s*$/.test(line))?"RESPONSE_FAILED":undefined;
     const data=lines.filter(line=>line.startsWith("data:")).map(line=>line.slice(5).trimStart()).join("\n");
-    let successfulTerminal=false;
-    if(data&&data.trim()!=="[DONE]"){let value:unknown;try{value=JSON.parse(data);}catch{throw new SafeError("MODEL_PROVIDER_SSE_JSON_INVALID",502);}if(responseFailed(value)){
-      const category=obj(value)&&value.type==="error"?"ERROR_EVENT":obj(value)&&(value.type==="response.failed"||obj(value.response)&&value.response.status==="failed")?"RESPONSE_FAILED":"RESPONSE_ERROR";
-      throw new SafeError(`MODEL_PROVIDER_SSE_${category}`,502);}
-      successfulTerminal=obj(value)&&value.type==="response.completed"&&obj(value.response)&&
-        (value.response.status===undefined||value.response.status==="completed");}
+    let value:unknown;
+    if(data.trim()==="[DONE]")this.sawDone=true;
+    else if(data){
+      try{value=JSON.parse(data);}
+      catch{if(!namedFailure)throw new SafeError("MODEL_PROVIDER_SSE_JSON_INVALID",502);}
+    }
+    if(namedFailure||responseFailed(value)){
+      const category=namedFailure??(obj(value)&&value.type==="error"?"ERROR_EVENT":
+        obj(value)&&(value.type==="response.failed"||obj(value.response)&&value.response.status==="failed")?"RESPONSE_FAILED":"RESPONSE_ERROR");
+      throw new SafeError("MODEL_PROVIDER_SSE_"+category+providerErrorCategory(value),502);
+    }
+    const successfulTerminal=obj(value)&&value.type==="response.completed"&&
+      (value.response===undefined||obj(value.response)&&(value.response.status===undefined||value.response.status==="completed"));
     if(!data)return; // Keepalive/comment-only records carry no model content.
     this.sawData=true;
     this.outputBytes+=bytes.length;
@@ -102,7 +113,14 @@ class SafeSse extends Transform {
   override _transform(chunk:Buffer,_encoding:BufferEncoding,callback:(error?:Error|null)=>void){
     try{this.buffer=Buffer.concat([this.buffer,chunk]);while(true){const lf=this.buffer.indexOf("\n\n"),crlf=this.buffer.indexOf("\r\n\r\n");const offset=lf<0?crlf:crlf<0?lf:Math.min(lf,crlf);if(offset<0)break;const end=offset+(offset===crlf?4:2);this.frame(this.buffer.subarray(0,end));this.buffer=this.buffer.subarray(end);}callback();}catch(error){callback(error instanceof Error?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE"));}
   }
-  override _flush(callback:(error?:Error|null)=>void){try{if(this.buffer.length)this.frame(this.buffer);if(!this.sawData)throw new SafeError("MODEL_PROVIDER_SSE_FORMAT_INVALID",502);callback();}catch(error){callback(error instanceof Error?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE"));}}
+  override _flush(callback:(error?:Error|null)=>void){
+    try{
+      if(this.buffer.length)this.frame(this.buffer);
+      if(!this.sawData)throw new SafeError("MODEL_PROVIDER_SSE_FORMAT_INVALID",502);
+      if(!this.successfulTerminalEnd&&!this.sawDone)throw new SafeError("MODEL_PROVIDER_SSE_TRUNCATED",502);
+      callback();
+    }catch(error){callback(error instanceof Error?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE"));}
+  }
 }
 
 /** Read only owned, private, single-link regular files; no secret contents in errors. */
@@ -184,9 +202,9 @@ export class ModelCredentialBroker {
     try{if(this.closed)return {status:"unavailable",code:"MODEL_BROKER_CLOSED"};const {provider}=this.binding(this.readConfig(),userId);this.credential(provider);return {status:"ready"};}
     catch(error){const code=error instanceof SafeError?error.code:"MODEL_PROVIDER_UNAVAILABLE";return {status:code==="MODEL_CREDENTIAL_DISABLED"?"disabled":code==="MODEL_CREDENTIAL_EXPIRED"?"expired":["MODEL_CREDENTIAL_MISSING","MODEL_CREDENTIAL_UNCONFIGURED"].includes(code)?"missing":"unavailable",code};}
   }
-  private emit(action:string,userId:string|undefined,status:"succeeded"|"failed",errorCode?:string){
+  private emit(action:string,userId:string|undefined,status:"started"|"succeeded"|"failed",errorCode?:string,requestId?:string){
     // An audit failure must prevent admission, but cleanup must remain possible.
-    try{this.options.audit?.({action,...(userId?{userId}:{}),status,...(errorCode?{errorCode}:{})});}
+    try{this.options.audit?.({action,...(userId?{userId}:{}),status,...(errorCode?{errorCode}:{}),...(requestId?{requestId}:{})});}
     catch{return fail("MODEL_BROKER_AUDIT_UNAVAILABLE");}
   }
   private readConfig():Config{
@@ -410,13 +428,18 @@ export class ModelCredentialBroker {
     if(response.destroyed)return;
     if(response.headersSent){response.destroy();return;}
     response.writeHead(safe.status,{"content-type":"application/json","cache-control":"no-store","connection":"close"});
-    response.end(JSON.stringify({error:{code:safe.code,message:safe.code}}));
+    response.end(JSON.stringify({error:{code:safe.code,message:safe.code,request_id:response.getHeader('x-request-id')}}));
   }
   private async handle(request:IncomingMessage,response:ServerResponse,expectedLeaseKey?:string){
     let lease:Lease|undefined,controller:AbortController|undefined,timer:NodeJS.Timeout|undefined,expiry:NodeJS.Timeout|undefined,admitted=false;
+    // Never trust correlation data supplied by a Worker or a provider.
+    const requestId='yz-'+randomUUID();
+    response.setHeader('x-request-id',requestId);
+    let action='model.request';
     try{
       if(this.closed)return fail("MODEL_BROKER_CLOSED");
       const version=catalogVersion(request.method,request.url);
+      if(version)action='model.catalog';
       const image=imageRoute(request.method,request.url);
       if(!version&&!image&&(request.method!=="POST"||!["/v1/responses","/responses"].includes(request.url??"")))return fail("MODEL_BROKER_ROUTE_DENIED",404);
       const auth=request.headers.authorization;
@@ -461,7 +484,7 @@ export class ModelCredentialBroker {
           check();
         }
         catch(error){if(error instanceof SafeError)throw error;return fail(error instanceof ModelTransportError?error.code:'MODEL_CATALOG_UNAVAILABLE');}
-        this.emit('model.catalog',lease.userId,'succeeded');
+        this.emit(action,lease.userId,'succeeded',undefined,requestId);
         response.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});response.end(body);return;
       }
       if(request.headers["content-encoding"]||!String(request.headers["content-type"]??"").toLowerCase().startsWith("application/json"))return fail("MODEL_REQUEST_INVALID",400);
@@ -495,7 +518,7 @@ export class ModelCredentialBroker {
       }
       const body=Buffer.from(JSON.stringify(payload));
       if(body.length>this.bodyLimit)return fail("MODEL_REQUEST_TOO_LARGE",413);
-      this.emit("model.request",lease.userId,"succeeded");
+      this.emit(action,lease.userId,"started",undefined,requestId);
       const headers:Record<string,string>={"authorization":credential.authorization,"content-type":"application/json","accept":payload.stream===true?"text/event-stream":"application/json","accept-encoding":"identity","content-length":String(body.length)};
       for(const name of ["openai-beta","version"]){const value=request.headers[name];if(bounded(value,2048))headers[name]=value;}
       // Stateful provider request headers are namespaced; opaque turn-state or
@@ -503,11 +526,7 @@ export class ModelCredentialBroker {
       for(const name of ["session_id","conversation_id"]){const value=request.headers[name];headers[name]=this.sessionScope(lease.userId,bounded(value,2048)?value:"default");}
       if(image){const turn=request.headers['x-codex-image-turn-id'];if(bounded(turn,256))headers['x-codex-image-turn-id']=this.sessionScope(lease.userId,turn);}
       if(provider.kind==="chatgpt"){headers["chatgpt-account-id"]=credential.accountId!;headers.originator="codex_cli_rs";}
-      const agent=await this.modelAgent(url,controller.signal);
-      // Reading a large body and resolving a proxy both yield to credential
-      // changes. Recheck immediately before opening the upstream request.
-      check();
-      await new Promise<void>((resolvePromise,rejectPromise)=>{
+      const sendOnce=(agent:http.Agent)=>new Promise<void>((resolvePromise,rejectPromise)=>{
         const signal=controller!.signal;
         let settled=false,terminalDelivered=false,upstream:http.ClientRequest|undefined,incomingResponse:IncomingMessage|undefined,sseFilter:SafeSse|undefined;
         const finish=(error?:unknown)=>{
@@ -572,14 +591,53 @@ export class ModelCredentialBroker {
           }else{
             const result:Buffer[]=[];let bytes=0;
             incoming.on("data",chunk=>{bytes+=chunk.length;result.push(Buffer.from(chunk));});
-            incoming.once("end",()=>{try{const body=Buffer.concat(result);const value=JSON.parse(body.toString("utf8"));if(responseFailed(value))throw new SafeError("MODEL_PROVIDER_UNAVAILABLE",502);const output=image?Buffer.from(JSON.stringify(sanitizeImageResponse(value))):body;response.writeHead(status,{"content-type":contentType,"cache-control":"no-store"});response.end(output);done();}catch(error){reject(error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_JSON_INVALID",502));}});
+            incoming.once("end",()=>{try{const body=Buffer.concat(result);const value=JSON.parse(body.toString("utf8"));if(responseFailed(value))throw new SafeError("MODEL_PROVIDER_UNAVAILABLE",502);const output=image?Buffer.from(JSON.stringify(sanitizeImageResponse(value))):body;response.writeHead(status,{"content-type":contentType,"cache-control":"no-store"});response.once("finish",done);response.end(output);}catch(error){reject(error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_JSON_INVALID",502));}});
           }
         });
-        upstream.once("error",error=>reject(new SafeError(new ModelTransportError('REQUEST',error).code,502)));upstream.end(body);
+        const outgoing=upstream;
+        let committed=false;
+        outgoing.once("error",error=>{
+          const code=new ModelTransportError('REQUEST',error).code;
+          const unsent=!committed&&!outgoing.headersSent&&!incomingResponse&&!response.headersSent;
+          reject(unsent&&transientConnectError(error)?new UnsentConnectError(code,502):new SafeError(code,502));
+        });
+        // Node normally queues the POST on end() even during DNS lookup. Wait
+        // for connect instead. Never infer non-delivery from an empty response.
+        outgoing.once("socket",socket=>{
+          const dispatch=()=>{
+            if(settled||signal.aborted||outgoing.destroyed||response.destroyed){cancel();return;}
+            try{
+              check();
+              committed=true;
+              outgoing.end(body);
+            }catch(error){reject(error);}
+          };
+          if(socket.connecting)socket.once("connect",dispatch);
+          else dispatch();
+        });
       });
+      const signal=controller.signal;
+      for(let attempt=1;;attempt++){
+        if(signal.aborted||response.destroyed)throw new SafeError("MODEL_REQUEST_CANCELLED");
+        check();
+        const agent=await this.modelAgent(url,signal);
+        try{
+          await sendOnce(agent);
+          break;
+        }catch(error){
+          if(!(error instanceof UnsentConnectError)||attempt!==1||image||signal.aborted||response.destroyed)throw error;
+          // Keep the original lease, slot and absolute deadline. Never replay
+          // a Turn, tool call, image generation or even a possibly sent POST.
+          this.emit("model.connect_retry",lease.userId,"started",error.code,requestId);
+          await delay(250,undefined,{signal});
+        }
+      }
+      this.emit(action,lease.userId,"succeeded",undefined,requestId);
     }catch(error){
-      const safe=controller?.signal.reason instanceof SafeError?controller.signal.reason:error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE");
-      try{this.emit("model.request",lease?.userId,"failed",safe.code);}catch{}
+      const reason=controller?.signal.reason;
+      const safe=reason instanceof SafeError?reason:reason?.name==="TimeoutError"?new SafeError("MODEL_REQUEST_TIMEOUT"):
+        error instanceof SafeError?error:controller?.signal.aborted?new SafeError("MODEL_REQUEST_CANCELLED"):new SafeError("MODEL_PROVIDER_UNAVAILABLE");
+      try{this.emit(action,lease?.userId,"failed",safe.code,requestId);}catch{}
       const imageTurn=request.headers['x-codex-image-turn-id'];
       if(lease&&admitted&&imageRoute(request.method,request.url)&&bounded(imageTurn,256)){
         try{this.options.onImageFailure?.(lease.userId,imageTurn,safe.code);}catch{/* Diagnostics must not change request completion. */}

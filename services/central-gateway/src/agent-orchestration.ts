@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { PermissionMode } from "./device-approvals.js";
 import type { StateCatalog } from "./state-catalog.js";
+import { explainRuntimeError } from "./remote-workspace.js";
 
 type Row = Record<string, unknown>;
 type Principal = { userId: string; deviceId: string };
@@ -490,7 +491,7 @@ export class AgentOrchestrator<Client extends Principal> {
     }
     const status = turn.status;
     if (status === "completed" || status === "interrupted" || status === "failed") observation.status = status;
-    if (status === "failed") observation.error = text(row(turn.error) ? turn.error.message : turn.error)?.slice(0,1200) ?? "AGENT_TURN_FAILED";
+    if (status === "failed") observation.error = explainRuntimeError(text(row(turn.error) ? turn.error.message : turn.error) ?? "AGENT_TURN_FAILED").slice(0,1200);
     return observation;
   }
 

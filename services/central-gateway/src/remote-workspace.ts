@@ -4,6 +4,17 @@ import type { AgentRpcResponsePayload } from "@central-codex-spike/agentrpc-type
 export const REMOTE_WORKSPACE_POLICY = "remote-workspace/v1";
 export function explainRuntimeError(message: string): string {
   const modelCode=/\b(MODEL_[A-Z_0-9]+)\b/.exec(message)?.[1];
+  if(modelCode?.startsWith("MODEL_PROVIDER_SSE_") || !modelCode && /stream disconnected before completion|error decoding response body/i.test(message)){
+    const code=/^MODEL_PROVIDER_SSE_(?:(?:ERROR_EVENT|RESPONSE_FAILED|RESPONSE_ERROR)(?:_(RATE_LIMITED|QUOTA|OVERLOADED|SERVER|CONTEXT_LIMIT|INVALID_REQUEST|CONTENT_POLICY))?|FORMAT_INVALID|JSON_INVALID|TRUNCATED)$/.exec(modelCode??"");
+    const reasons:Record<string,string>={
+      RATE_LIMITED:"模型服务请求受限",QUOTA:"模型服务额度不足",OVERLOADED:"模型服务繁忙",
+      SERVER:"模型服务内部错误",CONTEXT_LIMIT:"对话超出模型上下文",INVALID_REQUEST:"模型服务拒绝了请求参数",
+      CONTENT_POLICY:"模型服务拒绝了本次内容",
+    };
+    const reason=reasons[code?.[1]??""]??"模型回复中断";
+    const id=/\byz-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\b/.exec(message)?.[0];
+    return (code?code[0]+" ":"")+reason+"。任务不会自动重发，请先恢复对话并核对工具回执和已完成的操作。"+(id?" 请求编号 "+id:"");
+  }
   if(modelCode){
     if(/^MODEL_(?:SELECTION_|EFFORT_|TIER_|IMAGE_UNSUPPORTED|CATALOG_INVALID|PROVIDER_OVERRIDE_DENIED)/.test(modelCode)){
       const reason=modelCode==="MODEL_IMAGE_UNSUPPORTED"?"当前模型不接受图片输入":

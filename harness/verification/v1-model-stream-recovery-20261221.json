@@ -1,0 +1,110 @@
+{
+  "date": "2026-12-21",
+  "scope": "development and isolated Mac gateway only",
+  "priorFinding": "v1-relocation-stream-20261221.json",
+  "policy": {
+    "attemptsAtMost": 2,
+    "backoffMs": 250,
+    "sameDeadline": true,
+    "sameAdmission": true,
+    "recheckBinding": true,
+    "requiresUnsentRequest": true,
+    "eligibleConnectErrors": [
+      "EAI_AGAIN",
+      "ECONNREFUSED",
+      "ENETUNREACH",
+      "EHOSTUNREACH",
+      "ETIMEDOUT"
+    ],
+    "neverAutomaticallyResubmit": [
+      "possibly dispatched POST",
+      "HTTP rejection",
+      "partial stream",
+      "tool call",
+      "image generation",
+      "turn",
+      "schedule run"
+    ]
+  },
+  "windows": {
+    "gatewayBuild": true,
+    "coreSteps": 13,
+    "coreNodeTests": 127,
+    "gatewaySteps": 12,
+    "streamRecoveryTestsWithinCore": 9,
+    "transportTestsWithinCore": 3,
+    "pipeLeaseChecks": 20,
+    "brokerChecks": 24,
+    "proxyChecks": 6,
+    "layoutCheck": true
+  },
+  "synthetic": {
+    "firstConnectionRefusedThenRecovered": {
+      "providerPosts": 1,
+      "reconnects": 1
+    },
+    "secondRefusal": {
+      "providerPosts": 0,
+      "reconnects": 1
+    },
+    "afterToolFrame": {
+      "providerPosts": 1,
+      "toolFrames": 1,
+      "auditFailure": "MODEL_PROVIDER_SSE_RESPONSE_FAILED_SERVER"
+    },
+    "cases": [
+      "disconnect during backoff",
+      "lease revoked",
+      "disabled binding",
+      "timeout",
+      "HTTP 429 and 503",
+      "socket reset",
+      "provider SSE error",
+      "truncated stream",
+      "redaction",
+      "distinct IDs"
+    ]
+  },
+  "mac": {
+    "platform": "darwin-arm64",
+    "candidate": "macos-arm64-node24-qa1-b66d2e486d24f936",
+    "manifestSha256": "b66d2e486d24f93647a9e71360cab52da2cbfd4f2089dd5307157df537f5218e",
+    "files": 893,
+    "appServer": "0.177.4",
+    "audit": {
+      "users": 2,
+      "modelRequests": 5,
+      "started": 5,
+      "completed": 5,
+      "failures": [],
+      "paired": true,
+      "retry": 0
+    },
+    "macNativeUI": {
+      "reply": true,
+      "filePreview": true
+    },
+    "windowsNativeHelper": {
+      "model": "gpt-6.3-astra",
+      "read": 1,
+      "readOnlyPowerShell": 1,
+      "history": true
+    },
+    "testDevicesRevoked": 2,
+    "isolatedListenerClosed": true
+  },
+  "production": {
+    "deployed": false,
+    "restarted": false,
+    "package": "macos-arm64-node24-qa1-d41ea13ddcb364ff",
+    "healthy": true,
+    "model": "ready",
+    "activeTurns": 0
+  },
+  "limits": [
+    "no fault injected into production or real provider",
+    "correlation ID is per broker request, not an idempotency key",
+    "no guarantee that the Worker includes the header in a midstream error",
+    "memory and endurance excluded"
+  ]
+}
