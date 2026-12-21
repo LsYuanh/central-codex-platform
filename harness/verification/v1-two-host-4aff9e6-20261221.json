@@ -1,0 +1,152 @@
+{
+  "date": "2026-12-21",
+  "sourceCommit": "4aff9e653f640e48086c7e29462fd5be6980d8c2",
+  "previousRecord": "v1-central-4aff9e6-20261221.json",
+  "scope": "Windows x64 and Mac arm64 native QA desktops. Mac also hosted the central service. No installed client replacement.",
+  "packageId": "macos-arm64-node24-qa1-d41ea13ddcb364ff",
+  "appServer": "0.177.4",
+  "isolatedWindowsNative": [
+    {
+      "command": "npm run verify:v1 -- desktop",
+      "passed": 24,
+      "elapsedMs": 208122
+    },
+    {
+      "command": "npm run verify:v1 -- desktop --en",
+      "passed": 20,
+      "elapsedMs": 177553
+    }
+  ],
+  "formal": {
+    "port": 4510,
+    "account": "dedicated QA",
+    "windows": {
+      "paired": true,
+      "modelReply": true,
+      "localFilePreview": true,
+      "externalChangeReflected": true,
+      "terminalWrite": {
+        "target": "new disposable proof.txt in QA workspace",
+        "absentBeforeConfirmation": true,
+        "exitCode": 0,
+        "contentMatched": true,
+        "receiptVerified": true
+      },
+      "archived": true,
+      "disconnected": true
+    },
+    "mac": {
+      "paired": true,
+      "modelReply": true,
+      "localFilePreview": true,
+      "archived": true,
+      "disconnected": true
+    },
+    "timers": [
+      {
+        "dueAt": "2026-12-21T07:01:00Z",
+        "rule": "once",
+        "trigger": "timer",
+        "model": "gpt-6.3-astra",
+        "occurrences": 1,
+        "admissionDelayMs": 800,
+        "finishDelayMs": 3760,
+        "status": "failed",
+        "reason": "model stream disconnected while decoding response body",
+        "definitionRemoved": true,
+        "parentAndChildArchived": true
+      },
+      {
+        "dueAt": "2026-12-21T07:03:00Z",
+        "rule": "once",
+        "trigger": "timer",
+        "model": "gpt-6.3-astra",
+        "occurrences": 1,
+        "admissionDelayMs": 1003,
+        "finishDelayMs": 10978,
+        "status": "succeeded",
+        "exactReply": true,
+        "receiptRead": true,
+        "definitionRemoved": true,
+        "parentAndChildArchived": true
+      }
+    ],
+    "history": "Initial parent archive without impact was refused. A new pairing could not list original device jobs. Matched the operator's two QA receipts to the full descendant lists, then archived via the owning test account with explicit impact. No device task was transferred.",
+    "final": {
+      "healthy": true,
+      "unchangedListener": true,
+      "model": "ready",
+      "clients": 1,
+      "devices": 1,
+      "activeTurns": 0,
+      "threadsBefore": 271,
+      "threadsAfter": 277,
+      "addedAndArchived": 6,
+      "temporaryPairingsRevoked": 6
+    }
+  },
+  "isolatedConcurrency": {
+    "users": 2,
+    "hosts": 2,
+    "slots": [
+      "A1",
+      "B1"
+    ],
+    "model": "gpt-6.3-astra",
+    "selectedOnBoth": true,
+    "windowsTurnWindowMs": 9684,
+    "macTurnWindowMs": 8210,
+    "overlapMs": 8208,
+    "measurement": "Client turn request to observed completion, wall clocks. Not a measure of simultaneous inference.",
+    "sameRelativeFile": "same-folder/proof.txt",
+    "distinctOwnersDevicesHostsThreadsAndValues": true,
+    "oneDeviceReadPerTurn": true,
+    "matchedHistoryAndOriginals": 2,
+    "revoked": 2,
+    "scope": "Two-host adaptation of tests/support/v1-device-proof.mjs. Four-slot comparison not performed."
+  },
+  "isolatedRollback": {
+    "previousPackageId": "macos-arm64-node24-qa1-099b9d41298ebe50",
+    "checkedPackagePins": true,
+    "previousAppSignatureChecked": true,
+    "scope": "real gateway runtimes, isolated WSS and QA data, no production app or profile swap",
+    "samePath": {
+      "status": "passed",
+      "sequence": [
+        "current",
+        "previous",
+        "current"
+      ],
+      "fullStoppedSnapshotComparison": true,
+      "pairingPreserved": true,
+      "priorReplyVerifiedAtBothTransitions": true,
+      "completedTurnsInSameThread": [
+        1,
+        2,
+        3
+      ],
+      "finalPreview": true,
+      "finalDisconnect": true
+    },
+    "differentPath": {
+      "status": "not_verified",
+      "symptom": "Thread visible but expected prior answer not observed within 24 seconds. Both copies contained marker. Stored path referenced original directory. Cause unconfirmed.",
+      "revoked": true
+    }
+  },
+  "cleanup": {
+    "testListenersClosed": true,
+    "testClientsExited": true,
+    "formalProcessRestarted": false,
+    "macFreeGiB": 7.6
+  },
+  "excluded": [
+    "four physical clients",
+    "Intel Mac",
+    "installed client upgrade",
+    "production rollback",
+    "business file writes",
+    "recurring schedules over time",
+    "memory and endurance"
+  ]
+}
