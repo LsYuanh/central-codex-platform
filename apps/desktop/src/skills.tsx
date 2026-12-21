@@ -3,7 +3,7 @@ import { t, useLocale, message as uiMessage, errorMessage, UiError, useMessageSt
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RpcClient } from "./platform-gateway-client";
-import { MarkdownMessage } from "./MarkdownMessage";
+import { MarkdownMessage } from "./markdown-on-demand";
 import { SkillFilePicker } from "./SkillFilePicker";
 import { UiIcon } from "./UiIcon";
 export interface Skill { id:string; name:string; displayName?:string; source?:'builtin'|'personal'; nameConflict?:boolean; description:string; revision:number; enabled:boolean; automatic:boolean; platforms:string[]; programs:string[] }

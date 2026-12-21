@@ -24,7 +24,7 @@ import { AppServerClient, type AppServerMessage, threadIdFromResult } from "./ap
 import { reduceExecutions, type GatewayUiEvent, type ExecutionActivity, type ExecutionStatus, type ConnectionState, type DeviceState, type ChatMessage, type ThreadSummary, type ApprovalRequest, type PlatformCapabilities, type CentralEngineState } from "./gateway-ui-events";
 import { CodexiaGatewayAdapter } from "./codexia-gateway-adapter";
 import { PlatformGatewayClient, type RpcClient } from "./platform-gateway-client";
-import { MarkdownMessage } from "./MarkdownMessage";
+import { MarkdownMessage } from "./markdown-on-demand";
 import { messagesFromThreadRead } from "./thread-history";
 import { confirmedNotSubmitted, pendingSubmissionId, recoveryIssue, threadRecoveryMessage } from "./thread-recovery";
 import { useThreadRecovery } from "./use-thread-recovery";

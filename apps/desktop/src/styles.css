@@ -3349,3 +3349,16 @@ button.result-image-button { display:block; max-width:100%; padding:0; backgroun
 .permission-picker .permission-full { color:var(--error,#b54825); }
 .permission-picker :is(summary,button):focus-visible { outline:2px solid var(--send-accent); outline-offset:2px; }
 @media(max-width:600px) { .composer-footer { flex-wrap:wrap; } .permission-popover { left:clamp(-40px,-8vw,0px); } }
+
+.markdown-plain-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.deferred-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+  font-size: 13px;
+}

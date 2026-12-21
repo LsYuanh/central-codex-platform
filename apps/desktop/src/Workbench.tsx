@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { currentLanguage } from "./i18n";
 import { useWorkbenchCatalog } from "./workbench-catalog";
 import type { WorkbenchProps } from "./workbench-client";
-import { AgentPanel } from "./AgentPanel";
-import { FilesPanel } from "./FilesPanel";
+import { deferredView } from "./deferred-view";
 import "./workbench.css";
 
-const TerminalPanel=lazy(()=>import("./TerminalPanel").then(m=>({default:m.TerminalPanel})));
-const ReceiptPanel=lazy(()=>import("./ReceiptPanel").then(m=>({default:m.ReceiptPanel})));
-const ArtifactPanel=lazy(()=>import("./ArtifactPanel").then(m=>({default:m.ArtifactPanel})));
-const MemoryPanel=lazy(()=>import("./MemoryPanel").then(m=>({default:m.MemoryPanel})));
-const ExtensionsPanel=lazy(()=>import("./ExtensionsPanel").then(m=>({default:m.ExtensionsPanel})));
-const HistoryPanel=lazy(()=>import("./HistoryPanel").then(m=>({default:m.HistoryPanel})));
-const ComputerPanel=lazy(()=>import("./ComputerPanel").then(m=>({default:m.ComputerPanel})));
-const SchedulePanel=lazy(()=>import("./SchedulePanel").then(m=>({default:m.SchedulePanel})));
-const BrowserPanel=lazy(()=>import("./BrowserPanel").then(m=>({default:m.BrowserPanel})));
-const GitPanel=lazy(()=>import("./GitPanel").then(m=>({default:m.GitPanel})));
+const AgentPanel=deferredView<WorkbenchProps>(()=>import("./AgentPanel").then(m=>m.AgentPanel));
+const FilesPanel=deferredView<WorkbenchProps>(()=>import("./FilesPanel").then(m=>m.FilesPanel));
+const TerminalPanel=deferredView<WorkbenchProps>(()=>import("./TerminalPanel").then(m=>m.TerminalPanel));
+const ReceiptPanel=deferredView<WorkbenchProps>(()=>import("./ReceiptPanel").then(m=>m.ReceiptPanel));
+const ArtifactPanel=deferredView<WorkbenchProps>(()=>import("./ArtifactPanel").then(m=>m.ArtifactPanel));
+const MemoryPanel=deferredView<WorkbenchProps>(()=>import("./MemoryPanel").then(m=>m.MemoryPanel));
+const ExtensionsPanel=deferredView<WorkbenchProps>(()=>import("./ExtensionsPanel").then(m=>m.ExtensionsPanel));
+const HistoryPanel=deferredView<WorkbenchProps>(()=>import("./HistoryPanel").then(m=>m.HistoryPanel));
+const ComputerPanel=deferredView<WorkbenchProps>(()=>import("./ComputerPanel").then(m=>m.ComputerPanel));
+const SchedulePanel=deferredView<WorkbenchProps>(()=>import("./SchedulePanel").then(m=>m.SchedulePanel));
+const BrowserPanel=deferredView<WorkbenchProps>(()=>import("./BrowserPanel").then(m=>m.BrowserPanel));
+const GitPanel=deferredView<WorkbenchProps>(()=>import("./GitPanel").then(m=>m.GitPanel));
 
 const titles: Record<string,[string,string]>={
   artifacts:["产物","Artifacts"],
@@ -116,7 +117,7 @@ export function Workbench({close,requestedFeature,...base}:Omit<WorkbenchProps,"
         </section> : selected?.state!=="ready" ?
         <div className="wb-unavailable"><h3>{titles[tab]?.[loc]}</h3><p>{labels[selected?.reason??""]?.[loc]??selected?.reason??tr("当前版本暂不支持","Unavailable on this version")}</p>
           <button className="button-secondary" onClick={()=>void refresh()}>{tr("重新检查","Check again")}</button></div> :
-        <Suspense fallback={<p role="status">{tr("正在载入…","Loading…")}</p>}>
+        <>
           {tab==="agents"&&<AgentPanel {...panel}/>}
           {tab==="files"&&<FilesPanel {...panel}/>}
           {tab==="receipt"&&<ReceiptPanel {...panel}/>}
@@ -129,7 +130,7 @@ export function Workbench({close,requestedFeature,...base}:Omit<WorkbenchProps,"
           {tab==="schedules"&&<SchedulePanel {...panel}/>}
           {tab==="browser"&&<BrowserPanel {...panel}/>}
           {tab==="git"&&<GitPanel {...panel}/>}
-        </Suspense>}
+        </>}
     </div>
   </aside>;
 }

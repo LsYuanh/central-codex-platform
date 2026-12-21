@@ -16,7 +16,7 @@ const native = process.argv.includes('--native');
 const {chromium}=await loadPlaywright();
 await mkdir('target', { recursive: true });
 const output = await mkdtemp(resolve('target/markdown-ui-'));
-const source = resolve('apps/desktop/src').replaceAll('\\', '/');
+const source = '../../apps/desktop/src';
 const fixture = `# 多格式回复
 
 这是 **粗体与 *斜体***、~~删除线~~ 和 \`inline_code\`。转义：\\*星号\\*。
@@ -199,8 +199,9 @@ try {
   assert.equal(await primary.locator('img').count(), 0);
   assert.equal(await primary.locator('a[href^="javascript"]').count(), 0);
   assert((await primary.innerText()).includes('图片未关联本机附件'));
-  await render('![失效图片](https://example.invalid/missing.png)');
+  // Intercept the first request as well as retries, independent of DNS and proxy settings.
   await page.route('https://example.invalid/missing.png', route => route.abort());
+  await render('![失效图片](https://example.invalid/missing.png)');
   await primary.getByRole('button', { name: '重试' }).waitFor();
   assert.equal(await primary.getByRole('button', { name: '重试' }).evaluate(el => el.getBoundingClientRect().height), 28);
   await page.route('https://example.invalid/slow.png', () => {});
