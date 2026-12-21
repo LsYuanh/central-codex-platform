@@ -2,6 +2,14 @@
 
 # Local AgentRPC
 
+## 活动与任务归属（2026-12-21，开发分支）
+
+`agent.hello` 与 `agent.hello_ack` 双向声明 `activity/v1` 后，沿用 `agent.heartbeat`，增加 `activity` 分类，取值 `idle`、`operation`、`workbench` 或 `transfer`。改变时主动报告，平时保持 10 秒心跳。最新状态缺失、矛盾或超过 25 秒不能用作空闲证据。旧 Agent 不要求识别扩展字段。长命令的启动回执与终态分开，已返回会话号的命令结束后可按原绑定只读核对；错误的会话号不算退出。更新和线路切换共用核对结果。
+
+经认证 Worker 请求本机工具时，网关在通知目标 UI 之前核对 Worker、用户、当前对话和已准入的 Turn。只读工具也必须满足这组条件。同用户另一台电脑的对话 ID 不能替换任务来源。工作台调用继续核对设备安装、能力版本、权限、取消与原生审批结果。重连不能转交一张旧的操作审批。
+
+`MessageAttachment` 的增量字段 `transfer`、`readThrough`、`providerStatus` 分别表达上传、已读范围和提供方拒绝。附件已上传不代表已全文阅读。读取时保留原设备和版本，显式拒绝不会被标为已读。
+
 ## 产物与设备回执（2026-12-21，开发分支）
 
 - `workbench/action` 的 `artifacts` 族提供 `list/history` 分页、`inspect` 核对本机路径、`create/import/revise` 创建版本、`read` 分段读取或按页预览、`export/open` 导出与系统打开。使用 `artifactId` 和不可变 `revision` 读取指定快照，修改必须基于当前版本。导入、打开前核对 `path/version/sha256`，导出传目标 `expectedVersion/expectedSha256/overwrite`。冲突先重新检查，不能把旧版预览当作已写入。

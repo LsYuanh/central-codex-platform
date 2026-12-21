@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { FairAdmission, type WorkClass } from "./fair-admission.js";
 
 export type WorkerMessage = Record<string, unknown> & {id?: number|string; method?: string; params?: unknown};
 export interface WorkerBridge {
@@ -57,6 +58,20 @@ export class WorkerManager {
   private updateQuiesced=false;
   private readonly exitWaiters=new Set<()=>void>();
   private readonly capacityWaiters=new Set<()=>void>();
+  private readonly workerAdmissions=new FairAdmission();
+  private readonly turnAdmissions=new FairAdmission();
+  private readonly waitingSince=new Map<symbol,number>();
+  private trackWait(){
+    const id=Symbol();this.waitingSince.set(id,Date.now());
+    return ()=>{this.waitingSince.delete(id);};
+  }
+  workload(){
+    let oldestWaitMs=0,unconfirmedTurns=0;
+    const now=Date.now();
+    for(const since of this.waitingSince.values())oldestWaitMs=Math.max(oldestWaitMs,now-since);
+    for(const w of this.workers.values())for(const t of w.turns.values())if(t.unacknowledged)unconfirmedTurns++;
+    return {queuedRequests:this.waitingSince.size,oldestWaitMs,unconfirmedTurns};
+  }
   private readonly timer:NodeJS.Timeout;
   private readonly startTimeout:number;
   constructor(private options:Options){
@@ -144,7 +159,7 @@ export class WorkerManager {
     }
     return worker;
   }
-  forUser(userId:string){return {request:(method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=!!beforeDispatch)=>this.request(userId,method,params,guard,beforeDispatch,tracked)};}
+  forUser(userId:string,workClass:WorkClass='interactive'){return {request:(method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=!!beforeDispatch)=>this.request(userId,method,params,guard,beforeDispatch,tracked,workClass)};}
   currentEpoch(userId:string):string|undefined {
     const worker=this.workers.get(this.key(userId));
     return worker&&!worker.stopping&&(worker.starting||worker.bridge?.alive)?worker.epoch:undefined;
@@ -162,6 +177,7 @@ export class WorkerManager {
   async waitForAgentCapacity(userId:string,guard:()=>void):Promise<void>{
     const worker=this.workers.get(this.key(userId));
     if(!worker)throw Error("WORKER_UNAVAILABLE");
+    const finished=this.trackWait();
     worker.queued++;
     try{
       while(true){
@@ -170,7 +186,7 @@ export class WorkerManager {
         if(worker.turns.size<this.options.perUserTurns&&[...this.workers.values()].reduce((n,w)=>n+w.turns.size,0)<this.options.totalTurns)return;
         await this.waitForCapacity(guard);
       }
-    }finally{worker.queued--;this.changed();}
+    }finally{finished();worker.queued--;this.changed();}
   }
   private async waitForCapacity(guard?:()=>void) {
     guard?.();
@@ -182,39 +198,62 @@ export class WorkerManager {
       this.capacityWaiters.add(finish);
     });
   }
-  private async request(userId:string,method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=false):Promise<unknown>{
+  private async request(userId:string,method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=false,workClass:WorkClass="interactive"):Promise<unknown>{
     if(this.updateQuiesced)throw Error('CENTRAL_UPDATING: reconnect after the central runtime update');
     guard?.();
-    while(!this.workers.has(this.key(userId))&&this.workers.size>=this.options.maxWorkers){
-      const idle=[...this.workers.values()].filter(w=>!w.stopping&&!w.starting&&!w.calls&&!w.queued&&!w.turns.size).sort((a,b)=>a.touched-b.touched)[0];
-      if(idle)this.stop(idle,true);
-      await this.waitForCapacity(guard);
+    const owner=this.key(userId);
+    if(!this.workers.has(owner)){
+      const done=this.trackWait();
+      const ticket=this.workerAdmissions.enter(owner,workClass,()=>!this.workers.has(owner)&&this.workers.size<this.options.maxWorkers);
+      try{
+        while(!this.workers.has(owner)){
+          guard?.();
+          if(ticket.take())break;
+          if(this.workers.size>=this.options.maxWorkers && ![...this.workers.values()].some(w=>w.stopping)){
+            const idle=[...this.workers.values()].filter(w=>!w.stopping&&!w.starting&&!w.calls&&!w.queued&&!w.turns.size).sort((a,b)=>a.touched-b.touched)[0];
+            if(idle)this.stop(idle,true);
+          }
+          await this.waitForCapacity(guard);
+        }
+      }finally{ticket.leave();done();this.changed();}
     }
     const w=this.get(userId);
     const tid=record(params)&&typeof params.threadId==="string"?params.threadId:undefined;
     let reserved:ActiveTurn|undefined;
     const activatingGoal=method==="thread/goal/set"&&record(params)&&params.status==="active";
-    const newGoalReservation=!!(activatingGoal&&tid&&!w.goals.has(tid));
-    // Queued requests keep their worker alive, but do not consume execution slots.
+    // A queued request pins the Worker. Control requests do not compete with
+    // execution slots and a blocked owner cannot hold up other eligible users.
+    const needsTurn=()=>!!((method==="turn/start"||activatingGoal)&&tid&&this.options.perUser&&!w.turns.has(tid));
+    const control=["turn/interrupt","thread/goal/set","thread/goal/clear"].includes(method);
+    const callReady=()=>control||w.calls<this.options.maxRequests;
+    const turnReady=()=>w.turns.size<this.options.perUserTurns&&[...this.workers.values()].reduce((n,item)=>n+item.turns.size,0)<this.options.totalTurns;
+    const done=this.trackWait();
     w.queued++;
-    const queuedGuard=()=>{guard?.();if(w.stopping||this.workers.get(this.key(userId))!==w)throw Error("WORKER_STOPPING: queued operation was not sent");};
-    try {
-    // Recheck both resources after every wait: another request may take a call
-    // slot while this request waits for a turn. Interrupts must bypass that queue.
-    while(true){
-      queuedGuard();
-      if(this.options.perUser&&method==="turn/start"&&tid&&w.turns.has(tid)&&(!w.goals.has(tid)||w.turns.get(tid)?.id||w.turns.get(tid)?.pendingStart))throw Error("THREAD_BUSY: an active or unknown turn must be reconciled before starting another");
-      const requestFull=w.calls>=this.options.maxRequests&&!["turn/interrupt","thread/goal/set","thread/goal/clear"].includes(method);
-      const turnFull=(method==="turn/start"||activatingGoal)&&tid&&this.options.perUser&&!w.turns.has(tid)&&(w.turns.size>=this.options.perUserTurns||[...this.workers.values()].reduce((n,item)=>n+item.turns.size,0)>=this.options.totalTurns);
-      if(!requestFull&&!turnFull)break;
-      await this.waitForCapacity(queuedGuard);
-    }
-    if((method==="turn/start"||activatingGoal)&&tid){
-      if(method==="turn/start"||!w.turns.has(tid)){reserved=reserve(method==="turn/start",tracked);w.turns.set(tid,reserved);}
-      if(activatingGoal){w.goals.add(tid);w.pendingGoals.add(tid);}
-    }
-    w.calls++;
-    } finally {w.queued--;this.changed();}
+    const queuedGuard=()=>{
+      guard?.();
+      if(this.closed||this.updateQuiesced||w.stopping||this.workers.get(owner)!==w)throw Error("WORKER_STOPPING: queued operation was not sent");
+    };
+    let ticket:ReturnType<FairAdmission["enter"]>|undefined;
+    let newGoalReservation=false;
+    try{
+      while(true){
+        queuedGuard();
+        const active=tid?w.turns.get(tid):undefined;
+        if(this.options.perUser&&method==="turn/start"&&tid&&active&&(!w.goals.has(tid)||active.id||active.pendingStart))
+          throw Error("THREAD_BUSY: an active or unknown turn must be reconciled before starting another");
+        if(needsTurn()){
+          ticket??=this.turnAdmissions.enter(owner,workClass,()=>!w.stopping&&this.workers.get(owner)===w&&needsTurn()&&callReady()&&turnReady());
+          if(ticket.take())break;
+        }else if(callReady())break;
+        await this.waitForCapacity(queuedGuard);
+      }
+      if((method==="turn/start"||activatingGoal)&&tid){
+        newGoalReservation=activatingGoal&&!w.goals.has(tid);
+        if(method==="turn/start"||!w.turns.has(tid)){reserved=reserve(method==="turn/start",tracked);w.turns.set(tid,reserved);}
+        if(activatingGoal){w.goals.add(tid);w.pendingGoals.add(tid);}
+      }
+      w.calls++;
+    }finally{ticket?.leave();done();w.queued--;this.changed();}
     let dispatched=false;
     try{
       const bridge=w.bridge??await w.starting!;
@@ -372,7 +411,7 @@ export class WorkerManager {
   snapshot(){return [...this.workers.values()].map(w=>({userId:w.userId,pid:w.bridge?.pid,ready:!w.stopping&&(w.bridge?.enforcedRuntimeReady??false),alive:w.bridge?.alive??false,starting:!!w.starting,stopping:w.stopping,pendingRequests:w.calls,activeTurns:w.turns.size}));}
   /** Check and close admission in one event-loop turn; polling metrics is insufficient. */
   quiesceIfIdle(){
-    if(this.closed||[...this.workers.values()].some(w=>w.starting||w.stopping||w.calls||w.queued||w.turns.size))return false;
+    if(this.closed||this.waitingSince.size||[...this.workers.values()].some(w=>w.starting||w.stopping||w.calls||w.queued||w.turns.size))return false;
     this.updateQuiesced=true;return true;
   }
   get enforcedRuntimeReady(){const entries=[...this.workers.values()];return entries.length>0&&entries.every(w=>!w.stopping&&w.bridge?.enforcedRuntimeReady);}

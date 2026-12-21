@@ -331,6 +331,10 @@ export interface AttachmentRef {
 export interface MessageAttachment extends AttachmentRef {
   deviceId: string;
   state: "referenced" | "partial" | "read" | "failed" | "unavailable";
+  /** Local transfer, content coverage and provider rejection are independent. */
+  transfer?: "uploaded";
+  providerStatus?: "rejected";
+  readThrough?: {section:number;offset:number};
 }
 export interface AttachmentSubmission {
   clientMessageId: string;

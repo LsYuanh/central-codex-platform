@@ -15,7 +15,8 @@ import {imageRoute, validateImageRequest, sanitizeImageResponse, imageProviderEr
 type Provider = {id:string;kind:"chatgpt"|"api-key";credentialFile:string;baseUrl?:string};
 type Binding = {providerId:string;enabled:boolean};
 type Config = {version:1;users:Record<string,Binding>;providers:Record<string,Provider>};
-type Lease = {userId:string;fingerprint:string;controllers:Set<AbortController>;mode:"direct"|"pipe";workerInstanceId?:string;expiresAt?:number;stopEndpoint?:()=>void};
+type Credential = {authorization:string;accountId?:string;expiresAt?:number};
+type Lease = {userId:string;fingerprint:string;identity:string;generation:string;controllers:Set<AbortController>;mode:"direct"|"pipe";workerInstanceId?:string;expiresAt?:number;stopEndpoint?:()=>void};
 export type ModelCredentialLease = {token:string;release:()=>void};
 export type ModelPipeLease = ModelCredentialLease & {forwardPort:number;serverName:typeof MODEL_PIPE_SERVER_NAME;certificatePem:string;expiresAt:number;closed:Promise<void>};
 export type ModelCredentialBrokerOptions = {
@@ -148,7 +149,6 @@ export class ModelCredentialBroker {
     this.readConfig();
     this.transport=new ModelTransport(options.proxy);
     this.server=http.createServer({maxHeaderSize:16*1024,requestTimeout:Math.min(this.timeout,60_000),headersTimeout:Math.min(this.timeout,15_000)},(request,response)=>{void this.handle(request,response);});
-    this.server.maxConnections=256;
     this.server.on("clientError",(_error,socket)=>socket.destroy());
     // Disabling/rebinding a user also terminates an existing stream without waiting for another request.
     this.sweep=setInterval(()=>this.reload(),500);this.sweep.unref();
@@ -193,7 +193,6 @@ export class ModelCredentialBroker {
     this.assertOutsideWorkers(this.options.configFile);
     const value=this.options.memorySource?this.options.memorySource.readConfig():privateJson(this.options.configFile,"MODEL_CREDENTIAL_CONFIG_MISSING");
     if(!obj(value)||value.version!==1||!obj(value.users)||!obj(value.providers))return fail("MODEL_CREDENTIAL_CONFIG_INVALID");
-    if(Object.keys(value.users).length>10000||Object.keys(value.providers).length>1000)return fail("MODEL_CREDENTIAL_CONFIG_INVALID");
     for(const [id,binding] of Object.entries(value.users))if(!bounded(id,256)||!obj(binding)||!bounded(binding.providerId,256)||typeof binding.enabled!=="boolean")return fail("MODEL_CREDENTIAL_CONFIG_INVALID");
     for(const [id,p] of Object.entries(value.providers)){
       if(!bounded(id,256)||!obj(p)||p.id!==id||!["chatgpt","api-key"].includes(String(p.kind))||!bounded(p.credentialFile)||!isAbsolute(p.credentialFile)||(p.baseUrl!==undefined&&!bounded(p.baseUrl)))return fail("MODEL_CREDENTIAL_CONFIG_INVALID");
@@ -234,7 +233,7 @@ export class ModelCredentialBroker {
     if(!provider)return fail("MODEL_CREDENTIAL_UNCONFIGURED");
     return {provider,fingerprint:JSON.stringify([provider.id,provider.kind,provider.credentialFile,this.endpoint(provider).href])};
   }
-  private credential(provider:Provider):{authorization:string;accountId?:string}{
+  private credential(provider:Provider):Credential{
     this.assertOutsideWorkers(provider.credentialFile);
     const value=this.options.memorySource?this.options.memorySource.readCredential(provider.credentialFile):privateJson(provider.credentialFile,"MODEL_CREDENTIAL_MISSING");
     if(!obj(value))return fail("MODEL_CREDENTIAL_INVALID");
@@ -245,18 +244,50 @@ export class ModelCredentialBroker {
     if(!obj(value.tokens)||!bounded(value.tokens.access_token,32768)||!bounded(value.tokens.account_id,256))return fail("MODEL_CREDENTIAL_INVALID");
     // Access JWT exp is checked locally. This broker never calls refresh, login or revoke.
     const jwt=value.tokens.access_token.split(".");
-    if(jwt.length===3){try{const payload=JSON.parse(Buffer.from(jwt[1]!,"base64url").toString("utf8"));if(obj(payload)&&typeof payload.exp==="number"&&payload.exp*1000<=Date.now())return fail("MODEL_CREDENTIAL_EXPIRED",401);}catch(error){if(error instanceof SafeError)throw error;return fail("MODEL_CREDENTIAL_INVALID");}}
-    return {authorization:`Bearer ${value.tokens.access_token}`,accountId:value.tokens.account_id};
+    let expiresAt:number|undefined;
+    if(jwt.length===3){
+      try{
+        const payload=JSON.parse(Buffer.from(jwt[1]!,"base64url").toString("utf8"));
+        if(!obj(payload))return fail("MODEL_CREDENTIAL_INVALID");
+        if(payload.exp!==undefined){
+          if(typeof payload.exp!=="number"||!Number.isFinite(payload.exp*1000))return fail("MODEL_CREDENTIAL_INVALID");
+          expiresAt=payload.exp*1000;
+          if(expiresAt<=Date.now())return fail("MODEL_CREDENTIAL_EXPIRED",401);
+        }
+      }catch(error){if(error instanceof SafeError)throw error;return fail("MODEL_CREDENTIAL_INVALID");}
+    }
+    return {authorization:`Bearer ${value.tokens.access_token}`,accountId:value.tokens.account_id,expiresAt};
+  }
+  // File paths are stable across an account switch. Scope the Worker to the
+  // actual account, and each in-flight request to one credential generation.
+  private identity(value:Credential){
+    return this.scope("account",value.accountId??value.authorization);
+  }
+  revision(userId:string):string {
+    try{
+      const {provider,fingerprint}=this.binding(this.readConfig(),userId);
+      return this.scope(userId,JSON.stringify([fingerprint,this.identity(this.credential(provider))]));
+    }catch{return this.scope(userId,"unavailable");}
+  }
+  private checkGrant(userId:string,fingerprint:string,credential:Credential) {
+    if(this.closed)return fail("MODEL_BROKER_CLOSED");
+    const config=this.readConfig(),current=this.binding(config,userId);
+    if(current.fingerprint!==fingerprint)return fail("MODEL_LEASE_INVALID",401);
+    const grant=this.credential(current.provider);
+    if(grant.authorization!==credential.authorization||grant.accountId!==credential.accountId){
+      this.reconcile(config,userId);
+      return fail("MODEL_CREDENTIAL_CHANGED",401);
+    }
   }
   createLease(userId:string):ModelCredentialLease{
     if(this.closed)return fail("MODEL_BROKER_CLOSED");
     if(!bounded(userId,256))return fail("MODEL_CREDENTIAL_UNCONFIGURED");
-    const config=this.readConfig();this.reconcile(config);
-    const {provider,fingerprint}=this.binding(config,userId);this.credential(provider);
-    if(this.leases.size>=4096)return fail("MODEL_BROKER_CAPACITY",429);
+    const config=this.readConfig();this.reconcile(config,userId);
+    const {provider,fingerprint}=this.binding(config,userId);
+    const grant=this.credential(provider);
     this.emit("model.lease",userId,"succeeded");
     const token=randomBytes(32).toString("base64url"),key=this.tokenKey(token);
-    this.leases.set(key,{userId,fingerprint,controllers:new Set(),mode:"direct"});
+    this.leases.set(key,{userId,fingerprint,identity:this.identity(grant),generation:this.scope("grant",grant.authorization),controllers:new Set(),mode:"direct"});
     return {token,release:()=>this.release(key)};
   }
   /** Trusted native pipe bridges receive a fixed port; only the bound Worker receives its token and public CA. */
@@ -289,7 +320,6 @@ export class ModelCredentialBroker {
           void this.handle(request,response,key);
         });}
       finally{if(Buffer.isBuffer(tls.options.key))tls.options.key.fill(0);}
-      server.maxConnections=32;
       server.on("connection",socket=>{sockets.add(socket);socket.once("close",()=>sockets.delete(socket));});
       server.on("secureConnection",socket=>{
         try{this.emit("model.pipe_tls_handshake",userId,"succeeded");}catch{socket.destroy();}
@@ -323,12 +353,14 @@ export class ModelCredentialBroker {
   /** Native update validation only: no renderer-selected provider or destination. */
   async verifyCatalog(userId:string,version:string){
     if(!/^\d+\.\d+\.\d+$/.test(version))throw Error('MODEL_CATALOG_VERSION_INVALID');
-    const {provider}=this.binding(this.readConfig(),userId),credential=this.credential(provider);
+    const {provider,fingerprint}=this.binding(this.readConfig(),userId),credential=this.credential(provider);
     if(provider.kind!=='chatgpt')throw Error('MODEL_CATALOG_UNSUPPORTED');
     const url=this.endpoint(provider);url.pathname=url.pathname.replace(/\/responses$/,'/models');url.searchParams.set('client_version',version);
     const signal=AbortSignal.timeout(9500);
     const agent=await this.modelAgent(url,signal);
+    this.checkGrant(userId,fingerprint,credential);
     const body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},signal,agent);
+    this.checkGrant(userId,fingerprint,credential);
     const models=JSON.parse(body.toString('utf8')).models as Array<{slug:string;visibility:string}>;
     return models.filter(model=>model.visibility==='list').map(model=>model.slug);
   }
@@ -340,7 +372,38 @@ export class ModelCredentialBroker {
     try{this.emit("model.revoked",userId,"succeeded");}catch{}
     try{this.options.onRevoke?.(userId);}catch{try{this.emit("model.revoked",userId,"failed","MODEL_WORKER_STOP_FAILED");}catch{}}
   }}
-  private reconcile(config:Config){const revoked=new Set<string>();for(const [key,lease] of this.leases){let invalid=false;try{invalid=this.binding(config,lease.userId).fingerprint!==lease.fingerprint;}catch{invalid=true;}if(invalid){revoked.add(lease.userId);this.release(key);}}this.notifyRevoked(revoked);}
+  private reconcile(config:Config,onlyUser?:string){
+    const revoked=new Set<string>();
+    const identities=new Map<string,{identity:string;generation:string}>();
+    for(const [key,lease] of this.leases){
+      if(onlyUser!==undefined&&onlyUser!==lease.userId)continue;
+      try{
+        const {provider,fingerprint}=this.binding(config,lease.userId);
+        if(fingerprint!==lease.fingerprint)throw new SafeError("MODEL_LEASE_INVALID");
+        let current=identities.get(provider.id);
+        if(!current){
+          const grant=this.credential(provider);
+          current={identity:this.identity(grant),generation:this.scope("grant",grant.authorization)};
+          identities.set(provider.id,current);
+        }
+        if(current.identity!==lease.identity)throw new SafeError("MODEL_LEASE_INVALID");
+        if(current.generation!==lease.generation){
+          // Same account, new token. Do not carry pre-refresh requests across
+          // the boundary, and do not force unrelated sessions to reconnect.
+          for(const controller of lease.controllers)controller.abort(new SafeError("MODEL_CREDENTIAL_CHANGED",401));
+          lease.generation=current.generation;
+        }
+      }catch(error){
+        if(error instanceof SafeError&&error.code==="MODEL_CREDENTIAL_EXPIRED"){
+          for(const controller of lease.controllers)controller.abort(error);
+          continue;
+        }
+        revoked.add(lease.userId);
+        this.release(key);
+      }
+    }
+    this.notifyRevoked(revoked);
+  }
   reload(){if(this.closed)return;try{this.reconcile(this.readConfig());}catch{const revoked=new Set<string>();for(const [key,lease] of this.leases){revoked.add(lease.userId);this.release(key);}this.notifyRevoked(revoked);}}
   private error(response:ServerResponse,error:unknown){
     const safe=error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE");
@@ -350,7 +413,7 @@ export class ModelCredentialBroker {
     response.end(JSON.stringify({error:{code:safe.code,message:safe.code}}));
   }
   private async handle(request:IncomingMessage,response:ServerResponse,expectedLeaseKey?:string){
-    let lease:Lease|undefined,controller:AbortController|undefined,timer:NodeJS.Timeout|undefined,admitted=false;
+    let lease:Lease|undefined,controller:AbortController|undefined,timer:NodeJS.Timeout|undefined,expiry:NodeJS.Timeout|undefined,admitted=false;
     try{
       if(this.closed)return fail("MODEL_BROKER_CLOSED");
       const version=catalogVersion(request.method,request.url);
@@ -359,14 +422,24 @@ export class ModelCredentialBroker {
       const auth=request.headers.authorization;
       if(request.rawHeaders.filter((_,index)=>index%2===0&&request.rawHeaders[index]!.toLowerCase()==="authorization").length!==1)return fail("MODEL_LEASE_INVALID",401);
       if(typeof auth!=="string"||!/^Bearer [A-Za-z0-9_-]{43}$/.test(auth))return fail("MODEL_LEASE_INVALID",401);
-      const config=this.readConfig();this.reconcile(config);
       const leaseKey=this.tokenKey(auth.slice(7));
       if(expectedLeaseKey!==undefined&&leaseKey!==expectedLeaseKey)return fail("MODEL_LEASE_INVALID",401);
+      const target=this.leases.get(leaseKey);
+      if(!target)return fail("MODEL_LEASE_INVALID",401);
+      const config=this.readConfig();this.reconcile(config,target.userId);
       lease=this.leases.get(leaseKey);
       if(!lease)return fail("MODEL_LEASE_INVALID",401);
       if((lease.mode==="pipe")!==(expectedLeaseKey!==undefined))return fail("MODEL_LEASE_INVALID",401);
       if(lease.expiresAt!==undefined&&Date.now()>=lease.expiresAt){this.release(leaseKey);return fail("MODEL_LEASE_INVALID",401);}
       const {provider}=this.binding(config,lease.userId),credential=this.credential(provider),url=this.endpoint(provider);
+      const check=()=>{
+        if(this.leases.get(leaseKey)!==target)return fail("MODEL_LEASE_INVALID",401);
+        this.checkGrant(target.userId,target.fingerprint,credential);
+      };
+      if(credential.expiresAt!==undefined&&credential.expiresAt-Date.now()<=this.timeout){
+        expiry=setTimeout(()=>controller?.abort(new SafeError("MODEL_CREDENTIAL_EXPIRED",401)),Math.max(1,credential.expiresAt-Date.now()));
+        expiry.unref();
+      }
       // Image API-key billing is deliberately outside this release's authorization.
       if(image){
         if(provider.kind!=='chatgpt')return fail('IMAGE_CHATGPT_REQUIRED',403);
@@ -381,7 +454,12 @@ export class ModelCredentialBroker {
         response.once('close',()=>controller?.abort());
         url.pathname=url.pathname.replace(/\/responses$/,'/models');url.searchParams.set('client_version',version);
         let body:Buffer;
-        try{const agent=await this.modelAgent(url,controller.signal);body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},controller.signal,agent);}
+        try{
+          const agent=await this.modelAgent(url,controller.signal);
+          check();
+          body=await fetchModelCatalog(url,{authorization:credential.authorization,'chatgpt-account-id':credential.accountId!,originator:'codex_cli_rs'},controller.signal,agent);
+          check();
+        }
         catch(error){if(error instanceof SafeError)throw error;return fail(error instanceof ModelTransportError?error.code:'MODEL_CATALOG_UNAVAILABLE');}
         this.emit('model.catalog',lease.userId,'succeeded');
         response.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});response.end(body);return;
@@ -426,6 +504,9 @@ export class ModelCredentialBroker {
       if(image){const turn=request.headers['x-codex-image-turn-id'];if(bounded(turn,256))headers['x-codex-image-turn-id']=this.sessionScope(lease.userId,turn);}
       if(provider.kind==="chatgpt"){headers["chatgpt-account-id"]=credential.accountId!;headers.originator="codex_cli_rs";}
       const agent=await this.modelAgent(url,controller.signal);
+      // Reading a large body and resolving a proxy both yield to credential
+      // changes. Recheck immediately before opening the upstream request.
+      check();
       await new Promise<void>((resolvePromise,rejectPromise)=>{
         const signal=controller!.signal;
         let settled=false,terminalDelivered=false,upstream:http.ClientRequest|undefined,incomingResponse:IncomingMessage|undefined,sseFilter:SafeSse|undefined;
@@ -497,7 +578,7 @@ export class ModelCredentialBroker {
         upstream.once("error",error=>reject(new SafeError(new ModelTransportError('REQUEST',error).code,502)));upstream.end(body);
       });
     }catch(error){
-      const safe=error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE");
+      const safe=controller?.signal.reason instanceof SafeError?controller.signal.reason:error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_UNAVAILABLE");
       try{this.emit("model.request",lease?.userId,"failed",safe.code);}catch{}
       const imageTurn=request.headers['x-codex-image-turn-id'];
       if(lease&&admitted&&imageRoute(request.method,request.url)&&bounded(imageTurn,256)){
@@ -506,6 +587,7 @@ export class ModelCredentialBroker {
       this.error(response,safe);
     }finally{
       if(timer)clearTimeout(timer);
+      if(expiry)clearTimeout(expiry);
       if(controller&&lease)lease.controllers.delete(controller);
       if(admitted&&lease){this.requests--;const n=(this.perUser.get(lease.userId)??1)-1;if(n)this.perUser.set(lease.userId,n);else this.perUser.delete(lease.userId);}
     }

@@ -70,3 +70,13 @@ test('real Local Agent capability report and ownership validation',async()=>{
     assert.equal((await agent.call('files','inspect',{path:'.'})).source,'client');
   }finally{await agent.close();}
 });
+
+test('a model can discover active components without seeing local installation or authorization data',async()=>{
+  const {modelExtensionCatalog}=await import('../../services/central-gateway/dist/capability-catalog.js');
+  const active={id:'unit',version:'1',revision:'hash',source:'private',enabled:true,previous:'private',
+    servers:[{name:'echo',transport:'stdio',env:['private'],credentialSlot:'private',command:'private',url:'private'}],skills:['guide']};
+  const result=modelExtensionCatalog({scope:'private',catalogRevision:2,packages:[active,{...active,enabled:false},{...active,error:'broken'}]});
+  assert.deepEqual(result,{catalogRevision:2,packages:[{id:'unit',version:'1',revision:'hash',servers:[{name:'echo',transport:'stdio'}],skills:['guide']}]});
+  assert.doesNotMatch(workbenchInstructions(report),/For artifacts|enabled extensions/);
+  assert.throws(()=>modelExtensionCatalog(null),/PLUGIN_CATALOG_INVALID/);
+});

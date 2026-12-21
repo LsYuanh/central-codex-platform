@@ -37,7 +37,7 @@ function messageText(item: Row): string {
     || string(item.message) || textContent(record(item.message).content);
 }
 
-function normalize(history: unknown, summary: Row, includeTools: boolean) {
+export function publicConversationText(history: unknown, summary: Row, includeTools: boolean) {
   const root = record(history), thread = record(root.thread);
   if (!Array.isArray(thread.turns)) throw Error("CONVERSATION_HISTORY_UNAVAILABLE");
   const submissions = Array.isArray(summary.attachmentSubmissions) ? summary.attachmentSubmissions.map(record).filter(s => s.status === "sent") : [];
@@ -102,7 +102,7 @@ export async function readConversation(args: unknown, context: ReaderContext) {
   check();
   const summary = context.summary(target) ?? {};
   if (record(record(history).thread).id !== target) throw Error("CONVERSATION_HISTORY_UNAVAILABLE");
-  const { entries, omittedItems, inProgress } = normalize(history, summary, includeTools);
+  const { entries, omittedItems, inProgress } = publicConversationText(history, summary, includeTools);
   const version = createHash("sha256").update(JSON.stringify([context.userId, target, includeTools, entries, omittedItems, inProgress])).digest("hex");
   let index = 0, offset = 0;
   if (p.cursor !== undefined) {

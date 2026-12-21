@@ -235,3 +235,28 @@ test('a finished Turn with a yielded device command stays visible and cancellabl
   assert.equal(report.records[0].status,'completed');
   assert.equal(report.unfinished,0);
 });
+
+test('a scheduled child revalidates its own grant after queuing and is independent of unrelated foreground cancellation',async()=>{
+  const gate=Promise.withResolvers();
+  const {orchestrator,list,calls,ordered}=fixture({capacity:()=>gate.promise});
+  let granted=true;
+  const delegate=runId=>orchestrator.action(client,{threadId:root,action:'spawn',...reservation({requestId:'schedule-'+runId,readOnly:false})},
+    ()=>{if(!granted)throw Error('REVOKED');},{runId,permission:'ask',skills:[{id:'fixture',revision:2}]});
+  await delegate('case-one');
+  await tick();
+  orchestrator.stopChildren('alice',root,undefined,true);
+  assert.equal(ordered.length,0);
+  granted=false;
+  gate.resolve();
+  await tick();
+  assert.equal(calls.length,0);
+  assert.equal((await list())[0].error,'REVOKED');
+  granted=true;
+  await delegate('case-two');
+  await tick();
+  assert.deepEqual(calls[0].skills,[{id:'fixture',revision:2}]);
+  assert.equal((await list())[1].permission,'ask');
+  orchestrator.cancelScheduled('alice',root,'case-two');
+  await tick();
+  assert.equal(orchestrator.scheduled('alice',root,'case-two').status,'stopped');
+});

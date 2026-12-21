@@ -43,6 +43,8 @@ export class OutputBroker {
   }
   private changed(output: OutputArtifact) { this.options.changed(output.threadId, output); }
   private async request(output: OutputArtifact, method: AgentRpcMethod, params: Json): Promise<Json> {
+    const source=this.options.summary(output.threadId);
+    if(source?.deviceId!==output.deviceId||source.deviceKey&&source.deviceKey!==output.deviceKey)throw Error("OUTPUT_BINDING_CHANGED");
     if (!output.deviceKey || this.options.deviceKey(output.deviceId) !== output.deviceKey) throw new Error("来源设备离线或身份不一致，请连接原设备后重试");
     const result = await this.options.call(output.deviceId, method, params);
     if (!result.ok || !isRecord(result.result)) throw new Error(result.error ?? "客户端文件操作失败");
@@ -65,6 +67,7 @@ export class OutputBroker {
   async collect(threadId: string, result: unknown): Promise<void> {
     if (!isRecord(result)) return;
     const thread = isRecord(result.thread) ? result.thread : result;
+    if((isRecord(result.thread)||thread.id!==undefined)&&thread.id!==threadId)throw Error("OUTPUT_HISTORY_MISMATCH");
     if (!Array.isArray(thread.turns)) return;
     for (const turn of thread.turns) {
       if (!isRecord(turn) || !Array.isArray(turn.items)) continue;
@@ -90,12 +93,20 @@ export class OutputBroker {
     if (!output || output.source!=="generatedImage") throw new Error("该输出不支持重新保存，请重新执行原文件操作");
     if (output.status === "saved") return output;
     const thread=isRecord(history)&&isRecord(history.thread)?history.thread:history;
-    const turns=isRecord(thread)&&Array.isArray(thread.turns)?thread.turns:[];
-    for(const turn of turns) if(isRecord(turn)&&Array.isArray(turn.items)) {
-      const item=turn.items.find(v=>isRecord(v)&&v.type==="imageGeneration"&&v.id===id);
-      if(isRecord(item)){await this.image(threadId,output.turnId,item,true);return output;}
+    if(!isRecord(thread)||thread.id!==threadId||!Array.isArray(thread.turns))throw Error("OUTPUT_HISTORY_MISMATCH");
+    const matches: Array<{item:Json;turnId:string}>=[];
+    for(const turn of thread.turns) if(isRecord(turn)&&Array.isArray(turn.items)&&typeof turn.id==="string") {
+      if(output.turnId&&output.turnId!==turn.id)continue;
+      for(const value of turn.items){
+        const item=isRecord(value)&&isRecord(value.item)?value.item:value;
+        if(isRecord(item)&&item.type==="imageGeneration"&&item.id===id&&item.status==="completed"&&!item.failure)
+          matches.push({item,turnId:turn.id});
+      }
     }
-    throw new Error("中央历史中没有可恢复的图片内容");
+    if(matches.length!==1)throw new Error("OUTPUT_IMAGE_UNAVAILABLE: 中央历史中没有唯一可恢复的图片内容");
+    const match=matches[0]!;
+    await this.image(threadId,match.turnId,match.item,true);
+    return output;
   }
   image(threadId: string, turnId: string | undefined, item: Json, retry=false): Promise<void> {
     if (typeof item.id!=="string") return Promise.resolve();
@@ -103,6 +114,8 @@ export class OutputBroker {
     const pending=this.pending.get(key); if(pending)return pending;
     const entries=this.list(threadId);
     let output=entries.find(v=>v.id===item.id);
+    if(output&&(output.source!=="generatedImage"||output.turnId&&turnId&&output.turnId!==turnId))return Promise.resolve();
+    if(output&&turnId&&!output.turnId)output.turnId=turnId;
     if(output && output.status!=='generating' && output.status!=='generationFailed' && (!retry || output.status==="saved"))return Promise.resolve();
     if (!output) {
       if (!["in_progress","completed","failed"].includes(String(item.status))) return Promise.resolve();

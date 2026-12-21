@@ -50,7 +50,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
    if(fs.existsSync('deny-delete')){out([{id:q.id,error:{code:-32602,message:'REMOTE_WORKSPACE_UNSUPPORTED: thread/delete'}}]);return;}
  }
  if(q.method==='thread/start'){lastTools=(q.params.dynamicTools??[]).map(t=>t.name);result={thread:{id:'routing-'+process.pid+'-'+ ++next}};}
- if(q.method==='turn/start')result={turn:{id:'update-race',status:'inProgress'}};
+ if(q.method==='turn/start')result={turn:{id:q.params.input?.[0]?.text?.startsWith('admit-')?q.params.input[0].text:'update-race',status:'inProgress'}};
  if(${testAgents}){
    if(['thread/start','thread/archive','thread/delete','turn/start','turn/steer','turn/interrupt'].includes(q.method))agentCalls.push({method:q.method,params:q.params});
    if(q.method==='turn/start'){
@@ -110,7 +110,10 @@ async function tokenDevice(login){
  paired.connect=async()=>{
   let ready=false;
   const socket=await connect(`${gateway}/agent`,paired.deviceToken,async m=>{
-   if(m.type==='agent.hello_ack')ready=true;
+   if(m.type==='agent.hello_ack'){
+     ready=true;
+     if(paired.activity)assert(m.payload.capabilities.includes('activity/v1'));
+   }
    if(m.type==='job.cancel')paired.cancels++;
    if(m.type!=='agent.request')return;
    agentRequests.push(m);const {method,params}=m.payload;
@@ -129,7 +132,7 @@ async function tokenDevice(login){
    socket.send(JSON.stringify(envelope('agent.response',payload,m.requestId)));
   });
   paired.socket=socket;
-  socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'update-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','exec-sessions/v1','workspace/context','workspace/read_text','workspace/apply_patch']}})));
+  socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'update-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','exec-sessions/v1','workspace/context','workspace/read_text','workspace/apply_patch',...(paired.activity?['activity/v1']:[])]}})));
   await until(()=>ready,'token Agent ready');
  };await paired.connect();return paired;
 }
@@ -262,10 +265,24 @@ try{
  assert.equal(unknown?.result?.decision,'reject');assert(!a.events.slice(beforeUnknown).some(e=>e.type==='approval.request'));
  pass('unknown central approval cannot be approved through the UI');
 
- const tool=()=>({id:'buffered-tool',method:'item/tool/call',params:{threadId,turnId:'stopped-turn',tool:'device_read_file',arguments:{path:'must-not-read.txt'}}});
+ // A real admission is required even for a read-only tool. Keep the same turn
+ // through prepare and complete, then release it before changing permissions.
+ let admitted;
+ async function startToolTurn(){
+   const result=await a.request('conversation.turn.create',{threadId,input:[{type:'text',text:'admit-'+randomUUID()}]});
+   admitted=result.turn.id;
+   assert(admitted);
+ }
+ async function finishToolTurn(){
+   await emit(0,[{method:'turn/completed',params:{threadId,turn:{id:admitted,status:'completed'}}}]);
+   await a.request('model.list');
+ }
+ const tool=()=>({id:'buffered-tool',method:'item/tool/call',params:{threadId,turnId:admitted,tool:'device_read_file',arguments:{path:'must-not-read.txt'}}});
+ await startToolTurn();
  const beforeLiveTool=agentRequests.length;await emit(0,[tool()]);
  await until(async()=>{const info=await a.request('model.list');return info.responses.some(r=>r.id==='buffered-tool'&&r.result.success===true);},'live fixture tool reaches Agent');
  assert(agentRequests.length>beforeLiveTool);assert(agentRequests.some(r=>r.payload.method==='read_file'));
+ await finishToolTurn();
  if(testDeviceReview){
    const currentMode=()=>a.request('conversation.read',{threadId}).then(r=>r.permissionMode);
    assert.equal(await currentMode(),'auto');
@@ -275,15 +292,16 @@ try{
    async function prepareAction(mode,args={program:'powershell',args:['-Command','Write-Output reviewed']},tool='device_exec'){
      await a.request('conversation.permissions.set',{threadId,permissionMode:mode});
      assert.equal(await currentMode(),mode);
+     await startToolTurn();
      const id='prepare-'+ ++actionNumber;
-     await emit(0,[{id,method:'item/tool/call',params:{threadId,turnId:'review-turn',namespace:'yuan_zhou_device_approval',tool:'prepare',arguments:{tool,arguments:args}}}]);
+     await emit(0,[{id,method:'item/tool/call',params:{threadId,turnId:admitted,namespace:'yuan_zhou_device_approval',tool:'prepare',arguments:{tool,arguments:args}}}]);
      let response;await until(async()=>{response=(await a.request('model.list')).responses.find(r=>r.id===id);return !!response;},'prepared action');
      assert.equal(response.result.success,true,JSON.stringify(response));
      return JSON.parse(response.result.contentItems[0].text);
    }
    async function completeAction(prepared,outcome,expectPrompt=false){
      const id='complete-'+actionNumber,boundary=a.events.length;
-     await emit(0,[{id,method:'item/tool/call',params:{threadId,turnId:'review-turn',namespace:'yuan_zhou_device_approval',tool:'complete',arguments:{token:prepared.token,outcome,reason:'fixture review decision'}}}]);
+     await emit(0,[{id,method:'item/tool/call',params:{threadId,turnId:admitted,namespace:'yuan_zhou_device_approval',tool:'complete',arguments:{token:prepared.token,outcome,reason:'fixture review decision'}}}]);
      if(expectPrompt){
        await until(()=>a.events.slice(boundary).some(e=>e.type==='approval.request'),'manual fallback');
        const prompt=a.events.slice(boundary).find(e=>e.type==='approval.request');
@@ -292,6 +310,7 @@ try{
      }
      let response;await until(async()=>{response=(await a.request('model.list')).responses.find(r=>r.id===id);return !!response;},'completed reviewed action');
      if(!expectPrompt)assert(!a.events.slice(boundary).some(e=>e.type==='approval.request'));
+     await finishToolTurn();
      return response.result;
    }
    for(const [mode,outcome,manual] of [['auto','approved',false],['full','approved',false],['ask','manual',true],['auto','unavailable',true]]){
@@ -300,7 +319,7 @@ try{
      assert.equal(prepared.mode,mode);assert.equal(prepared.action.source,'client');
      assert.equal((await completeAction(prepared,outcome,manual)).success,true);
      assert.equal(agentRequests.filter(r=>r.payload.method==='exec').length>0,true);
-     await emit(0,[{id:'replay-'+actionNumber,method:'item/tool/call',params:{threadId,turnId:'review-turn',namespace:'yuan_zhou_device_approval',tool:'complete',arguments:{token:prepared.token,outcome:'approved'}}}]);
+     await emit(0,[{id:'replay-'+actionNumber,method:'item/tool/call',params:{threadId,turnId:admitted,namespace:'yuan_zhou_device_approval',tool:'complete',arguments:{token:prepared.token,outcome:'approved'}}}]);
      await until(async()=>{const r=(await a.request('model.list')).responses.find(r=>r.id==='replay-'+actionNumber);return r?.result.success===false;},'one-use token rejects replay');
    }
    const patchBefore=agentRequests.length,patch=await prepareAction('auto',{patch:'*** Begin Patch\n*** Add File: a.txt\n+reviewed\n*** End Patch'},'device_workspace_apply_patch');
@@ -315,10 +334,12 @@ try{
    const beforeDenied=agentRequests.length,denied=await prepareAction('auto');
    assert.equal((await completeAction(denied,'denied')).success,false);
    assert.equal(agentRequests.length,beforeDenied,'native denial must never execute');
+   await startToolTurn();
    const beforeBypass=agentRequests.length;
-   await emit(0,[{id:'review-bypass',method:'item/tool/call',params:{threadId,turnId:'review-turn',tool:'device_exec',arguments:{program:'powershell',args:['-Command','Remove-Item file']}}}]);
+   await emit(0,[{id:'review-bypass',method:'item/tool/call',params:{threadId,turnId:admitted,tool:'device_exec',arguments:{program:'powershell',args:['-Command','Remove-Item file']}}}]);
    await until(async()=>{const r=(await a.request('model.list')).responses.find(r=>r.id==='review-bypass');return r?.result.success===false;},'unwrapped mutation denied');
    assert.equal(agentRequests.length,beforeBypass);
+   await finishToolTurn();
    pass('device permissions persist per thread; native auto/full execution, manual/unavailable confirmation, deny, replay and raw-exec bypass prevention');
    if(testAgents){
      const { checkAgentRouting }=await import('../support/agent-routing.mjs');
@@ -333,6 +354,8 @@ try{
      pass('ended command with no model follow-up poll no longer blocks installation');
      await begin();await blocked('command-running');await allowed(db);
      da.mode='malformed';await blocked('command-state-unknown');
+     const malformed=await completeAction(await prepareAction('full',{sessionId:da.sessionId,program:'',args:[],yieldMs:0,offset:0}),'approved');
+     assert.equal(malformed.success,false,'a mismatched status reply cannot confirm or replace the original command');
      da.mode='timeout';const cancels=da.cancels;await blocked('command-state-unknown');assert.equal(da.cancels,cancels,'status timeout must not cancel a live command');
      da.mode='ended';await allowed();
      pass('running, malformed and timed-out probes remain blocked without cancelling commands; other devices are independent');
@@ -352,8 +375,38 @@ try{
      await updateRequest(da,'release',raced.find(r=>r.status===200).body.token);
      await allowed();da.mode='plain';
      pass('turn starting during reconciliation blocks install; concurrent preparations grant only one lease');
+     const disconnectAgent=async()=>{
+       da.socket.close();await until(()=>da.socket.readyState===WebSocket.CLOSED,'Agent disconnect');
+     };
+     const activity=async(state,category)=>{
+       const boundary=a.events.length;
+       da.socket.send(JSON.stringify(envelope('agent.heartbeat',{state,activity:category})));
+       await until(()=>a.events.slice(boundary).some(e=>e.type==='device.status'),'activity processed');
+     };
+     await disconnectAgent();da.activity=true;await da.connect();
+     await blocked('command-state-unknown');
+     await activity('idle','workbench');await blocked('command-state-unknown');
+     await activity('busy','workbench');await blocked('device-operation');await allowed(db);
+     await disconnectAgent();await blocked('agent-unavailable');
+     await da.connect();await blocked('command-state-unknown');
+     await activity('busy','transfer');await blocked('device-operation');
+     await activity('idle','idle');await allowed();
+     pass('unconfirmed, detached workbench and transfer activity block only their device through reconnect');
+     await begin();await activity('busy','operation');
+     const boundary=agentRequests.length;
+     // Coalesce the human update check with a read-only probe already in
+     // flight, without classifying the probe itself as ongoing device work.
+     da.onPoll=()=>sleep(400);
+     da.mode='ended';await activity('idle','idle');
+     await until(()=>agentRequests.slice(boundary).some(q=>q.payload.params.sessionId===da.sessionId),'spontaneous idle triggers authoritative probe');
+     await allowed();
+     da.onPoll=undefined;
+     assert.equal(agentRequests.length,boundary+1,'completed sessions must not retain a central busy record');
+     da.mode='plain';
+     pass('activity transition reconciles detached command before any installation or model poll');
    }
  }
+ await startToolTurn();
  // Trigger synchronous fail-closed shutdown on the first line of one stdout batch.
  // A second buffered tool line must not execute after runtimeUnavailable cleanup.
  const segment=join(auditDir,'audit-00000001.jsonl');await rename(segment,segment+'.preserved');await mkdir(segment);

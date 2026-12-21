@@ -38,6 +38,12 @@ impl TransportDrain {
     }
 }
 impl Activity {
+    /// Includes command sessions after they have returned their first page.
+    /// The child, not the lifetime of an individual poll, owns this guard.
+    pub fn running(&self) -> bool {
+        self.0.lock().unwrap().active > 0
+    }
+
     pub fn enter(&self) -> Result<Operation<'_>, String> {
         let mut state = self.0.lock().unwrap();
         if state
@@ -70,9 +76,12 @@ mod tests {
     #[test]
     fn refuses_restart_during_work_and_freezes_new_work() {
         let activity = Activity::default();
+        assert!(!activity.running());
         let work = activity.enter().unwrap();
+        assert!(activity.running());
         assert!(activity.pause(|| false).is_err());
         drop(work);
+        assert!(!activity.running());
         assert!(activity.pause(|| true).is_err());
         assert!(activity.enter().is_ok());
         activity.pause(|| false).unwrap();

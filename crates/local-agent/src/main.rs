@@ -242,6 +242,41 @@ fn parse_args() -> AgentResult<Config> {
     })
 }
 
+// Serialize the sample and send together: a late idle report from one RPC
+// must not overtake a busy report from another RPC on the same connection.
+fn report_activity(
+    previous: &Mutex<Option<&'static str>>,
+    activity: &runtime::Activity,
+    files: &Mutex<attachments::Attachments>,
+    outbound: &mpsc::UnboundedSender<Value>,
+    force: bool,
+) -> bool {
+    let mut previous = previous.lock().unwrap();
+    let reason = if activity.running() {
+        "operation"
+    } else if workbench::active() {
+        "workbench"
+    } else if files.try_lock().map_or(true, |mut f| f.has_transfers()) {
+        "transfer"
+    } else {
+        "idle"
+    };
+    if !force && *previous == Some(reason) {
+        return true;
+    }
+    *previous = Some(reason);
+    let state = if reason == "idle" { "idle" } else { "busy" };
+    outbound
+        .send(versioned_message(
+            "agent.heartbeat",
+            json!({ "state": state, "activity": reason }),
+            None,
+            None,
+            None,
+        ))
+        .is_ok()
+}
+
 async fn run_connection(
     config: &Config,
     files: &Arc<Mutex<attachments::Attachments>>,
@@ -302,7 +337,7 @@ async fn run_connection(
                 "os": env::consts::OS,
                 "arch": env::consts::ARCH,
                 "workspaceRoot": outputs::display_path(&config.workspace_root),
-                "capabilities": ["catalog/v1", "skills/v1", "client-paths/v1", "remote-workspace/v1", "workspace/context", "workspace/search", "workspace/read_text", "workspace/git_status", "workspace/git_diff", "workspace/apply_patch", "workspace/list", "read_file", "exec", "exec-stream/v1", "exec-sessions/v1", "job.cancel", "attachments/v1", "documents/v1", "outputs/v1", "file/stat", "file/read_document", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer", "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths"],
+                "capabilities": ["activity/v1", "catalog/v1", "skills/v1", "client-paths/v1", "remote-workspace/v1", "workspace/context", "workspace/search", "workspace/read_text", "workspace/git_status", "workspace/git_diff", "workspace/apply_patch", "workspace/list", "read_file", "exec", "exec-stream/v1", "exec-sessions/v1", "job.cancel", "attachments/v1", "documents/v1", "outputs/v1", "file/stat", "file/read_document", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer", "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths"],
                 "absolutePaths": config.allow_absolute
             }
         }),
@@ -313,6 +348,10 @@ async fn run_connection(
     outbound.send(hello).map_err(|_| "AgentRPC writer closed")?;
 
     let mut heartbeat = time::interval(Duration::from_secs(10));
+    let mut activity_tick = time::interval(Duration::from_millis(500));
+    activity_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut report_changes = false;
+    let previous = Arc::new(Mutex::new(None));
     let mut last_pong = time::Instant::now();
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let cancellations = Arc::new(Mutex::new(HashMap::<String, watch::Sender<bool>>::new()));
@@ -339,10 +378,12 @@ async fn run_connection(
                 // A removed network can leave TCP half-open. Reconnect with the
                 // same credential; never replay commands from the old socket.
                 if last_pong.elapsed() > Duration::from_secs(30) { break Err("CENTRAL_CONNECTION_TIMEOUT".into()); }
-                files.lock().unwrap().expire();
-                let busy = !cancellations.lock().unwrap().is_empty() || workbench::active();
-                let message = versioned_message("agent.heartbeat", json!({ "state": if busy { "busy" } else { "idle" } }), None, None, None);
-                if outbound.send(message).is_err() { break Err("AgentRPC writer closed".into()); }
+                if let Ok(mut files) = files.try_lock() { files.expire(); }
+                if !report_activity(&previous, activity, files, &outbound, true) { break Err("AgentRPC writer closed".into()); }
+            }
+            _ = activity_tick.tick(), if report_changes => {
+                // Detached commands can finish without any model-side poll.
+                if !report_activity(&previous, activity, files, &outbound, false) { break Err("AgentRPC writer closed".into()); }
             }
             incoming = reader.next() => {
                 let Some(incoming) = incoming else {
@@ -372,6 +413,7 @@ async fn run_connection(
                     }
                 };
                 if envelope.message_type == "agent.hello_ack" {
+                    report_changes=envelope.payload.as_ref().is_some_and(|p|p["accepted"]==true && p["capabilities"].as_array().is_some_and(|a|a.iter().any(|v|v=="activity/v1")));
                     // Old gateways continue receiving only the original string capabilities.
                     if envelope.payload.as_ref().is_some_and(|p|p["accepted"]==true && p["capabilities"].as_array().is_some_and(|a|a.iter().any(|v|v=="catalog/v1"))) {
                         negotiated=true;
@@ -433,10 +475,14 @@ async fn run_connection(
                 let activity = Arc::clone(activity);
                 let outbound_task = outbound.clone();
                 let cancellations_task = cancellations.clone();
+                let previous = previous.clone();
                 let sessions = sessions.clone();
                 tasks.spawn(async move {
                     let response = handle_request(&workspace_root, allow_absolute, &files, &activity, &sessions, request, cancel_rx, outbound_task.clone()).await;
                     cancellations_task.lock().unwrap().remove(&request_id);
+                    // Publish a newly opened terminal/browser before its RPC
+                    // leaves the gateway's in-flight request set.
+                    if report_changes { report_activity(&previous, &activity, &files, &outbound_task, false); }
                     let _ = outbound_task.send(response);
                 });
             }

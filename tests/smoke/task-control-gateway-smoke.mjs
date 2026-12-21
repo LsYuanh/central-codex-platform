@@ -25,13 +25,20 @@ const auth=new PlatformAuth(authFile);
 const users=[await auth.createUser('alice',password,'admin'),await auth.createUser('bob',password)];auth.close();
 const fixtureCode=String.raw`
 const fs=require('node:fs'),rl=require('node:readline');let responses=[],next=0,reads=0,lastTools=[],deletes=[],calls=[],goals={},turns={},paging='plain';const loaded=new Set(),missing=new Set();
+let waitForInput=false;
 const out=messages=>process.stdout.write(messages.map(m=>JSON.stringify(m)+'\n').join(''));
 const emit=(method,params)=>out([{method,params}]);
 rl.createInterface({input:process.stdin}).on('line',line=>{
  const q=JSON.parse(line);if(!q.method){responses.push(q);return;}calls.push(q.method);let result={};
- if(q.method==='initialize')result={userAgent:'control-fixture yuan-zhou-remote-workspace/1 yuan-zhou-plan-goal/1'};
+ if(q.method==='initialize')result={userAgent:'control-fixture yuan-zhou-remote-workspace/1 yuan-zhou-plan-goal/1 yuan-zhou-device-approval/1'};
  if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes,calls};
  if(q.method==='model/list'&&q.params.fixture==='unload')loaded.clear();
+ if(q.method==='model/list'&&q.params.fixture==='waitForInput')waitForInput=true;
+ if(q.method==='model/list'&&q.params.finishTurn){
+   const threadId=q.params.finishTurn;
+   turns[threadId]={...turns[threadId],status:'completed'};
+   emit('turn/completed',{threadId,turn:turns[threadId]});
+ }
  if(q.method==='model/list'&&q.params.paging)paging=q.params.paging;
  if(q.method==='model/list'&&q.params.missing){missing.add(q.params.missing);if(!q.params.hot)loaded.delete(q.params.missing);}
  if(q.method==='thread/start'){result={thread:{id:'control-'+process.pid+'-'+ ++next}};loaded.add(result.thread.id);}
@@ -58,7 +65,11 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
   const turn={id:'goal-turn-'+ ++next,status:'inProgress'};turns[q.params.threadId]=turn;emit('turn/started',{threadId:q.params.threadId,turn});
  }
  if(q.method==='thread/goal/clear')emit('thread/goal/cleared',{threadId:q.params.threadId});
- if(q.method==='turn/start'){emit('turn/started',{threadId:q.params.threadId,turn:result.turn});emit('turn/completed',{threadId:q.params.threadId,turn:{...result.turn,status:'completed'}});}
+ if(q.method==='turn/start'){
+   emit('turn/started',{threadId:q.params.threadId,turn:result.turn});
+   if(waitForInput){waitForInput=false;turns[q.params.threadId]={...result.turn,status:'inProgress'};}
+   else emit('turn/completed',{threadId:q.params.threadId,turn:{...result.turn,status:'completed'}});
+ }
 });
 setInterval(()=>{if(!fs.existsSync('inbox.json'))return;const batch=JSON.parse(fs.readFileSync('inbox.json','utf8'));fs.unlinkSync('inbox.json');out(batch);},20);
 `;
@@ -77,9 +88,12 @@ async function post(path,body={},token){return(await http(path,body,token)).data
 async function connect(path,token,onMessage){const socket=new WebSocket(path,{ca,headers:{Authorization:'Bearer '+token}});sockets.push(socket);if(onMessage)socket.on('message',raw=>onMessage(JSON.parse(String(raw))));await new Promise((r,j)=>{socket.once('open',r);socket.once('error',j);});return socket;}
 async function client(login,device){const events=[],pending=new Map();const socket=await connect(`${gateway}?deviceId=${device.deviceId}`,login.accessToken,m=>{events.push(m);if(m.type==='response')pending.get(m.requestId)?.(m);});return{socket,events,request:(operation,payload={})=>new Promise((resolve,reject)=>{const requestId=randomUUID(),timer=setTimeout(()=>{pending.delete(requestId);reject(Error('Request timeout: '+operation));},5000);pending.set(requestId,m=>{clearTimeout(timer);pending.delete(requestId);m.ok?resolve(m.data):reject(Error(m.error));});socket.send(JSON.stringify({type:'request',requestId,operation,payload}));})};}
 function envelope(type,payload,requestId){return{protocol:'agentrpc',version:1,type,timestamp:new Date().toISOString(),nonce:randomUUID(),...(requestId?{requestId}:{}),payload};}
-async function device(login){const keys=generateKeyPairSync('ed25519'),raw=keys.publicKey.export({format:'der',type:'spki'}).subarray(-32);const code=await post('/auth/pair-code',{},login.accessToken);const paired=await post('/auth/pair',{code:code.code,publicKey:raw.toString('base64'),name:'routing protocol Agent fixture'},login.accessToken);const challenge=await post('/auth/device/challenge',{sessionId:login.sessionId,deviceId:paired.deviceId});const proof=await post('/auth/device/prove',{nonce:challenge.nonce,signature:sign(null,Buffer.from(challenge.message),keys.privateKey).toString('base64')});
+async function device(login){const keys=generateKeyPairSync('ed25519'),raw=keys.publicKey.export({format:'der',type:'spki'}).subarray(-32);const code=await post('/auth/pair-code',{},login.accessToken);const paired=await post('/auth/pair',{code:code.code,publicKey:raw.toString('base64'),name:'routing protocol Agent fixture'},login.accessToken);
+ async function reconnect(){
+ const challenge=await post('/auth/device/challenge',{sessionId:login.sessionId,deviceId:paired.deviceId});const proof=await post('/auth/device/prove',{nonce:challenge.nonce,signature:sign(null,Buffer.from(challenge.message),keys.privateKey).toString('base64')});
  let ready=false;const socket=await connect(`${gateway}/agent?deviceId=${paired.deviceId}`,proof.ticket,m=>{if(m.type==='agent.hello_ack')ready=true;if(m.type!=='agent.request')return;agentRequests.push(m);socket.send(JSON.stringify(envelope('agent.response',{ok:true,result:m.payload.method==='workspace/context'?{workspaceRoot:'C:/routing-fixture',os:'windows',rules:[]}:{content:'protocol fixture response'}},m.requestId)));});
- socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'routing-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','workspace/context','workspace/read_text']}})));await until(()=>ready,'Agent fixture hello');return paired;}
+ socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'routing-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','workspace/context','workspace/read_text']}})));await until(()=>ready,'Agent fixture hello');return {...paired,socket,reconnect};}
+ return reconnect();}
 async function emit(index,messages){const path=join(runtimeDirs[index],'inbox.json'),temp=path+'.tmp';await writeFile(temp,JSON.stringify(messages));await rename(temp,path);await until(async()=>{try{await access(path);return false;}catch{return true;}},'fixture reads message batch');}
 const approval=threadId=>({id:'reused-upstream-approval',method:'item/tool/requestUserInput',params:{threadId,questions:[{id:'secret',question:'ALICE_PRIVATE_PROMPT'}]}});
 async function init(ui,name='worker-routing-protocol-fixture'){await ui.request('session.initialize',{clientInfo:{name,version:'1'}});const info=await ui.request('model.list');workerPids.add(info.pid);return info.pid;}
@@ -94,15 +108,17 @@ try {
  const mode={mode:'plan',settings:{model:'fixture',reasoning_effort:null,developer_instructions:null}};
  const payload={threadId:tid,clientMessageId:randomUUID(),input:[{type:'text',text:'Plan'}],collaborationMode:mode};
  await assert.rejects(a.request('conversation.turn.create',{...payload,clientMessageId:undefined}),/COLLABORATION_SUBMISSION_REQUIRED/);
- await a.request('conversation.turn.create',payload);
- await until(()=>a.events.some(e=>e.eventType==='turn.completed'),'plan completed');
+ await a.request('model.list',{fixture:'waitForInput'});
+ const planStart=await a.request('conversation.turn.create',payload);
  assert.equal((await a.request('conversation.read',{threadId:tid})).collaborationMode,'plan');
  await assert.rejects(a.request('conversation.turn.create',{...payload,collaborationMode:{...mode,mode:'default'}}),/COLLABORATION_SUBMISSION_CONFLICT/);
  await assert.rejects(a.request('conversation.goal.set',{threadId:tid,objective:'blocked in plan'}),/GOAL_PLAN_ONLY/);
  const agentCount=agentRequests.length;
- await emit(0,[{id:'forbidden-write',method:'item/tool/call',params:{threadId:tid,turnId:'plan-tool',tool:'device_write_file',arguments:{content:'forbidden'}}}]);
+ await emit(0,[{id:'forbidden-write',method:'item/tool/call',params:{threadId:tid,turnId:planStart.turn.id,tool:'device_write_file',arguments:{content:'forbidden'}}}]);
  await until(async()=> (await a.request('model.list')).responses.some(r=>r.id==='forbidden-write'),'plan denial');
  const denied=(await a.request('model.list')).responses.find(r=>r.id==='forbidden-write');assert.equal(denied.result.success,false);assert.equal(agentRequests.length,agentCount);
+ await a.request('model.list',{finishTurn:tid});
+ await until(()=>a.events.some(e=>e.eventType==='turn.completed'),'plan completed');
  pass('mode persists, idempotency conflicts reject, plan write never reaches Agent');
  await a.request('conversation.turn.create',{...payload,clientMessageId:randomUUID(),collaborationMode:{...mode,mode:'default'}});
  await a.request('conversation.goal.set',{threadId:tid,objective:'continue safely',status:'active',tokenBudget:500});
@@ -146,6 +162,88 @@ try {
  assert.match(String(await activation),/GOAL_CANCELLED/);
  await until(async()=> (await a.request('conversation.goal.get',{threadId:tid})).goal.status==='paused','activation-stop race');
  pass('stop racing activation cannot restart unattended work');
+ // A user question is recoverable only on the same live turn, Worker and paired device.
+ const planning=(await a.request('conversation.create')).thread.id;
+ await a.request('model.list',{fixture:'waitForInput'});
+ const questionTurn=await a.request('conversation.turn.create',{...payload,threadId:planning,clientMessageId:randomUUID()});
+ const turnId=questionTurn.turn.id;
+ const question=id=>({id,method:'item/tool/requestUserInput',params:{threadId:planning,turnId,questions:[{id:'choice',header:'Pick',question:'ALICE_PRIVATE_PROMPT'}]}});
+ const pendingQuestions=()=>a.events.filter(e=>e.type==='approval.request'&&e.kind==='user-input'&&e.data.threadId===planning);
+ const responses=async id=>(await a.request('model.list')).responses.filter(r=>r.id===id);
+ const reply=(event,value)=>a.socket.send(JSON.stringify({type:'approval.response',requestId:event.requestId,result:{answers:{choice:{answers:[value]}}}}));
+ await emit(0,[question('qa-live')]);
+ await until(()=>pendingQuestions().length===1,'question visible');
+ const initial=pendingQuestions()[0];
+ a.socket.close();await until(()=>a.socket.readyState===WebSocket.CLOSED,'UI closed');
+ a=await client(la,da);await init(a);
+ assert.deepEqual(await responses('qa-live'),[],'Transient disconnect must not answer an admitted user question');
+ await until(()=>pendingQuestions().length===1,'question restored on session initialization');
+ const restored=pendingQuestions()[0];
+ assert.equal(restored.recovered,true);
+ assert.notEqual(restored.requestId,initial.requestId);
+ assert(restored.data.platformQuestion.id);
+ assert.equal(restored.data.platformQuestion.id,initial.data.platformQuestion.id);
+ assert.equal(restored.data.platformQuestion.expiresAt,initial.data.platformQuestion.expiresAt);
+ assert.equal((await a.request('conversation.read',{threadId:planning})).collaborationMode,'plan');
+ reply(initial,'STALE');
+ assert.deepEqual(await responses('qa-live'),[]);
+ da.socket.close();
+ await until(()=>a.events.some(e=>e.type==='approval.resolved'&&e.requestId===restored.requestId&&e.status==='suspended'),'old question suspended on Agent disconnect');
+ const currentAgent=await da.reconnect();
+ await until(()=>pendingQuestions().length===2,'paired Agent returns');
+ const latest=pendingQuestions().at(-1);
+ assert.notEqual(latest.requestId,restored.requestId);
+ assert.equal(latest.data.platformQuestion.id,initial.data.platformQuestion.id);
+ assert.equal(latest.data.platformQuestion.expiresAt,initial.data.platformQuestion.expiresAt);
+ reply(restored,'STALE');reply(latest,'CURRENT');reply(latest,'DUPLICATE');
+ const accepted=await responses('qa-live');
+ assert.equal(accepted.length,1);assert.deepEqual(accepted[0].result.answers.choice.answers,['CURRENT']);
+ assert(![...other.events,...b.events].some(e=>JSON.stringify(e).includes('ALICE_PRIVATE_PROMPT')));
+ pass('plan question survives UI and paired Agent reconnect with one original deadline, fresh tickets and one answer');
+ a.socket.close();await until(()=>a.socket.readyState===WebSocket.CLOSED,'UI closed again');
+ await emit(0,[question('qa-offline')]);
+ a=await client(la,da);await init(a);
+ await until(()=>pendingQuestions().length===1,'question sent while desktop was offline');
+ const outstanding=pendingQuestions()[0];
+ await emit(0,[{method:'serverRequest/resolved',params:{threadId:planning,requestId:'qa-offline'}}]);
+ await until(()=>a.events.some(e=>e.type==='approval.resolved'&&e.requestId===outstanding.requestId),'native resolution closes UI ticket');
+ reply(outstanding,'STALE');
+ assert.deepEqual(await responses('qa-offline'),[]);
+ await emit(0,[question('qa-stop')]);
+ await until(()=>pendingQuestions().length===2,'stop test question');
+ const stopped=pendingQuestions().at(-1);
+ await a.request('conversation.turn.cancel',{threadId:planning,turnId});
+ reply(stopped,'STALE');
+ assert.equal((await responses('qa-stop')).length,1);
+ assert.equal((await responses('qa-stop'))[0].result.reason,'thread_stopped');
+ pass('questions received offline are retired on native resolution or stop, stale responses ignored');
+ const manualThread=(await a.request('conversation.create',{permissionMode:'ask'})).thread.id;
+ await a.request('model.list',{fixture:'waitForInput'});
+ const manualTurn=await a.request('conversation.turn.create',{threadId:manualThread,clientMessageId:randomUUID(),input:[{type:'text',text:'Review fixture'}]});
+ const review=(id,tool,args)=>({id,method:'item/tool/call',params:{threadId:manualThread,turnId:manualTurn.turn.id,namespace:'yuan_zhou_device_approval',tool,arguments:args}});
+ const prepare=async id=>{
+   await emit(0,[review(id,'prepare',{tool:'device_exec',arguments:{program:'powershell',args:['-Command','Write-Output test']}})]);
+   await until(async()=> (await responses(id)).length===1,'manual review prepared');
+   const result=(await responses(id))[0].result;
+   assert.equal(result.success,true,JSON.stringify(result));
+   return JSON.parse(result.contentItems[0].text).token;
+ };
+ const manual=await prepare('manual-token'),automatic=await prepare('automatic-token');
+ await emit(0,[review('manual','complete',{token:manual,outcome:'manual'})]);
+ const prompt=()=>a.events.find(e=>e.type==='approval.request'&&e.method==='device/operation/requestApproval');
+ await until(prompt,'manual operation prompt');
+ const action=prompt();
+ currentAgent.socket.close();
+ await until(()=>a.events.some(e=>e.type==='approval.resolved'&&e.requestId===action.requestId),'manual operation closed');
+ await currentAgent.reconnect();
+ a.socket.send(JSON.stringify({type:'approval.response',requestId:action.requestId,result:{decision:'accept'}}));
+ await emit(0,[review('auto-stale','complete',{token:automatic,outcome:'approved'})]);
+ await until(async()=> (await responses('auto-stale')).length===1,'stale automatic ticket rejected');
+ assert.equal((await responses('manual'))[0].result.success,false);
+ assert.equal((await responses('auto-stale'))[0].result.success,false);
+ assert.equal(agentRequests.filter(q=>q.payload.method==='exec').length,0);
+ await a.request('conversation.turn.cancel',{threadId:manualThread,turnId:manualTurn.turn.id});
+ pass('paired Agent replacement cancels manual approval and pending automatic review without executing or replaying');
  // A read exposes history without loading the runtime. Automatic recovery must
  // restore only an evicted thread and must never retry a delivered turn.
  const existing=(await a.request('conversation.create')).thread.id;

@@ -76,7 +76,7 @@ try{
   await outputs.image('thread','turn',item);assert.equal(outputs.list('thread')[0].status,'generating');
   const complete={...item,status:'completed',result:png.toString('base64'),savedPath:'/central/DO_NOT_READ'};
   offline=true;await outputs.image('thread','turn',complete);assert.equal(outputs.list('thread')[0].status,'failed');offline=false;
-  await outputs.retry('thread','image',{turns:[{items:[complete]}]});assert.equal(outputs.list('thread')[0].status,'saved');assert.equal(commits,1);assert(Buffer.concat(chunks).equals(png));
+  await outputs.retry('thread','image',{id:'thread',turns:[{id:'turn',items:[complete]}]});assert.equal(outputs.list('thread')[0].status,'saved');assert.equal(commits,1);assert(Buffer.concat(chunks).equals(png));
   await outputs.image('thread','turn',complete);assert.equal(commits,1,'duplicate event saved twice');
   await outputs.image('thread','turn',{...item,id:'cancel'});outputs.finishGeneration('thread');assert.equal(outputs.list('thread')[1].status,'generationFailed');
   await outputs.image('thread','turn',{...item,id:'error',status:'failed'});assert.equal(outputs.list('thread')[2].status,'generationFailed');

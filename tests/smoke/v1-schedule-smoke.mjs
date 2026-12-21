@@ -238,3 +238,14 @@ test('legacy JSON, SQLite and the typed catalog round-trip every grant, receipt 
     assert.deepEqual(db.read(),state);
   }finally{db.close();}
 });
+
+test('successful inference cannot outrun a pending or failed device output',async()=>{
+  const f=fixture();
+  const run=await f.manual(await f.save());
+  f.done(run.id,{outputs:[{id:'saved',status:'saving'}]});
+  await f.tick(base+10);
+  assert.equal((await f.list()).runs[0].reason,'SCHEDULE_SAVING_OUTPUT');
+  f.done(run.id,{outputs:[{id:'saved',status:'failed'}]});
+  await f.tick(base+15);
+  assert.equal((await f.list()).runs[0].status,'failed');
+});

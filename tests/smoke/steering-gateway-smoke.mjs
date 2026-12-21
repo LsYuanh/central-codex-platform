@@ -94,7 +94,7 @@ try {
  assert.equal((await resumed("conversation.read",{threadId,includeTurns:true})).thread.turns[0].items.length,5);
  assert.equal((await resumed("conversation.message.status",{threadId,clientMessageId:steer.clientMessageId})).status,"sent");
  await resumed("conversation.turn.cancel",{threadId,turnId});
- await assert.rejects(resumed("conversation.turn.steer",{...steer,clientMessageId:"message-after-stop"}),/no active turn/);
+ await assert.rejects(resumed("conversation.turn.steer",{...steer,clientMessageId:"message-after-stop"}),/SUBMISSION_CANCELLED/);
  assert.equal((await resumed("conversation.read",{threadId,includeTurns:true})).thread.turns.length,1);
  console.log("STEERING_GATEWAY_SMOKE_OK: routing, image attachment bytes/state/deduplication, ordering, ownership, mismatch, overrides, reconnect, stop");
 } catch(error) {console.error(log);throw error;}

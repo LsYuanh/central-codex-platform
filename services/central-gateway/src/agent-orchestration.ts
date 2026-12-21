@@ -29,7 +29,7 @@ type Host<Client extends Principal> = {
   catalog: Catalog;
   persist(): void;
   invalidate(userId: string): void;
-  prepare(client: Client, threadId: string): Promise<Lease>;
+  prepare(client: Client, threadId: string, independentlyScheduled?: boolean): Promise<Lease>;
   model(client: Client, requested: string | undefined, check: Guard): Promise<string>;
   create(client: Client, parentId: string, model: string, check: Guard): Promise<Creation>;
   capacity(userId: string, check: Guard): Promise<void>;
@@ -276,10 +276,10 @@ export class AgentOrchestrator<Client extends Principal> {
     if (typeof key !== "string" || !/^[a-zA-Z0-9_-]{8,128}$/.test(key)) throw Error("AGENT_REQUEST_ID_INVALID");
     if (key.startsWith("schedule-") && !schedule) throw Error("AGENT_REQUEST_ID_RESERVED");
     const notStopped = this.stopGuard(threadId, payload.id);
-    const lease = await this.host.prepare(client, threadId);
+    const lease = await this.host.prepare(client, threadId, !!schedule);
     check();
     lease.check();
-    notStopped();
+    if (!schedule) notStopped();
     const scope = this.policy(threadId, userId, true);
     const parent = this.owned(userId, threadId);
     if (archived(parent)) throw Error("AGENT_PARENT_ARCHIVED");
@@ -308,7 +308,8 @@ export class AgentOrchestrator<Client extends Principal> {
       this.creating.add(job.id);
       // Do not await native creation/submission in a device-tool handler. In particular,
       // a parent may be using the only request slot until the tool receives its reply.
-      void this.launch(client, lease, job, schedule?.skills).finally(() => this.creating.delete(job.id)).catch(() => this.host.failure?.(userId));
+      const grant = schedule ? {epoch:lease.epoch,check:()=>{ lease.check(); check(); }} : lease;
+      void this.launch(client, grant, job, schedule?.skills).finally(() => this.creating.delete(job.id)).catch(() => this.host.failure?.(userId));
       return result(job.id);
     }
     const job = this.find(userId, threadId, payload.id);
@@ -485,7 +486,7 @@ export class AgentOrchestrator<Client extends Principal> {
     const observation: Observation = {};
     if (Array.isArray(turn.items)) {
       const last = turn.items.findLast(item => row(item) && item.type === "agentMessage" && text(item.text));
-      if (row(last)) observation.result = text(last.text)?.slice(0, 4000);
+      if (row(last)) observation.result = text(last.text);
     }
     const status = turn.status;
     if (status === "completed" || status === "interrupted" || status === "failed") observation.status = status;

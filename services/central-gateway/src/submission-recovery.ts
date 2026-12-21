@@ -2,6 +2,7 @@
 import {createHash, randomUUID} from "node:crypto";
 import type {AttachmentRef, AttachmentSubmission} from "@central-codex-spike/agentrpc-types";
 import type {DispatchStamp} from "./worker-manager.js";
+import {publicAttachment} from "./attachment-access.js";
 
 type Row = Record<string,unknown>;
 const row=(v:unknown):v is Row=>v!==null&&typeof v==="object"&&!Array.isArray(v);
@@ -20,7 +21,7 @@ export type TrackedSubmission = AttachmentSubmission & {
 
 export function publicSubmission(entry:TrackedSubmission):AttachmentSubmission {
   const {internalSubmission:_,...visible}=entry;
-  return visible;
+  return {...visible,attachments:visible.attachments.map(publicAttachment)};
 }
 
 /** Object key order is immaterial, but the order of text inputs, attachments and skills matters. */

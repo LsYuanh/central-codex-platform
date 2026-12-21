@@ -13,7 +13,7 @@ async function scenario(error?: Error, status = "completed", cancelled = false, 
     calls.push(method);
     assert.equal(input.threadId, "thread-a");
     if (method === "turn/steer") { if(error) throw error; return {turnId:"turn-a"}; }
-    if (method === "thread/read") return {thread:{status:{type:active?"active":"idle"},turns:[{id:"turn-a",status}]}};
+    if (method === "thread/read") return {thread:{id:"thread-a",status:{type:active?"active":"idle"},turns:[{id:"turn-a",status}]}};
     return {turn:{id:"turn-b"}};
   }, params, () => cancelled);
   return {result:await task.then(value=>value,error=>error),calls};
@@ -23,7 +23,7 @@ assert.deepEqual(await scenario(noActive),{result:{turnId:"turn-b",started:true}
 await assert.rejects(steerOrStart(async method => {
   if (method === "turn/steer") throw noActive;
   assert.equal(method,"thread/read","a stale completed Turn must not create another Turn");
-  return {thread:{turns:[{id:"turn-a",status:"completed"},{id:"newer-turn",status:"completed"}]}};
+  return {thread:{id:"thread-a",status:{type:"idle"},turns:[{id:"turn-a",status:"completed"},{id:"newer-turn",status:"completed"}]}};
 },params,()=>false),/no active turn/);
 for(const error of [new Error("timeout"),new Error("socket closed"),rejected("expected turn does not match"),rejected("Method not found")]) {
   const value = await scenario(error); assert.equal(value.result,error); assert.deepEqual(value.calls,["turn/steer"]);

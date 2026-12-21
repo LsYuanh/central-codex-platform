@@ -21,7 +21,7 @@ export type ReviewCompletion = { id: string | number; outcome: "approved" | "man
 
 /** A prepared action is kept in the gateway, never reconstructed from a model-supplied token. */
 export class DeviceReviewTickets {
-  private pending = new Map<string, Identity & { finish: (value?: ReviewCompletion, error?: string) => void }>();
+  private pending = new Map<string, Identity & { expiresAt:number; finish: (value?: ReviewCompletion, error?: string) => void }>();
   prepare(identity: Identity, timeoutMs = 120_000) {
     const token = randomUUID();
     const completion = new Promise<ReviewCompletion>((resolve, reject) => {
@@ -31,19 +31,24 @@ export class DeviceReviewTickets {
         clearTimeout(timer);
         if (value) resolve(value); else reject(Error(error ?? "DEVICE_REVIEW_CANCELLED"));
       };
-      this.pending.set(token, { ...identity, finish });
+      this.pending.set(token, { ...identity, finish, expiresAt:Date.now()+timeoutMs });
     });
     return { token, completion };
   }
   complete(identity: Identity, token: unknown, value: ReviewCompletion): void {
     const pending = typeof token === "string" ? this.pending.get(token) : undefined;
     if (!pending || pending.bridge !== identity.bridge || pending.clientId !== identity.clientId || pending.threadId !== identity.threadId || pending.turnId !== identity.turnId) throw Error("DEVICE_REVIEW_STALE");
+    if (Date.now() >= pending.expiresAt) {
+      pending.finish(undefined, "DEVICE_REVIEW_TIMEOUT");
+      throw Error("DEVICE_REVIEW_STALE");
+    }
     if (!["approved", "manual", "denied", "unavailable", "cancelled"].includes(value.outcome)) throw Error("DEVICE_REVIEW_INVALID");
     pending.finish(value);
   }
   cancel(match: (identity: Identity) => boolean, reason: string): void {
     for (const pending of this.pending.values()) if (match(pending)) pending.finish(undefined, reason);
   }
+  get size():number{return this.pending.size;}
   hasThread(threadId: string): boolean {
     return [...this.pending.values()].some(pending => pending.threadId === threadId);
   }

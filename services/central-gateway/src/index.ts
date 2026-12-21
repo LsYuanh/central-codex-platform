@@ -21,12 +21,15 @@ import {
   type AttachmentSubmission,
 } from "@central-codex-spike/agentrpc-types";
 import { parseAttachments, prepareAttachments } from "./attachments.js";
+import { applyAttachmentRead, pinAttachmentVersion, rejectAttachments } from "./attachment-access.js";
 import { OutputBroker } from "./outputs.js";
 import { steerOrStart } from "./steering.js";
 import { WORKSPACE_TOOLS, REMOTE_WORKSPACE_POLICY, assertBinding, validateRemotePayload, executionStatus, explainRuntimeError, type RemoteWorkspaceBinding } from "./remote-workspace.js";
 import { JsonGatewayStore } from "./gateway-state.js";
 import { StateCatalog } from "./state-catalog.js";
-import { CapabilityCatalog, operation, modelInput, workbenchInstructions, type WorkbenchOperation } from "./capability-catalog.js";
+import { PersonalMemory } from "./personal-memory.js";
+import { HookQueue,hookReport,subscribed,type HookData } from "./lifecycle-hooks.js";
+import { CapabilityCatalog, operation, modelInput, modelExtensionCatalog, workbenchInstructions, type WorkbenchOperation } from "./capability-catalog.js";
 import { ThreadListPager } from "./thread-list.js";
 import { PlatformAuth, type Principal, type DeviceAuthMode } from "./platform-auth.js";
 import { DeviceCertificates } from "./device-certificates.js";
@@ -34,11 +37,13 @@ import { isDeepStrictEqual } from "node:util";
 import { WorkerManager, workerLimit, rejectedBeforeAcceptance, type WorkerBridge, type DispatchStamp } from "./worker-manager.js";
 import { AGENT_INSTRUCTIONS, AgentOrchestrator, agentToolPayload, resolveAgentModel } from "./agent-orchestration.js";
 import { ScheduleCoordinator } from "./schedules.js";
+import { HistoryActions } from "./history-actions.js";
 import { matchedSubmissions, publicSubmission, recordDispatch, requestDigest, submissionMarker, SubmissionDeadline, type TrackedSubmission } from "./submission-recovery.js";
 import { AuditJournal } from "./audit-journal.js";
 import { WorkerIsolation } from "./worker-isolation.js";
 import { WindowsWorkerBridge } from "./windows-worker-bridge.js";
 import { ModelCredentialBroker } from "./model-credential-broker.js";
+import { modelSelection, validateTurnModel } from "./model-selection.js";
 import { readNativeServiceHost } from "./native-service-host.js";
 import { collectServiceMetrics } from "./service-metrics.js";
 import { ClientUpdates, UpdateDeviceBusy, type UpdateBusyReason } from "./client-updates.js";
@@ -50,6 +55,7 @@ import { CONVERSATION_READ_MARKER, CONVERSATION_READ_TOOL, readConversation } fr
 import { DEVICE_APPROVAL_MARKER, DEVICE_APPROVAL_NAMESPACE, DeviceReviewTickets, needsDeviceApproval, permissionMode, type ReviewCompletion } from "./device-approvals.js";
 import { TASK_CONTROL_MARKER, collaborationMode, goalParams, planToolAllowed } from "./task-control.js";
 import { ThreadRecoveryCoordinator, knownEmptyThread, missingThreadHistory } from "./thread-recovery.js";
+import { QuestionRecovery, type QuestionScope } from "./question-recovery.js";
 
 const nativeService=await readNativeServiceHost();
 
@@ -64,6 +70,7 @@ type GatewayRequest = {
     | "model.list"
     | "agent.action"
     | "schedule.action"
+    | "history.action" | "memory.action"
     | "capability.list" | "workbench.action" | "workbench.cancel"
     | "collaboration.list"
     | "conversation.goal.get" | "conversation.goal.set" | "conversation.goal.clear"
@@ -111,27 +118,18 @@ type GatewayMessage = GatewayRequest | GatewayApprovalResponse;
 
 type ConnectedClient = {
   principal?: Principal;
+  initialized?: boolean;
   id: string;
   socket: WebSocket;
   userId: string;
   deviceId: string;
 };
 
-type PendingServerRequest = {
-  bridge: WorkerBridge;
-  clientId: string;
-  upstreamId: number | string;
-  userId: string;
-  method: string;
-  data: unknown;
-  expiresAt: number;
-  timer: NodeJS.Timeout;
-};
-
 type PendingAgentRequest = {
   resolve: (payload: AgentRpcResponsePayload) => void;
   timer?: NodeJS.Timeout;
   deviceId: string;
+  updateProbe?: boolean;
   socket: WebSocket;
   lastEventSequence: number;
   onEvent?: (event: AgentEventPayload) => void;
@@ -144,6 +142,7 @@ type AgentRequestOptions = {
   traceId?: string;
   timeoutMs?: number;
   cancelOnTimeout?: boolean;
+  updateProbe?: boolean;
   onRegistered?: (requestId: string) => void;
   onEvent?: (event: AgentEventPayload) => void;
 };
@@ -175,6 +174,9 @@ type AgentSession = {
   ready: boolean;
   hello?: AgentHelloPayload;
   lastHeartbeatAt?: string;
+  operationBusy?: boolean;
+  activityAt?: number;
+  lastSessionProbeAt?: number;
 };
 
 type AuditEvent = {
@@ -470,7 +472,38 @@ class CodexStdioBridge {
 }
 
 const clients = new Map<string, ConnectedClient>();
-const pendingServerRequests = new Map<string, PendingServerRequest>();
+const questions = new QuestionRecovery({
+  current(userId, scope, bridge) {
+    const summary = threadSummaryById.get(scope.threadId);
+    return threadOwnerById.get(scope.threadId) === userId && summary?.deviceId === scope.deviceId
+      && summary.deviceKey === scope.deviceKey && isRecord(summary.remoteWorkspace)
+      && summary.remoteWorkspace.workspaceRoot === scope.workspaceRoot
+      && workers.currentEpoch(userId) === scope.epoch
+      && workers.admittedTurn(userId, scope.threadId, scope.turnId, bridge)
+      && !stoppedNativeTurns.has(scope.threadId + ":" + scope.turnId);
+  },
+  recipient(userId, scope, requiredId) {
+    const agent = agents.get(scope.deviceId);
+    if (!agent?.ready || agent.socket.readyState !== WebSocket.OPEN
+        || agent.hello?.agent.deviceKey !== scope.deviceKey || agent.hello.agent.workspaceRoot !== scope.workspaceRoot
+        || auth && (agent.principal?.userId !== userId || !auth.valid(agent.principal))) return;
+    for (const client of clients.values()) {
+      if ((!requiredId || client.id === requiredId) && client.initialized && client.socket.readyState === WebSocket.OPEN
+          && client.userId === userId && client.deviceId === scope.deviceId
+          && (!auth || client.principal && auth.valid(client.principal))) return client.id;
+    }
+  },
+  send(id, event) {
+    const client = clients.get(id);
+    if (client) send(client.socket, { ...event, sequence: ++sequence });
+  },
+  audit(userId, requestId, status) {
+    if (status === "requested" || status === "recovered") audit(status === "requested" ? "approval.request" : "approval.rehome", "requested", { userId, requestId });
+    else if (status === "resolved") audit("approval.response", "resolved", { userId, requestId });
+    else audit("approval.response", "failed", { userId, requestId, errorCode: status === "timeout" ? "APPROVAL_TIMEOUT" : "APPROVAL_CANCELLED" });
+  },
+});
+const pendingServerRequests = questions.pending;
 const pendingAgentRequests = new Map<string, PendingAgentRequest>();
 const activeDeviceTools = new Map<string, ActiveDeviceTool>();
 const clientUpdates = new ClientUpdates(process.env.PLATFORM_CLIENT_RELEASE_DIR);
@@ -481,13 +514,26 @@ const stoppedNativeTurns = new Set<string>();
 const pendingSyntheticApprovals = new Map<string, PendingSyntheticApproval>();
 const deviceReviewTickets = new DeviceReviewTickets();
 const deviceApprovalUsers = new Set<string>();
-const pendingDeviceApprovals = new Map<string, {clientId:string; threadId:string; turnId?:string; method:string; expiresAt:number; finish:(error?:string)=>void}>();
+const pendingDeviceApprovals = new Map<string, {clientId:string; agent:AgentSession; threadId:string; turnId?:string; method:string; expiresAt:number; finish:(error?:string)=>void}>();
 // Live data stays on v1 JSON until a separately authorized, verified cutover.
 const stateCatalog = new StateCatalog(new JsonGatewayStore(stateFile));
 const { ownedThreadIdsByUser, threadOwnerById, threadSummaryById, extensions: stateExtensions } = stateCatalog;
 const threadPages = new ThreadListPager(stateCatalog, sanitizeThreadMetadata, persistState);
 let projects = stateCatalog.projects;
+const memory=new PersonalMemory(stateExtensions,persistState);
+function memoryScope(client:ConnectedClient,threadId?:string){
+  if(!threadId)return {};
+  assertOwnedThread(client,{threadId});
+  const summary=threadSummaryById.get(threadId);
+  const project=summary?.clientProject, key=summary?.deviceKey;
+  if(!summary||summary.deviceId&&summary.deviceId!==client.deviceId)throw Error("MEMORY_WRONG_DEVICE");
+  return {threadId,...(typeof key==="string"?{deviceKey:key}:{}),
+    ...(isRecord(project)&&typeof project.id==="string"&&typeof project.name==="string"?{project:{id:project.id,name:project.name}}:{})};
+}
 const agents = new Map<string, AgentSession>();
+// A missing connection is not evidence of a completed operation. A replacement
+// Agent must report idle, and any tracked commands still require terminal proof.
+const unresolvedAgentActivity = new Set<string>();
 // Observations from this gateway lifetime only; persisted registration is not
 // proof that a Local Agent is connected. Bound the history independently.
 const devicePresence = new Map<string, {userId:string;at:number}>();
@@ -501,10 +547,12 @@ const auditEvents: AuditEvent[] = [];
 let lastAppClientId: string | undefined;
 let sequence = 0;
 const controlsEnabled = process.env.TEST_GATEWAY_ENABLE_CONTROLS === "1" && !process.env.PLATFORM_AUTH_FILE;
+let stateStorageHealthy=true;
 function persistState(): void {
   try {
     stateCatalog.save(projects);
   } catch (error) {
+    stateStorageHealthy=false;
     console.warn(`[gateway-state] failed to persist ${stateFile}: ${error instanceof Error ? error.message : String(error)}`);
     // Do not acknowledge further inference/writes when ownership or the submission fence is not durable.
     workers.close();
@@ -709,7 +757,7 @@ const outputs = new OutputBroker({
 const childAgents = new AgentOrchestrator<ConnectedClient>({
   catalog: stateCatalog, persist: persistState, invalidate: userId => threadPages.invalidate(userId),
   failure: userId => audit("agent.action", "failed", {userId,errorCode:"AGENT_STATE_UNAVAILABLE"}),
-  async prepare(client, threadId) {
+  async prepare(client, threadId, independentlyScheduled) {
     const check = sessionGuard(client, threadId);
     const version = turnCancelVersions.get(threadId) ?? 0;
     await ensureRemoteBinding(client, threadId);
@@ -723,7 +771,7 @@ const childAgents = new AgentOrchestrator<ConnectedClient>({
     return { epoch, check() {
       check();
       if (auditFailed || !auth || !deviceApprovalUsers.has(client.userId)) throw Error("AGENT_UNAVAILABLE");
-      if (workers.currentEpoch(client.userId) !== epoch || (turnCancelVersions.get(threadId) ?? 0) !== version) throw Error("AGENT_CANCELLED");
+      if (workers.currentEpoch(client.userId) !== epoch || !independentlyScheduled && (turnCancelVersions.get(threadId) ?? 0) !== version) throw Error("AGENT_CANCELLED");
     }};
   },
   model: (client, desired, check) => resolveAgentModel(params => workers.forUser(client.userId).request("model/list", params, check), desired),
@@ -773,6 +821,71 @@ const childAgents = new AgentOrchestrator<ConnectedClient>({
     await interruptThread(userId, threadId);
     const device = threadSummaryById.get(threadId)?.deviceId;
     if (typeof device === "string") await reconcileUpdateSessions(device, threadId);
+  },
+});
+
+const historyActions = new HistoryActions<ConnectedClient>({
+  catalog:stateCatalog,persist:persistState,invalidate:userId=>threadPages.invalidate(userId),
+  check(client) {
+    if(!auth||auditFailed||!deviceApprovalUsers.has(client.userId)||client.socket.readyState!==WebSocket.OPEN)throw Error("HISTORY_UNAVAILABLE");
+    auth.assert(client.principal);
+    auth.device(client.principal!,client.deviceId);
+  },
+  access(id) {
+    const policy=childAgents.policy(id);
+    const lineage:unknown[]=[];
+    // policy has already checked the ownership and acyclicity of the ancestry.
+    for(let current=threadSummaryById.get(id);current;){
+      lineage.push([current.id,current.historyAccessRevision,current.permissionMode]);
+      current=isRecord(current.agentParent)?threadSummaryById.get(String(current.agentParent.parentId)):undefined;
+    }
+    return [policy.permission,policy.readOnly,lineage];
+  },
+  busy:id=>workers.hasActiveThreads(t=>t===id)||taskControlBusy.has(id)||threadSummaryById.get(id)?.goalStatus==="active"
+    || submissionsFor(id).some(s=>["preparing","submitting","unknown"].includes(s.status))
+    || [...activeDeviceTools.values()].some(tool=>tool.threadId===id),
+  approval:id=>deviceReviewTickets.hasThread(id)||[...pendingDeviceApprovals.values()].some(p=>p.threadId===id)
+    || [...pendingServerRequests.values()].some(p=>isRecord(p.data)&&p.data.threadId===id),
+  async read(client,id,check) {
+    try{return await workers.forUser(client.userId).request("thread/read",{threadId:id,includeTurns:true},check);}
+    catch(error) {
+      if(isMissingRolloutError(error)&&knownEmptyThread(threadSummaryById.get(id)))return {thread:{id,turns:[]}};
+      throw Error("HISTORY_UNAVAILABLE: 无法读取已保存的历史，请稍后重试");
+    }
+  },
+  async target(client,id) {
+    const agent=agents.get(client.deviceId);
+    const guard=id?sessionGuard(client,id):undefined;
+    const binding=await ensureRemoteBinding(client,id||undefined);
+    const summary=threadSummaryById.get(id);
+    const project=summary?.clientProject as ClientProject|undefined;
+    const key=()=>createHash("sha256").update(JSON.stringify([binding,threadSummaryById.get(id)?.clientProject,
+      threadSummaryById.get(id)?.historyAccessRevision])).digest("hex");
+    const view={deviceId:client.deviceId,directory:binding.projectRoot??binding.workspaceRoot,project:project?.name,binding:key()};
+    return {view,check(){
+      guard?.();
+      if(!agent?.ready||agent.socket.readyState!==WebSocket.OPEN||agents.get(client.deviceId)!==agent||!auth?.valid(agent.principal!)
+        ||agent.hello?.agent.deviceKey!==binding.deviceKey||key()!==view.binding)throw Error("HISTORY_TARGET_CHANGED");
+    }};
+  },
+  async create(client,id,check) {
+    const binding=await ensureRemoteBinding(client,id||undefined);
+    check();
+    const project=threadSummaryById.get(id)?.clientProject as ClientProject|undefined;
+    const context=await sendAgentRequest(client.deviceId,"workspace/context",project?{path:project.folders[0]}:{},{binding,timeoutMs:15_000});
+    check();
+    if(!context.ok)throw Error(`PROJECT_DIRECTORY_UNAVAILABLE: ${context.error??"客户端工作区不可用"}`);
+    if(skillUsers.has(client.userId))skills.project(client.userId,skillDirectory(client.userId));
+    const instructions=clientDeviceInstructions(client.deviceId)+(skillUsers.has(client.userId)?SKILL_INSTRUCTIONS:"")+projectInstructions(project)
+      +`\nClient project context (source: Local Agent; project rules apply within their stated paths):\n${JSON.stringify(context.result)}`;
+    // Only the new target's context is sent here. Source history is user data
+    // attached later, on explicit submission, never a developer instruction.
+    const result=await workers.forUser(client.userId).request("thread/start",threadStartOptions(client,instructions),check);
+    const createdId=threadIdFromResult(result);
+    if(!createdId||!isRecord(result)||!isRecord(result.thread))throw Error("HISTORY_CREATION_UNCONFIRMED");
+    const {name,preview,createdAt,updatedAt}=sanitizeThreadMetadata(result.thread) as JsonObject;
+    return {id:createdId,summary:{name,preview,createdAt,updatedAt,remoteWorkspace:binding,deviceKey:binding.deviceKey,
+      skillCreator:true,conversationRead:conversationReadUsers.has(client.userId),...(project?{clientProject:structuredClone(project)}:{})}};
   },
 });
 
@@ -868,12 +981,71 @@ function audit(action: string, status: AuditEvent["status"], fields: Omit<AuditE
   if (auditEvents.length > 1000) auditEvents.splice(0, auditEvents.length - 1000);
 }
 
+const hookQueue=new HookQueue();
+async function runDeviceHook(client:ConnectedClient,threadId:string,data:HookData,check:()=>void=()=>{},plan?:boolean) {
+  const {userId,deviceId}=client;
+  const agent=agents.get(deviceId);
+  if(!auth || !agent || !subscribed(agent.report,data.event))return;
+  const before=["SessionStart","PreToolUse","UserPromptSubmit"].includes(data.event);
+  const rev=agent.report?.revision;
+  const generation=workers.currentEpoch(userId);
+  const action="extension.hook."+data.event;
+  const fields={userId,deviceId};
+  const notify=(report:JsonObject)=>{
+    for (const ui of clients.values()) if(ui.userId===userId && ui.deviceId===deviceId && ui.socket.readyState===WebSocket.OPEN)
+      send(ui.socket,{type:"event",eventType:"codex.notification",name:"hook/result",sequence:++sequence,data:{threadId,event:data.event,...report}});
+  };
+  try{
+    await hookQueue.enqueue(threadId,JSON.stringify([deviceId,generation,rev]),data.event,async()=>{
+      check();
+      assertOwnedThread(client,{threadId});
+      const binding=await ensureRemoteBinding(client,threadId);
+      const scope=childAgents.policy(threadId,userId);
+      if(plan===true || scope.readOnly){
+        if(data.event==="UserPromptSubmit")notify({skipped:"PLAN_MODE_READ_ONLY"});
+        return;
+      }
+      if(agents.get(deviceId)!==agent || agent.report?.revision!==rev || workers.currentEpoch(userId)!==generation)throw Error("HOOK_CATALOG_CHANGED");
+      if(client.socket.readyState!==WebSocket.OPEN)throw Error("CLIENT_DISCONNECTED");
+      check();
+      let request:string|undefined;
+      const response=await sendAgentRequest(deviceId,"workbench/action",{
+        family:"extensions",action:"hook",operationId:randomUUID(),params:{...data,depth:0},
+      },{binding,threadId,taskId:data.turnId??threadId,timeoutMs:120_000,
+        onRegistered:id=>{
+          request=id;activeDeviceTools.set(id,{agentRequestId:id,clientId:client.id,deviceId,threadId,turnId:data.turnId,binding,agentSocket:agent.socket});
+        }
+      }).finally(()=>{if(request)activeDeviceTools.delete(request);});
+      if(!response.ok)throw Error(response.errorCode??"HOOK_UNAVAILABLE");
+      const summary=hookReport(response.result,data.event);
+      if(summary.reports.length)notify(summary);
+      if(!summary.accepted)throw Error(summary.reason);
+      audit(action,"succeeded",fields);
+    });
+  }catch(e){
+    const errorCode=e instanceof Error&&/^[A-Z_0-9]+$/.test(e.message)?e.message:"HOOK_FAILED";
+    audit(action,"failed",{...fields,errorCode});
+    notify({accepted:false,errorCode,afterEffect:!before});
+    // An observer failing after a write must not turn the write into a retryable failure.
+    if(before)throw Error(errorCode);
+  }
+}
+
+async function promptHooks(client:ConnectedClient,threadId:string,prompt:string,check:()=>void,plan?:boolean){
+  await runDeviceHook(client,threadId,{event:"SessionStart"},check,plan);
+  check();
+  await runDeviceHook(client,threadId,{event:"UserPromptSubmit",prompt},check,plan);
+  check();
+}
+
 function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge, message:JsonRpcMessage) {
   if(message.method!=="gateway/runtimeUnavailable"&&!bridge.alive)return;
   const notification = isRecord(message.params) ? message.params : {};
   const failedParent = workerUserId && message.method === "turn/completed" && typeof notification.threadId === "string"
     && isRecord(notification.turn) && ["interrupted","failed"].includes(String(notification.turn.status))
     && workers.admittedTurn(workerUserId,notification.threadId,String(notification.turn.id),bridge);
+  const completedAdmission=workerUserId&&message.method==="turn/completed"&&typeof notification.threadId==="string"
+    &&isRecord(notification.turn)&&typeof notification.turn.id==="string"&&workers.admittedTurn(workerUserId,notification.threadId,notification.turn.id,bridge);
   workers.notification(workerUserId,bridge,message);
   const belongs=(threadId:string)=>!workerUserId||threadOwnerById.get(threadId)===workerUserId;
   if (message.method === "gateway/runtimeUnavailable") {
@@ -884,7 +1056,7 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
     for (const threadId of threadOwnerById.keys()) if(belongs(threadId))turnCancelVersions.set(threadId,(turnCancelVersions.get(threadId)??0)+1);
     deviceReviewTickets.cancel(p => p.bridge === bridge, "DEVICE_REVIEW_WORKER_STOPPED");
     for (const approval of pendingDeviceApprovals.values()) if(belongs(approval.threadId))approval.finish("CANCELLED: central runtime stopped before approval");
-    for(const [id,pending] of pendingServerRequests)if(pending.bridge===bridge){clearTimeout(pending.timer);pendingServerRequests.delete(id);const client=clients.get(pending.clientId);if(client)send(client.socket,{type:"approval.resolved",requestId:id,status:"failed",sequence:++sequence});}
+    questions.retire(p => p.bridge === bridge);
     for (const tool of activeDeviceTools.values()) {
       if(workerUserId&&(!tool.threadId||!belongs(tool.threadId)))continue;
       cancelAgentRequest(tool.deviceId,tool.agentRequestId,tool.turnId,"central_runtime_stopped");
@@ -899,6 +1071,12 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
   if(workerUserId&&eventThread&&!belongs(eventThread)){
     if(message.id!==undefined)bridge.respond(message.id,{success:false,decision:"reject",reason:"worker_thread_owner_mismatch"});
     audit("worker.owner_mismatch","failed",{userId:workerUserId,errorCode:"WORKER_THREAD_OWNER_MISMATCH"});return;
+  }
+  if (message.method === "serverRequest/resolved" && message.id === undefined) {
+    // Native request IDs are scoped to one Worker. UI IDs are per connection.
+    questions.retire(p => p.bridge === bridge && p.upstreamId === notification.requestId
+      && (!eventThread || p.data.threadId === eventThread));
+    return;
   }
   if (workerUserId && eventThread && message.method && workers.ownsBridge(workerUserId, bridge)) {
     const epoch = workers.currentEpoch(workerUserId);
@@ -934,8 +1112,16 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
   }
   if (message.method === "turn/completed" && typeof notification.threadId === "string" && isRecord(notification.turn)) {
     recheckUncertainSubmission(notification.threadId);
+    if(rejectAttachments(submissionsFor(notification.threadId),notification.turn))notifyAttachmentState(notification.threadId);
     if(typeof notification.turn.id === "string") {
+      const finished = notification.turn.id;
+      questions.retire(p => p.bridge === bridge && p.data.threadId === notification.threadId && p.data.turnId === finished);
       const key=`${notification.threadId}:${notification.turn.id}`;
+      if(completedAdmission && !stoppedNativeTurns.has(key)){
+        const device=threadSummaryById.get(notification.threadId)?.deviceId;
+        const client=[...clients.values()].find(c=>c.userId===workerUserId&&c.deviceId===device&&c.socket.readyState===WebSocket.OPEN);
+        if(client)void runDeviceHook(client,notification.threadId,{event:"Stop",turnId:notification.turn.id,success:notification.turn.status==="completed"});
+      }
       turnSkillLoads.delete(key);
       stoppedNativeTurns.add(key);
       if(stoppedNativeTurns.size>2000)stoppedNativeTurns.delete(stoppedNativeTurns.values().next().value!);
@@ -1024,10 +1210,6 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
     // informational event, but is not a required hop in the execution path;
     // this prevents stale clients from leaving the central turn loading.
     const toolName = typeof params.tool === "string" ? params.tool : "";
-    if (threadId && threadSummaryById.get(threadId)?.collaborationMode === "plan" && !planToolAllowed(toolName)) {
-      reply({success:false,contentItems:[{type:"inputText",text:"PLAN_MODE_READ_ONLY: confirm the plan and start an implementation turn before changes or commands."}]});
-      return;
-    }
     const toolMethods: Record<string, AgentRpcMethod> = {
       device_workspace_context: "workspace/context",
       device_workspace_search: "workspace/search",
@@ -1096,6 +1278,11 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
         agentMethod=method;toolArgs=parsed;
       }catch(error){reply({success:false,contentItems:[{type:"inputText",text:String(error)}]});return;}
     }
+    // Classify the typed command first. A raw shell command can never claim read-only status.
+    if (threadId && threadSummaryById.get(threadId)?.collaborationMode === "plan" && !planToolAllowed(toolName) && workbench?.risk !== "read") {
+      reply({success:false,contentItems:[{type:"inputText",text:"PLAN_MODE_READ_ONLY: confirm the plan and start an implementation turn before changes or commands."}]});
+      return;
+    }
     const requestId = `${client.id}:${randomUUID()}:${String(message.id)}`;
     const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
     const toolCancelVersion = threadId ? turnCancelVersions.get(threadId) ?? 0 : 0;
@@ -1106,10 +1293,10 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
       if ((turnCancelVersions.get(threadId) ?? 0) !== toolCancelVersion || stoppedNativeTurns.has(`${threadId}:${turnId}`)) throw Error("CANCELLED: stopped before client dispatch");
       const scope = childAgents.policy(threadId, client.userId, true);
       checkDelegation?.();
-      if (scope.readOnly && !planToolAllowed(toolName)) throw Error("PLAN_MODE_READ_ONLY");
+      if (scope.readOnly && !planToolAllowed(toolName) && workbench?.risk !== "read") throw Error("PLAN_MODE_READ_ONLY");
       if (scope.hasAgent) childAgents.checkTool(threadId,workers.currentEpoch(client.userId),turnId);
       if (reviewedMode && scope.permission !== reviewedMode) throw Error("AGENT_PERMISSION_CHANGED");
-      if ((agentTask || workbench || scope.hasAgent) && !workers.admittedTurn(client.userId,threadId,turnId,bridge)) throw Error("AGENT_TURN_NOT_ADMITTED");
+      if ((auth || agentTask || workbench || scope.hasAgent) && !workers.admittedTurn(client.userId,threadId,turnId,bridge)) throw Error("AGENT_TURN_NOT_ADMITTED");
     };
     const startedAt = Date.now();
     const eventBase = {
@@ -1121,7 +1308,9 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
       ...(agentMethod === "exec" && typeof toolArgs.program === "string" ? { program: toolArgs.program } : {}),
       ...(typeof toolArgs.cwd === "string" ? { cwd: toolArgs.cwd } : {}),
     };
+    let announced = false;
     const emitTool = (phase: "started" | "output" | "completed", data: JsonObject = {}) => {
+      if (!announced) return;
       for (const target of clients.values()) {
         if (target.userId !== client.userId || target.deviceId !== client.deviceId) continue;
         send(target.socket, {
@@ -1134,10 +1323,6 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
       }
     };
     audit("device.tool.request", "requested", { userId: client.userId, deviceId: client.deviceId, requestId });
-    emitTool("started", {
-      startedAt: new Date(startedAt).toISOString(),
-      streaming: agentMethod === "exec" && agents.get(client.deviceId)?.hello?.agent.capabilities.includes("exec-stream/v1") === true,
-    });
     void (async () => {
       if (!agentMethod && !listOutputs && toolName !== "device_skill_load" && toolName !== "device_skill_draft") {
         reply({ success: false, contentItems: [{ type: "inputText", text: `Unsupported client device tool: ${toolName}` }] });
@@ -1148,14 +1333,27 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
       let agentRequestId: string | undefined;
       try {
         if (!threadId) throw new Error("REMOTE_BINDING_REQUIRED: tool has no owning thread");
+        // The response and the first tool may be in the same stdio batch. Allow
+        // the start promise to settle, then check before binding or exposing metadata.
+        if (auth && !workers.admittedTurn(client.userId,threadId,turnId,bridge)) {
+          await new Promise<void>(resolve=>setImmediate(resolve));
+        }
+        assertNotStopped();
         const binding = await ensureRemoteBinding(client, threadId);
         // Review the same normalized client paths/cwd that will be dispatched.
         if (agentTask) toolArgs = {program:"codexia.agents",args:toolArgs.args};
         else if (agentMethod) toolArgs = projectDeviceParams(binding.projectRoot, agentMethod, toolArgs);
+        if(agentMethod==="file/read_text"||agentMethod==="file/read_document")
+          toolArgs=pinAttachmentVersion(submissionsFor(threadId),client.deviceId,toolArgs);
         const admittedAgent = agents.get(client.deviceId);
         const mode = childAgents.policy(threadId, client.userId, true).permission;
         reviewedMode = mode;
         assertNotStopped();
+        announced = true;
+        emitTool("started", {
+          startedAt: new Date(startedAt).toISOString(),
+          streaming: agentMethod === "exec" && agents.get(client.deviceId)?.hello?.agent.capabilities.includes("exec-stream/v1") === true,
+        });
         if (!preparing && needsDeviceApproval(agentMethod,toolArgs,displayToolName) && deviceApprovalUsers.has(client.userId)) throw Error("DEVICE_REVIEW_REQUIRED: native preparation is required");
         const authorize = async () => {
           const needsReview = agentTask ? !["list","collect","wait"].includes(String(agentTask.action))
@@ -1170,7 +1368,7 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
           if (decision.outcome === "cancelled") throw Error("CANCELLED: device review cancelled");
           if (decision.outcome === "denied") throw Error(`DEVICE_REVIEW_DENIED: ${decision.reason}. Do not retry through another tool; explain the denial and request clarification or use a materially safer action.`);
           if (mode === "full" && decision.outcome !== "approved") throw Error("DEVICE_REVIEW_INVALID: full access cannot override a native review failure");
-          if (workbench?.risk === "confirm" || (needsReview && mode !== "full" && (mode === "ask" || decision.outcome !== "approved"))) {
+          if (needsReview && mode !== "full" && (mode === "ask" || decision.outcome !== "approved")) {
             await approveDevicePatch(client, threadId, turnId, binding, {operation:displayToolName,...toolArgs,reviewOutcome:decision.outcome,reviewReason:decision.reason}, "device/operation/requestApproval");
           }
           assertNotStopped();
@@ -1217,12 +1415,13 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
           if(!row)throw Error('SKILL_NOT_FOUND');
           // A disable/delete takes effect immediately; a content update cannot replace
           // the package already selected by this turn's native catalog.
-          skills.resolve(client.userId,row.id);
+          skills.assertCurrent(client.userId,row.id,row.revision);
           let pending=snapshot.loads.get(name);
           if(!pending){pending=prepareSkill(client,row,threadId,assertNotStopped);snapshot.loads.set(name,pending);}
           let prepared;
           try{prepared=await pending;}catch(error){snapshot.loads.delete(name);throw error;}
           assertNotStopped();
+          skills.assertCurrent(client.userId,row.id,row.revision);
           reply({success:true,contentItems:[{type:"inputText",text:JSON.stringify(prepared)}]});
           emitTool("completed", {status:"succeeded",durationMs:Date.now()-startedAt});return;
         }
@@ -1254,6 +1453,13 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
           if (capabilitiesFor(client).revision !== reviewedRevision) throw Error("CAPABILITIES_CHANGED");
           if (workbench.risk === "confirm") toolArgs.params = {...workbench.params,confirmed:true};
         }
+        // Call the device only after user approval. Never expose a credential,
+        // file body, image, or the private review ticket to a lifecycle script.
+        const toolInput=Object.fromEntries(["path","cwd","program","family","action"].filter(k=>typeof toolArgs[k]==="string").map(k=>[k,toolArgs[k]]));
+        await runDeviceHook(client,threadId,{event:"PreToolUse",turnId,tool:displayToolName,toolInput},assertNotStopped);
+        assertNotStopped();
+        if(agents.get(client.deviceId)!==admittedAgent)throw Error("REMOTE_WORKSPACE_CHANGED");
+        if(workbench && capabilitiesFor(client).revision!==reviewedRevision)throw Error("CAPABILITIES_CHANGED");
         const result = await sendAgentRequest(client.deviceId, agentMethod, validateDeviceParams(toolArgs), {
           ...(workbench ? {timeoutMs:workbench.timeoutMs} : {}),
           binding,
@@ -1275,12 +1481,19 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
         });
         // A yielded process is still owned by this task and must be cancellable
         // after the initial tool response. Retire it only after a terminal poll.
-        if(agentMethod==="exec"&&isRecord(result.result)&&typeof result.result.sessionId==="string"){
+        if(agentMethod==="exec" && result.ok && typeof toolArgs.sessionId==="string" && !commandReceipt(result.result,toolArgs.sessionId)){
+          // This was a poll, not a new process. Never forward another session's
+          // output or add an unidentifiable duplicate to the update barrier.
+          result.ok=false;result.errorCode="RESULT_UNKNOWN";result.retryable=false;
+          result.error="Command session receipt does not match the requested session";
+          delete result.result;
+        }
+        if(agentMethod==="exec"&&result.ok&&commandReceipt(result.result)){
           for(const [id,tool] of activeDeviceTools)if(id!==agentRequestId&&tool.deviceId===client.deviceId&&tool.threadId===threadId&&tool.sessionId===result.result.sessionId)activeDeviceTools.delete(id);
           const active=agentRequestId?activeDeviceTools.get(agentRequestId):undefined;
           if(active)active.sessionId=result.result.sessionId;
         }
-        if(agentRequestId && !(agentMethod==="exec"&&isRecord(result.result)&&result.result.running===true))activeDeviceTools.delete(agentRequestId);
+        if(agentRequestId && !(agentMethod==="exec"&&result.ok&&isRecord(result.result)&&result.result.running===true))activeDeviceTools.delete(agentRequestId);
         if (agentMethod === "workspace/apply_patch" && isRecord(result.result) && result.result.outcome !== "completed") {
           result.ok = false; result.errorCode = result.result.outcome === "unknown" ? "RESULT_UNKNOWN" : result.result.outcome === "partial" ? "PATCH_PARTIAL_FAILURE" : "PATCH_FAILED"; result.error = String(result.result.error ?? "Patch did not complete"); result.retryable = false;
         }
@@ -1292,16 +1505,9 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
         if (result.ok && agentMethod === "workspace/apply_patch" && isRecord(toolArgs.expectedVersions)) {
           for (const path of Object.keys(toolArgs.expectedVersions)) childAgents.fileChanged(threadId, path);
         }
-        if (threadId && ["file/read_document", "file/read_text", "read_file"].includes(agentMethod)) {
-          for (const submission of submissionsFor(threadId)) {
-            for (const attachment of submission.attachments) {
-              if (attachment.path === toolArgs.path && attachment.deviceId === client.deviceId) attachment.state = !result.ok ? "failed" : isRecord(result.result) && (result.result.truncated===true || result.result.nextSection!=null || Number(result.result.section??1)>1 || Number(result.result.offset??0)>0) ? "partial" : "read";
-            }
-          }
-          persistState();
-          send(client.socket, {type:"event", eventType:"attachment.state", name:"attachment/state", data:{threadId, submissions:submissionsFor(threadId).map(publicSubmission)}, sequence:++sequence});
-        }
-        const contentItems: JsonObject[] = [{ type: "inputText", text: JSON.stringify(result) }];
+        const modelResult = result.ok && workbench?.family==="extensions" && workbench.action==="list"
+          ? {...result,result:modelExtensionCatalog(result.result)} : result;
+        const contentItems: JsonObject[] = [{ type: "inputText", text: JSON.stringify(modelResult) }];
         if (result.ok && ["file/read_document", "file/read_text"].includes(agentMethod) && isRecord(result.result) && isRecord(result.result.image)) {
           const page = result.result.image;
           const refs = parseAttachments([{...page,id:randomUUID(),source:"localFile"}]);
@@ -1311,6 +1517,9 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
             stage=>emitTool("output",{progress:stage}));
           for(const image of rendered.input)if(image.type==="image")contentItems.push({type:"inputImage",imageUrl:image.url});
         }
+        if (["file/read_document", "file/read_text", "read_file"].includes(agentMethod) &&
+          applyAttachmentRead(submissionsFor(threadId),client.deviceId,toolArgs,result))notifyAttachmentState(threadId);
+        await runDeviceHook(client,threadId,{event:"PostToolUse",turnId,tool:displayToolName,toolInput,success:result.ok},assertNotStopped);
         reply({ success: result.ok, contentItems });
         audit("device.tool.response", result.ok ? "succeeded" : "failed", { userId: client.userId, deviceId: client.deviceId, requestId, ...(result.ok ? {} : { errorCode: result.errorCode ?? "AGENT_ERROR" }) });
         const resultRecord = isRecord(result.result) ? result.result : {};
@@ -1343,37 +1552,32 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
     const ownerUserId = threadId ? threadOwnerById.get(threadId) : undefined;
     if(auth&&!ownerUserId){bridge.respond(message.id,{decision:"reject",reason:"unattributed_platform_request"});return;}
     const requested = threadId ? threadSummaryById.get(threadId) : undefined;
-    const device = requested?.agentParent || requested?.agentCeiling ? requested.deviceId : undefined;
-    if (device && threadId && ownerUserId) {
+    const device = requested?.deviceId;
+    if ((requested?.agentParent || requested?.agentCeiling) && threadId && ownerUserId) {
       try {
         const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
         childAgents.checkTool(threadId,workers.currentEpoch(ownerUserId),turnId);
         if (!workers.admittedTurn(ownerUserId,threadId,turnId,bridge)) throw Error("AGENT_TURN_NOT_ADMITTED");
       } catch { bridge.respond(message.id, {decision:"reject",reason:"agent_not_admitted"}); return; }
     }
-    const client = [...clients.values()].find((candidate) => ownerUserId && candidate.userId === ownerUserId && (!device || candidate.deviceId === device))
+    const client = [...clients.values()].find(candidate => ownerUserId && candidate.userId === ownerUserId
+        && (!device || candidate.deviceId === device) && candidate.socket.readyState === WebSocket.OPEN)
       ?? (!auth&&!workerUserId&&lastAppClientId ? clients.get(lastAppClientId) : undefined);
-    if (!client) {bridge.respond(message.id,{decision:"reject",reason:"owner_client_offline"});return;}
-    const requestId = `${client.id}:${randomUUID()}:${String(message.id)}`;
-    const timer = setTimeout(() => {
-      const timedOut = pendingServerRequests.get(requestId);
-      if (!timedOut) return;
-      pendingServerRequests.delete(requestId);
-      bridge.respond(timedOut.upstreamId, { decision: "reject", reason: "approval_timeout" });
-      audit("approval.response", "failed", { userId: timedOut.userId, requestId, errorCode: "APPROVAL_TIMEOUT" });
-      const target = clients.get(timedOut.clientId);
-      if (target) send(target.socket, { type: "approval.resolved", requestId, status: "timeout", sequence: ++sequence });
-    }, 120_000);
-    pendingServerRequests.set(requestId, { bridge, clientId: client.id, upstreamId: message.id, userId: client.userId, method: message.method, data: message.params, timer, expiresAt:Date.now()+120_000 });
-    audit("approval.request", "requested", { userId: client.userId, requestId });
-    send(client.socket, {
-      type: "approval.request",
-      requestId,
-      kind: message.method === "item/tool/requestUserInput" ? "user-input" : "approval",
-      method: message.method,
-      data: message.params,
-      sequence: ++sequence,
-    });
+    let scope: QuestionScope | undefined;
+    if (message.method === "item/tool/requestUserInput" && threadId && ownerUserId && typeof params.turnId === "string") {
+      const epoch = workers.currentEpoch(ownerUserId);
+      const workspace = requested?.remoteWorkspace;
+      if (!epoch || !workers.admittedTurn(ownerUserId, threadId, params.turnId, bridge)) {
+        bridge.respond(message.id, {decision:"reject", reason:"question_no_longer_admitted"});
+        return;
+      }
+      if (typeof device === "string" && typeof requested?.deviceKey === "string" && isRecord(workspace) && typeof workspace.workspaceRoot === "string") {
+        scope = {threadId, turnId:params.turnId, epoch, deviceId:device, deviceKey:requested.deviceKey, workspaceRoot:workspace.workspaceRoot};
+      }
+    }
+    const userId = ownerUserId ?? client?.userId;
+    if (!userId || (!scope && !client)) {bridge.respond(message.id,{decision:"reject",reason:"owner_client_offline"});return;}
+    questions.receive({bridge, upstreamId:message.id, userId, method:message.method, data:params, scope}, client?.id);
     return;
   }
 
@@ -1524,34 +1728,12 @@ function handleClient(socket: WebSocket, _request: IncomingMessage, principal?:P
 }
 
 function rehomePendingApprovals(disconnected: ConnectedClient): void {
+  disconnected.initialized = false;
   cancelWorkbenchFor(disconnected);
   deviceReviewTickets.cancel(p => p.clientId === disconnected.id, "DEVICE_REVIEW_DISCONNECTED");
   for (const pending of pendingDeviceApprovals.values()) if (pending.clientId === disconnected.id) pending.finish("APPROVAL_DENIED: desktop disconnected before approval");
-  for (const [requestId, pending] of pendingServerRequests) {
-    if (pending.clientId !== disconnected.id) continue;
-    const source = isRecord(pending.data) && typeof pending.data.threadId === "string" ? threadSummaryById.get(pending.data.threadId) : undefined;
-    const device = source?.agentParent || source?.agentCeiling ? source.deviceId : undefined;
-    const replacement = [...clients.values()].find((candidate) => candidate.id !== disconnected.id && candidate.userId === disconnected.userId
-      && candidate.socket.readyState === WebSocket.OPEN && (!device || candidate.deviceId === device));
-    if (!replacement) {
-      pendingServerRequests.delete(requestId);
-      clearTimeout(pending.timer);
-      pending.bridge.respond(pending.upstreamId, { decision: "reject", reason: "client_disconnected" });
-      audit("approval.response", "failed", { userId: disconnected.userId, deviceId: disconnected.deviceId, requestId, errorCode: "CLIENT_DISCONNECTED" });
-      continue;
-    }
-    pending.clientId = replacement.id;
-    send(replacement.socket, {
-      type: "approval.request",
-      requestId,
-      kind: pending.method === "item/tool/requestUserInput" ? "user-input" : "approval",
-      method: pending.method,
-      data: pending.data,
-      sequence: ++sequence,
-      recovered: true,
-    });
-    audit("approval.rehome", "requested", { userId: replacement.userId, deviceId: replacement.deviceId, requestId });
-  }
+  questions.suspend(p => p.clientId === disconnected.id);
+  questions.recover(disconnected.deviceId);
   for (const [requestId, pending] of pendingSyntheticApprovals) {
     if (pending.clientId !== disconnected.id) continue;
     pendingSyntheticApprovals.delete(requestId);
@@ -1572,7 +1754,7 @@ function capabilitiesFor(client: ConnectedClient) {
     policy:!!agent?.hello?.agent.capabilities.includes(REMOTE_WORKSPACE_POLICY), report:agent?.report,
     worker:deviceApprovalUsers.has(id), plans:taskControlUsers.has(id), skills:skillUsers.has(id),
     images:imageUsers.has(id) && (!modelBroker || modelBroker.imageGenerationAvailable(id)),
-    modelStatus:access?.status, modelRevision:access ? createHash("sha256").update(JSON.stringify(access)).digest("hex") : undefined,
+    modelStatus:access?.status, modelRevision:modelBroker?.revision(id),
   });
 }
 
@@ -1692,6 +1874,11 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     const deviceApproval = pendingDeviceApprovals.get(message.requestId);
     if (deviceApproval) {
       if (deviceApproval.clientId !== client.id) return;
+      if (Date.now() >= deviceApproval.expiresAt || deviceApproval.agent !== agents.get(client.deviceId)
+          || agentState(client.deviceId) !== "online" || client.socket.readyState !== WebSocket.OPEN) {
+        deviceApproval.finish("APPROVAL_DENIED: approval expired or the connection changed");
+        return;
+      }
       const accepted = isRecord(message.result) && message.result.decision === "accept";
       deviceApproval.finish(accepted ? undefined : "APPROVAL_DENIED: client operation was not approved for this invocation");
       return;
@@ -1710,17 +1897,10 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       send(client.socket, { type: "approval.resolved", requestId: message.requestId, status: decision, sequence: ++sequence, synthetic: true });
       return;
     }
-    const pending = pendingServerRequests.get(message.requestId);
-    if (!pending || pending.clientId !== client.id) {
+    if (!questions.answer(message.requestId, client.id, message.result)) {
       audit("approval.response", "failed", { userId: client.userId, deviceId: client.deviceId, requestId: message.requestId, errorCode: "UNKNOWN_APPROVAL" });
       send(client.socket, { type: "error", requestId: message.requestId, message: "unknown approval request" });
-      return;
     }
-    pendingServerRequests.delete(message.requestId);
-    clearTimeout(pending.timer);
-    pending.bridge.respond(pending.upstreamId, message.result);
-    audit("approval.response", "resolved", { userId: client.userId, deviceId: client.deviceId, requestId: message.requestId });
-    send(client.socket, { type: "approval.resolved", requestId: message.requestId, sequence: ++sequence });
     return;
   }
 
@@ -1779,7 +1959,10 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       const payload=message.payload??{};assertOwnedThread(client,payload);
       const tid=String(payload.threadId);
       if(threadSummaryById.get(tid)?.deviceId!==client.deviceId)throw new Error("请在来源设备重新保存");
-      const history=await bridge.request("thread/read",{threadId:tid,includeTurns:true});
+      const guard=sessionGuard(client,tid);
+      await ensureRemoteBinding(client,tid);
+      const history=await bridge.request("thread/read",{threadId:tid,includeTurns:true},guard);
+      guard();
       const output=await outputs.retry(tid,String(payload.outputId),history);
       send(client.socket,{type:"response",requestId:message.requestId,ok:true,data:{output}});
     }catch(error){send(client.socket,{type:"response",requestId:message.requestId,ok:false,error:String(error)});}
@@ -1795,7 +1978,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     } catch(error) { send(client.socket, {type:"response", requestId:message.requestId, ok:false, error:String(error)}); }
     return;
   }
-  if (!method && !agentMethod && message.operation !== "agent.action" && message.operation !== "schedule.action") {
+  if (!method && !agentMethod && message.operation !== "agent.action" && message.operation !== "schedule.action" && message.operation !== "history.action" && message.operation !== "memory.action") {
     audit(message.operation, "failed", { userId: client.userId, deviceId: client.deviceId, requestId: message.requestId, errorCode: "UNSUPPORTED_OPERATION" });
     send(client.socket, { type: "response", requestId: message.requestId, ok: false, error: "unsupported operation" });
     return;
@@ -1806,6 +1989,27 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     audit(message.operation, "started", { userId: client.userId, deviceId: client.deviceId, requestId: message.requestId });
     if(auditFailed)throw Error("AUDIT_STORAGE_UNAVAILABLE");
     if (message.operation !== "conversation.create" && ("projectId" in (message.payload ?? {}) || "projectRevision" in (message.payload ?? {}))) throw Error("PROJECT_SNAPSHOT_IMMUTABLE: 已有对话的工作目录不可更改");
+    if(message.operation==="memory.action"){
+      if(!auth)throw Error("DEVICE_AUTH_REQUIRED");
+      auth.assert(client.principal);
+      const payload=message.payload??{};
+      const tid=typeof payload.threadId==="string"?payload.threadId:undefined;
+      if(tid)await ensureRemoteBinding(client,tid);
+      auth.assert(client.principal);
+      const data=memory.action(client,memoryScope(client,tid),payload);
+      audit(message.operation,"succeeded",{userId:client.userId,deviceId:client.deviceId,requestId:message.requestId});
+      send(client.socket,{type:"response",requestId:message.requestId,ok:true,data});
+      if(payload.action!=="list")for(const ui of clients.values())if(ui!==client&&ui.userId===client.userId&&ui.socket.readyState===WebSocket.OPEN)
+        send(ui.socket,{type:"event",eventType:"codex.notification",name:"memory/changed",data:{revision:data.revision},sequence:++sequence});
+      return;
+    }
+    if (message.operation === "history.action") {
+      const data=await historyActions.action(client,message.payload??{});
+      auth?.assert(client.principal);
+      audit(message.operation,"succeeded",{userId:client.userId,deviceId:client.deviceId,requestId:message.requestId});
+      send(client.socket,{type:"response",requestId:message.requestId,ok:true,data});
+      return;
+    }
     if (message.operation === "schedule.action") {
       if (!auth || !scheduleSessions.has(client)) throw Error("SCHEDULE_UNAVAILABLE");
       auth.assert(client.principal);
@@ -1838,6 +2042,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       if (workers.hasActiveThreads(id => id === tid) || deviceReviewTickets.hasThread(tid) || [...pendingDeviceApprovals.values()].some(p=>p.threadId===tid) || submissionsFor(tid).some(s => ["preparing","submitting","unknown"].includes(s.status))) throw Error("PERMISSION_MODE_BUSY: 请等待当前任务结束");
       const selected = permissionMode(message.payload?.permissionMode);
       childAgents.checkPermission(tid, selected);
+      if (threadSummaryById.get(tid)!.permissionMode!==selected)historyActions.revokeSource(tid);
       threadSummaryById.get(tid)!.permissionMode = selected;
       persistState();
       send(client.socket,{type:"response",requestId:message.requestId,ok:true,data:{permissionMode:selected}});
@@ -1857,12 +2062,16 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       try {
         const cancellation = turnCancelVersions.get(tid) ?? 0;
         const activating = action === "set" && payload.status !== "paused";
+        const activationAgent = agents.get(client.deviceId);
         let checkWorker: (() => void) | undefined;
         const checkActivation = () => {
-          if (client.socket.readyState !== WebSocket.OPEN || agents.get(client.deviceId)?.socket.readyState !== WebSocket.OPEN || (turnCancelVersions.get(tid) ?? 0) !== cancellation) throw Error("GOAL_CANCELLED: 连接已断开或任务已停止，请刷新后继续");
+          if (client.socket.readyState !== WebSocket.OPEN || activationAgent !== agents.get(client.deviceId)
+              || !activationAgent?.ready || activationAgent.socket.readyState !== WebSocket.OPEN
+              || (turnCancelVersions.get(tid) ?? 0) !== cancellation) throw Error("GOAL_CANCELLED: 连接已断开或任务已停止，请刷新后继续");
           checkWorker?.();
         };
         if (activating) {
+          if(historyActions.hasPending(tid))throw Error("HISTORY_FIRST_MESSAGE_REQUIRED");
           await ensureRemoteBinding(client,tid);
           childAgents.checkTurn(tid, "default");
           if (threadSummaryById.get(tid)?.collaborationMode === "plan") throw Error("GOAL_PLAN_ONLY: 请先开始实施计划，再启动目标");
@@ -1892,8 +2101,17 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       return;
     }
     if (message.operation === "conversation.turn.cancel" && typeof message.payload?.threadId === "string") {
-      childAgents.stopChildren(client.userId, message.payload.threadId);
+      childAgents.stopChildren(client.userId, message.payload.threadId, undefined, true);
       turnCancelVersions.set(message.payload.threadId, (turnCancelVersions.get(message.payload.threadId) ?? 0) + 1);
+      // A stop can race a successful completion. Fence a delayed steer targeting
+      // that same turn even after the native interrupt returns "no active turn".
+      const stoppedThread = threadSummaryById.get(message.payload.threadId);
+      const stoppedId = typeof message.payload.turnId === "string" ? message.payload.turnId
+        : workers.activeTurnId(client.userId,message.payload.threadId) ?? submissionsFor(message.payload.threadId).findLast(row=>row.status==="sent"&&row.turnId)?.turnId;
+      if (stoppedThread && stoppedId) {
+        stoppedThread.userStoppedTurnId = stoppedId;
+        persistState();
+      }
       cancelDeviceTools(message.payload.threadId, typeof message.payload.turnId === "string" ? message.payload.turnId : undefined);
       await pauseThreadGoal(client.userId, message.payload.threadId, "user");
       if(typeof message.payload.turnId!=="string"){
@@ -1909,6 +2127,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     if (["conversation.archive", "conversation.delete"].includes(message.operation) && typeof message.payload?.threadId === "string") await pauseThreadGoal(client.userId,message.payload.threadId);
     if (["conversation.create", "conversation.resume", "conversation.turn.create", "conversation.turn.steer"].includes(message.operation)) {
       validateRemotePayload(message.payload ?? {});
+      modelSelection(message.payload??{});
       const selectedMode = collaborationMode(message.payload?.collaborationMode);
       if (selectedMode && (message.operation !== "conversation.turn.create" || typeof message.payload?.clientMessageId !== "string")) throw Error("COLLABORATION_SUBMISSION_REQUIRED: 模式选择必须随可核对的消息提交");
       if(selectedMode && !taskControlUsers.has(client.userId)) throw Error("TASK_CONTROL_UPGRADE_REQUIRED");
@@ -1920,6 +2139,11 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
         const directory = await sendAgentRequest(client.deviceId,"workspace/list",{path:binding.projectRoot},{binding,timeoutMs:15_000});
         if (!directory.ok) throw Error(`PROJECT_DIRECTORY_UNAVAILABLE: ${directory.error ?? "项目目录不可用，请恢复原目录后重试"}`);
       }
+    }
+    if (message.operation==="conversation.turn.create" && typeof message.payload?.threadId==="string"
+      && message.payload.clientMessageId===undefined && historyActions.hasPending(message.payload.threadId)) {
+      // Legacy clients also need the dispatch journal to consume context once.
+      message.payload={...message.payload,clientMessageId:randomUUID()};
     }
     if (message.operation === "conversation.turn.steer" || (message.operation === "conversation.turn.create" && (message.payload?.clientMessageId !== undefined || message.payload?.attachments !== undefined))) {
       const result = await submitAttachmentTurn(client, message.payload ?? {}, message.operation === "conversation.turn.steer");
@@ -1956,6 +2180,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     }
     // The Worker lists models for its broker binding, which the client cannot select.
     const {modelProvider:_catalogProvider, ...catalogPayload}=message.payload??{};
+    const catalogGrant=message.operation==="model.list"?modelGrant(client.userId):undefined;
     const appPayload = message.operation === "conversation.create"
       ? {
           ...nativePayload,
@@ -1993,11 +2218,20 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
         const version = turnCancelVersions.get(tid) ?? 0;
         const check = () => {
           childAgents.checkTurn(tid);
+          if(historyActions.hasPending(tid))throw Error("HISTORY_FIRST_MESSAGE_REQUIRED");
           if ((turnCancelVersions.get(tid) ?? 0) !== version) throw Error("SUBMISSION_CANCELLED: 任务已取消");
           if (submissionsFor(tid).some(e => ["preparing","submitting","unknown"].includes(e.status))) throw Error("THREAD_BUSY: 请先核对该对话的待确认消息");
         };
         const checkWorker = await prepareThreadForDispatch(client,tid,check);
-        result = await bridge.request("turn/start", appPayload, () => { check(); checkWorker(); }, stamp => {
+        const grant=modelGrant(client.userId);
+        const hasImage=Array.isArray(appPayload.input)&&appPayload.input.some(v=>isRecord(v)&&v.type==="image");
+        await validateTurnModel(appPayload,params=>bridge.request("model/list",params,()=>{check();checkWorker();}),hasImage,!!modelBroker);
+        const prompt=Array.isArray(appPayload.input)?appPayload.input.flatMap(v=>isRecord(v)&&typeof v.text==="string"?[v.text]:[]).join(""):"";
+        await promptHooks(client,tid,prompt,()=>{check();checkWorker();},collaborationMode(appPayload.collaborationMode)==="plan");
+        const preferences=memory.prepare(client,memoryScope(client,tid));
+        const withMemory=preferences.input.length&&Array.isArray(appPayload.input)?{...appPayload,input:[...appPayload.input,...preferences.input]}:appPayload;
+        result = await bridge.request("turn/start", withMemory, () => { check(); checkWorker(); preferences.check(); }, stamp => {
+          grant.check();
           childAgents.dispatched(tid, messageId, stamp.workerEpoch, typeof appPayload.model === "string" ? appPayload.model : undefined);
           markThreadSubmitted(tid);
         }, false);
@@ -2031,6 +2265,10 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     if (["conversation.read","conversation.resume"].includes(message.operation)) await outputs.collect(String(message.payload?.threadId),result);
     let visibleResult = ["conversation.create", "conversation.resume", "conversation.read", "conversation.list"].includes(message.operation)
       ? sanitizeThreadMetadata(result) : result;
+    if(catalogGrant){
+      catalogGrant.check();
+      if(catalogGrant.revision&&isRecord(visibleResult))visibleResult={...visibleResult,platformCatalogRevision:catalogGrant.revision};
+    }
     if (message.operation === "session.initialize" && isRecord(visibleResult)) {
       if(typeof visibleResult.userAgent === "string" && visibleResult.userAgent.includes(DEVICE_APPROVAL_MARKER)) deviceApprovalUsers.add(client.userId); else deviceApprovalUsers.delete(client.userId);
       if(auth && deviceApprovalUsers.has(client.userId)) scheduleSessions.add(client); else scheduleSessions.delete(client);
@@ -2040,7 +2278,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       const imageGeneration=typeof visibleResult.userAgent==='string'&&visibleResult.userAgent.includes(IMAGE_GENERATION_MARKER)&&Boolean(isolation)&&modelBroker?.imageGenerationAvailable(client.userId)===true;
       if(imageGeneration)imageUsers.add(client.userId);else imageUsers.delete(client.userId);
       skills.setImageGeneration(client.userId,imageGeneration);
-      visibleResult = {...visibleResult, platformCapabilities:{deviceApproval:deviceApprovalUsers.has(client.userId),planMode:taskControlUsers.has(client.userId),goals:taskControlUsers.has(client.userId),conversationRead:conversationReadUsers.has(client.userId),skills:skillUsers.has(client.userId),projects:true,remoteWorkspace:true,imageGeneration,catalog:capabilitiesFor(client),plugins:false,subagents:!!auth&&deviceApprovalUsers.has(client.userId),policy:REMOTE_WORKSPACE_POLICY}};
+      visibleResult = {...visibleResult, platformCapabilities:{deviceApproval:deviceApprovalUsers.has(client.userId),planMode:taskControlUsers.has(client.userId),goals:taskControlUsers.has(client.userId),conversationRead:conversationReadUsers.has(client.userId),skills:skillUsers.has(client.userId),projects:true,remoteWorkspace:true,imageGeneration,catalog:capabilitiesFor(client),plugins:capabilitiesFor(client).capabilities.some(f=>f.id==="extensions"&&f.state==="ready"),subagents:!!auth&&deviceApprovalUsers.has(client.userId),policy:REMOTE_WORKSPACE_POLICY}};
     }
     if (message.operation === "conversation.create") {
       const createdId = threadIdFromResult(result);
@@ -2087,6 +2325,9 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       const deletedId = typeof message.payload?.threadId === "string" ? message.payload.threadId : undefined;
       if (deletedId) {
         childAgents.detach(deletedId, client.userId);
+        historyActions.revokeSource(deletedId);
+        hookQueue.forget(deletedId);
+        memory.forget(client.userId,deletedId);
         stateCatalog.forget(deletedId);
         threadPages.invalidate(client.userId);
         persistState();
@@ -2102,6 +2343,10 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       ...(operationFailed && operationErrorCode ? { errorCode: operationErrorCode } : {}),
     });
     send(client.socket, { type: "response", requestId: message.requestId, ok: true, data: visibleResult });
+    if (message.operation === "session.initialize") {
+      client.initialized = true;
+      questions.recover(client.deviceId);
+    }
   } catch (error) {
     audit(message.operation, "failed", { userId: client.userId, deviceId: client.deviceId, requestId: message.requestId, errorCode: "REQUEST_FAILED" });
     send(client.socket, { type: "response", requestId: message.requestId, ok: false, error: explainRuntimeError(error instanceof Error ? error.message : String(error)) });
@@ -2139,15 +2384,30 @@ function submissionsFor(threadId: string): TrackedSubmission[] {
   return summary.attachmentSubmissions as TrackedSubmission[];
 }
 
+function notifyAttachmentState(threadId:string){
+  persistState();
+  const submissions=submissionsFor(threadId).map(publicSubmission);
+  for(const client of clients.values())if(client.userId===threadOwnerById.get(threadId))
+    send(client.socket,{type:"event",eventType:"attachment.state",name:"attachment/state",data:{threadId,submissions},sequence:++sequence});
+}
+
 function reconcileSubmissions(threadId: string, result: unknown): void {
   const owner=threadOwnerById.get(threadId);
   if(!owner)return;
   const matches=matchedSubmissions(threadId,submissionsFor(threadId),result);
   if (isRecord(result) && isRecord(result.thread) && result.thread.id === threadId) childAgents.history(threadId,result.thread.turns);
-  if(!matches.length)return;
   for(const {entry,turnId} of matches){
     entry.turnId=turnId;entry.status="sent";delete entry.error;
   }
+  // A terminal event can beat the native receipt. Resolve the rejection from
+  // precisely the same owned thread and turn on a later history read.
+  if(isRecord(result)&&isRecord(result.thread)&&result.thread.id===threadId&&Array.isArray(result.thread.turns)){
+    let changed=false;
+    for(const turn of result.thread.turns)if(isRecord(turn)&&turn.status==="failed")
+      changed=rejectAttachments(submissionsFor(threadId),turn)||changed;
+    if(changed)notifyAttachmentState(threadId);
+  }
+  if(!matches.length)return;
   // The submission fence must be durable before a later request can take the slot.
   persistState();
   for(const {attempt,turnId,status,entry} of matches){
@@ -2194,7 +2454,10 @@ async function skillAgent(client:ConnectedClient,threadId?:string,check=()=>{}):
 }
 async function prepareSkill(client:ConnectedClient,row:ReturnType<SkillStore['resolve']>,threadId?:string,check=()=>{}) {
   if(row.id===CREATOR_ID&&threadId&&!threadSummaryById.get(threadId)?.skillCreator)throw Error('SKILL_CREATOR_NEW_THREAD_REQUIRED: 旧对话缺少创建技能工具，请在新对话选择「创建技能」继续');
-  const {owner,call}=await skillAgent(client,threadId,check);
+  const {owner,call}=await skillAgent(client,threadId,()=>{
+    check();
+    skills.assertCurrent(client.userId,row.id,row.revision);
+  });
   const cacheId=randomUUID(),scope=skillScope(owner.userId);
   const made=await call('skills/create',{scope,id:cacheId});
   if(typeof made.path!=='string')throw Error('SKILL_AGENT_INVALID');
@@ -2251,8 +2514,19 @@ async function handleSkillRequest(client:ConnectedClient,message:GatewayRequest)
   finally{if(admitted)skillBusy.delete(client.userId);}
 }
 
+function modelGrant(userId:string){
+  const revision=modelBroker?.revision(userId);
+  const check=()=>{
+    const status=modelBroker?.status(userId);
+    if(status&&status.status!=="ready")throw Error(status.code??"MODEL_CREDENTIAL_UNAVAILABLE");
+    if(modelBroker?.revision(userId)!==revision)throw Error("MODEL_CREDENTIAL_CHANGED");
+  };
+  check();
+  return {revision,check};
+}
+
 async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject, steering = false, agentCheck?: () => void): Promise<unknown> {
-  const bridge=workers.forUser(client.userId);
+  const bridge=workers.forUser(client.userId,agentCheck?"background":"interactive");
   const threadId = String(payload.threadId);
   const summary = threadSummaryById.get(threadId)!;
   if(taskControlBusy.has(threadId)) throw Error("TASK_CONTROL_BUSY");
@@ -2279,10 +2553,13 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
   if (steering && (typeof payload.expectedTurnId !== "string" || !payload.expectedTurnId.trim())) throw new Error("缺少当前 Turn ID，请刷新对话后重试");
   if (steering && Object.keys(payload).some(key => !["threadId", "expectedTurnId", "input", "clientMessageId", "attachments", "skills", "deviceKey"].includes(key))) throw new Error("追加要求不能修改模型或运行配置");
   if (existing?.status === "sent") return {turn:{id:existing.turnId}, turnId:existing.turnId, ...(steering ? {started:existing.turnId !== existing.expectedTurnId} : {}), submission:publicSubmission(existing)};
+  const grant=modelGrant(client.userId);
   childAgents.checkTurn(threadId, selectedMode, !!agentCheck);
   agentCheck?.();
   if (existing && existing.status !== "failed") throw new Error("提交结果尚未确认，请先核对历史，勿重复发送");
+  if (steering && summary.userStoppedTurnId === payload.expectedTurnId) throw new Error("SUBMISSION_CANCELLED: 用户已停止目标任务，未追加消息");
   if (entries.some((entry) => ["preparing", "submitting", "unknown"].includes(entry.status))) throw new Error("该 Thread 仍有提交待确认，请先核对历史");
+  if (historyActions.hasPending(threadId) && (steering || agentCheck || !content.trim()))throw Error("HISTORY_FIRST_MESSAGE_REQUIRED: 请明确输入新的要求，或移除待引用的上下文");
   if (refs.length && !agents.get(client.deviceId)?.hello?.agent.capabilities.includes("attachments/v1")) throw new Error("Local Agent 离线或需要升级附件能力");
   const deviceKey = agents.get(client.deviceId)?.hello?.agent.deviceKey;
   if (payload.deviceKey !== undefined && payload.deviceKey !== deviceKey) throw new Error("连接的是另一台同名设备，拒绝发送本机附件");
@@ -2293,6 +2570,7 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
   if (selectedSkills !== undefined) Object.assign(entry, {skills:selectedSkills});
   if (payload.collaborationMode !== undefined) Object.assign(entry, {collaborationMode:payload.collaborationMode});
   const cancelVersion = turnCancelVersions.get(threadId) ?? 0;
+  if(existing)historyActions.releaseFailed(threadId,id);
   if (existing) entries.splice(entries.indexOf(existing),1,entry); else entries.push(entry);
   persistState();
   const progress = (stage: string) => send(client.socket, {type:"event", eventType:"attachment.progress", name:"attachment/progress", data:{threadId, clientMessageId:id, stage}, sequence:++sequence});
@@ -2326,7 +2604,9 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
       const check=()=>{if(entry.status!=="preparing"||client.socket.readyState!==WebSocket.OPEN||(turnCancelVersions.get(threadId)??0)!==cancelVersion)throw Error("CANCELLED: 技能准备已取消");};
       for(const row of selected){check();progress(`正在准备技能 ${row.name}`);const loaded=await prepareSkill(client,row,threadId,check);skillTurn.loads.set(row.name,Promise.resolve(loaded));const {instructions:_body,...resources}=loaded;skillInput.push({type:"skill",name:row.name,path:skills.nativePath(skillDirectory(client.userId),row)},{type:"text",text:`Selected skill resources: ${JSON.stringify(resources)}`});}
     } else if(Array.isArray(selectedSkills)&&selectedSkills.length) throw Error("SKILL_RUNTIME_UPGRADE_REQUIRED");
-    let checkWorker:(()=>void)|undefined;
+    // Derived tasks receive their assigned context only. Preferences are for direct user turns.
+    const preferences=agentCheck?{input:[],check:()=>{}}:memory.prepare(client,memoryScope(client,threadId));
+    let checkWorker:(()=>void)|undefined,checkHistory:(()=>void)|undefined;
     const checkSubmission = () => {
       deadline.check();
       childAgents.checkTurn(threadId, selectedMode, !!agentCheck);
@@ -2334,8 +2614,19 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
       if(entry.status==="failed"||!submissionsFor(threadId).includes(entry)||(turnCancelVersions.get(threadId)??0)!==cancelVersion||client.socket.readyState!==WebSocket.OPEN||agents.get(client.deviceId)?.hello?.agent.deviceKey!==deviceKey)
         throw new Error("SUBMISSION_CANCELLED: 当前任务已停止或连接变化，消息未发送");
       checkWorker?.();
+      checkHistory?.();
+      preferences.check();
+      for(const name of skillTurn.loads.keys()){
+        const selected=skillTurn.catalog.get(name);
+        if(selected)skills.assertCurrent(client.userId,selected.id,selected.revision);
+      }
     };
     checkWorker=await prepareThreadForDispatch(client,threadId,checkSubmission);
+    if(!steering)await validateTurnModel(payload,params=>bridge.request("model/list",params,checkSubmission),prepared.input.some(v=>v.type==="image"),!!modelBroker);
+    grant.check();
+    const history=await historyActions.prepare(client,threadId,checkSubmission);
+    checkHistory=history.check;
+    await promptHooks(client,threadId,content,checkSubmission,selectedMode==="plan");
     checkSubmission();
     if (selectedMode==="plan")await pauseThreadGoal(client.userId,threadId);
     checkSubmission();
@@ -2345,25 +2636,33 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
     if (!agentCheck) deadline.arm(false);
     // Platform fields are consumed here. Client paths never become localImage.path.
     const { attachments: _attachments, clientMessageId: _id, deviceKey: _deviceKey, skills:_skills, permissionMode:_permissionMode, ...upstream } = payload;
-    const input = [...payload.input, ...skillInput, submissionMarker(id), ...prepared.input];
+    const input = [...payload.input,...history.input,...preferences.input, ...skillInput, submissionMarker(id), ...prepared.input];
     const dispatch=(method:string,params:JsonObject):Promise<unknown>=>{
-      checkSubmission();
       if(method==="thread/read"){
-        // steerOrStart only reads after the native side explicitly rejected the steer.
-        // Any fallback is a new dispatch, with its own reservation and acknowledgement.
+        // A native rejection is definitive even when a guard now refuses the
+        // read. Keep the original attempt until history can prove acceptance.
         dispatched=false;
-        entry.status="preparing";
-        delete entry.internalSubmission!.attempt;
-        persistState();
+        checkSubmission();
         if (!agentCheck) deadline.arm(false);
-        return bridge.request(method,params,checkSubmission);
+        return bridge.request(method,params,checkSubmission).then(result=>{
+          reconcileSubmissions(threadId,result);
+          if(entry.status==="submitting"){
+            entry.status="preparing";
+            delete entry.internalSubmission!.attempt;
+            persistState();
+          }
+          return result;
+        });
       }
+      checkSubmission();
       if(method!=="turn/start"&&method!=="turn/steer")throw Error("SUBMISSION_METHOD_INVALID");
       const beforeDispatch=(stamp:DispatchStamp)=>{
         checkSubmission();
+        grant.check();
         const current=threadSummaryById.get(threadId)!;
         const previous=entry.expectedTurnId??entries.findLast(other=>other.status==="sent"&&other.turnId)?.turnId;
         recordDispatch(entry,stamp,method,params.input as unknown[],previous);
+        history.claim(id);
         if(method==="turn/start"){
           const settings = isRecord(payload.collaborationMode) && isRecord(payload.collaborationMode.settings) ? payload.collaborationMode.settings : {};
           const model = settings.model ?? payload.model;
@@ -2380,7 +2679,9 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
       return bridge.request(method,params,checkSubmission,beforeDispatch);
     };
     const upstreamTask = steering
-      ? steerOrStart(dispatch, {threadId, expectedTurnId:payload.expectedTurnId as string, input}, () => (turnCancelVersions.get(threadId) ?? 0) !== cancelVersion)
+      ? steerOrStart(dispatch, {threadId, expectedTurnId:payload.expectedTurnId as string, input},
+          () => entry.status==="unknown" || entry.status==="failed" || (turnCancelVersions.get(threadId) ?? 0) !== cancelVersion,
+          () => entry.status==="sent" && entry.turnId===entry.expectedTurnId)
         .then(result => ({turn:{id:result.turnId}, turnId:result.turnId, started:result.started}))
       : dispatch("turn/start", {...upstream, input:[...input, {type:"text",text:`Platform file output support: native image generation is ${imageUsers.has(client.userId)?'available through image_gen.imagegen; only inline conversation references are accepted':'unavailable for this runtime/account'}; existing saved artifacts remain supported. Verify real client paths with device_list_outputs before claiming save success. If that tool is absent in this older thread, call device_exec with program='codexia.files' and args=['list_outputs','{}']. The same broker operation supports paths, write_text, publish and copy with a JSON parameters string. Never use a native image-generation savedPath (central path) as a client path.`}]});
     const task = upstreamTask.then((result) => {
@@ -2524,10 +2825,14 @@ function sendAgentRequest(
       if(Date.now()-started<timeout)return;
       clearInterval(timer);
       pendingAgentRequests.delete(requestId);
+      if (!options.updateProbe && agents.get(deviceId) === session && session.hello?.agent.capabilities.includes("activity/v1")) {
+        session.activityAt = undefined;
+        unresolvedAgentActivity.add(deviceId);
+      }
       if(options.cancelOnTimeout!==false)cancelAgentRequest(deviceId, requestId, options.taskId, "broker_timeout");
       resolve({ ok: false, error: "Local Agent response timed out; execution result is unknown, reconcile before retrying", errorCode: "RESULT_UNKNOWN", retryable: false });
     }, Math.min(timeout,2_147_483_647));
-    pendingAgentRequests.set(requestId, { resolve, timer, deviceId, socket, lastEventSequence: 0, onEvent: options.onEvent });
+    pendingAgentRequests.set(requestId, { resolve, timer, deviceId, socket, lastEventSequence: 0, onEvent: options.onEvent, updateProbe: options.updateProbe });
     send(socket, envelope as unknown as JsonObject);
   });
 }
@@ -2538,12 +2843,50 @@ function cancelAgentRequest(deviceId: string, requestId: string, taskId: string 
   send(session.socket, createEnvelope("job.cancel", { reason }, { requestId, ...(taskId ? { taskId } : {}) }) as unknown as JsonObject);
 }
 
+function commandReceipt(value:unknown, sessionId?:string):value is {sessionId:string;running:boolean} {
+  return isRecord(value) && typeof value.sessionId === "string" && !!value.sessionId
+    && (sessionId === undefined || value.sessionId === sessionId)
+    && (value.running === true || (value.running === false && isRecord(value.completion) && typeof value.completion.ok === "boolean"));
+}
+
+function reportedActivity(device:string):UpdateBusyReason|undefined {
+  const session = agents.get(device);
+  if (!session?.ready || session.socket.readyState !== WebSocket.OPEN) {
+    return unresolvedAgentActivity.has(device) ? "agent-unavailable" : undefined;
+  }
+  if (session.hello?.agent.capabilities.includes("activity/v1") &&
+      (!session.activityAt || Date.now() - session.activityAt > 25_000)) return "command-state-unknown";
+  if (session.operationBusy) return "device-operation";
+  if (unresolvedAgentActivity.has(device)) return "command-state-unknown";
+}
+
 function clientUpdateBusyReason(device: string): UpdateBusyReason | undefined {
   if(schedules.busy(device))return "active-turn";
   if(childAgents.hasPending(device))return "active-turn";
   if(workers.hasActiveThreads(id=>threadSummaryById.get(id)?.deviceId===device))return "active-turn";
-  if((deviceGatewayCalls.get(device)??0)>0||[...pendingAgentRequests.values()].some(p=>p.deviceId===device))return "device-operation";
+  // Device-wide status probes are shared with reconcileUpdateSessions below.
+  // Other requests, including user-initiated commands, still block admission.
+  if((deviceGatewayCalls.get(device)??0)>0||[...pendingAgentRequests.values()].some(p=>p.deviceId===device && !p.updateProbe))return "device-operation";
+  // Let the command-specific probe supply its more precise reason first.
+  if (![...activeDeviceTools.values()].some(tool=>tool.deviceId===device)) return reportedActivity(device);
 }
+
+function checkDetachedCommands(session:AgentSession) {
+  const device = session.deviceId;
+  if (!session.ready || nativeService?.updateBlocked || clientUpdates.locked(device)
+      || reportedActivity(device) || Date.now() - (session.lastSessionProbeAt ?? 0) < 4_000
+      || ![...activeDeviceTools.values()].some(tool=>tool.deviceId===device && tool.sessionId)) return;
+  session.lastSessionProbeAt = Date.now();
+  // An idle hint triggers a read-only reconciliation, never a cancellation
+  // or an assumption that a session finished. Unconfirmed records stay busy.
+  void reconcileUpdateSessions(device).catch(()=>{});
+}
+// Old Agents do not report changes immediately. Central stop/idle is a
+// synchronous decision, so keep its evidence fresh outside the stop handler.
+if (nativeService) setInterval(() => {
+  if (!activeDeviceTools.size || nativeService.isStopping) return;
+  for (const session of agents.values()) checkDetachedCommands(session);
+}, 5_000).unref();
 
 function reconcileUpdateSessions(device: string, threadId?: string): Promise<UpdateBusyReason | undefined> {
   const checkKey = JSON.stringify([device, threadId]);
@@ -2558,11 +2901,11 @@ function reconcileUpdateSessions(device: string, threadId?: string): Promise<Upd
       if(!agent?.ready||agent.socket.readyState!==WebSocket.OPEN)return "agent-unavailable";
       // This is only a status poll. In particular, a timeout must not cancel
       // the command whose session is being inspected for an installation.
-      const result=await sendAgentRequest(device,"exec",{sessionId:tool.sessionId,program:"",args:[],yieldMs:0,offset:0},{binding:tool.binding,threadId:tool.threadId,taskId:tool.turnId,timeoutMs:Math.max(1,deadline-Date.now()),cancelOnTimeout:false});
+      const result=await sendAgentRequest(device,"exec",{sessionId:tool.sessionId,program:"",args:[],yieldMs:0,offset:0},{binding:tool.binding,threadId:tool.threadId,taskId:tool.turnId,timeoutMs:Math.max(1,deadline-Date.now()),cancelOnTimeout:false,updateProbe:!threadId});
       if(activeDeviceTools.get(tool.agentRequestId)!==tool)continue;
       if(agents.get(device)!==agent)return "command-state-unknown";
       const value=result.result;
-      const ended=result.ok&&isRecord(value)&&value.sessionId===tool.sessionId&&value.running===false&&isRecord(value.completion)&&typeof value.completion.ok==="boolean";
+      const ended=result.ok&&commandReceipt(value,tool.sessionId)&&!value.running;
       // Local Agent closes all sessions before reconnecting. Only its explicit
       // NOT_FOUND response on a replacement connection confirms an old session
       // is gone; disconnect/timeout/cancel acknowledgement alone proves nothing.
@@ -2578,14 +2921,7 @@ function reconcileUpdateSessions(device: string, threadId?: string): Promise<Upd
 
 function cancelDeviceTools(threadId: string, turnId?: string): void {
   deviceReviewTickets.cancel(p => p.threadId === threadId && (!turnId || !p.turnId || p.turnId === turnId), "DEVICE_REVIEW_CANCELLED");
-  for (const [requestId, pending] of pendingServerRequests) {
-    if (!isRecord(pending.data) || pending.data.threadId !== threadId || turnId && pending.data.turnId && pending.data.turnId !== turnId) continue;
-    pendingServerRequests.delete(requestId);
-    clearTimeout(pending.timer);
-    pending.bridge.respond(pending.upstreamId, {decision:"reject",reason:"thread_stopped"});
-    const client = clients.get(pending.clientId);
-    if (client) send(client.socket, {type:"approval.resolved",requestId,status:"failed",sequence:++sequence});
-  }
+  questions.retire(p => p.data.threadId === threadId && (!turnId || !p.data.turnId || p.data.turnId === turnId), "thread_stopped");
   for (const pending of pendingDeviceApprovals.values()) if (pending.threadId === threadId && (!turnId || !pending.turnId || pending.turnId === turnId)) pending.finish("CANCELLED: stopped before patch approval");
   for (const tool of activeDeviceTools.values()) {
     if (tool.threadId !== threadId || (turnId && tool.turnId && tool.turnId !== turnId)) continue;
@@ -2595,6 +2931,11 @@ function cancelDeviceTools(threadId: string, turnId?: string): void {
 
 function approveDevicePatch(client: ConnectedClient, threadId: string, turnId: string | undefined, binding: RemoteWorkspaceBinding, params: JsonObject, method = "device/fileChange/requestApproval"): Promise<void> {
   const requestId = `device-approval:${randomUUID()}`;
+  const agent = agents.get(binding.deviceId);
+  if (!agent?.ready || agent.socket.readyState !== WebSocket.OPEN || agent.hello?.agent.deviceKey !== binding.deviceKey
+      || client.socket.readyState !== WebSocket.OPEN || client.deviceId !== binding.deviceId) {
+    return Promise.reject(Error("APPROVAL_DENIED: original device unavailable"));
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => finish("APPROVAL_DENIED: patch approval timed out"), 120_000);
     const finish = (error?: string) => {
@@ -2604,9 +2945,29 @@ function approveDevicePatch(client: ConnectedClient, threadId: string, turnId: s
       audit("device.patch.approval", error?"failed":"resolved", {userId:client.userId,deviceId:client.deviceId,requestId});
       if (error) reject(new Error(error)); else resolve();
     };
-    pendingDeviceApprovals.set(requestId, {clientId:client.id,threadId,turnId,finish,method:typeof params.operation==="string"?params.operation:method,expiresAt:Date.now()+120_000});
+    pendingDeviceApprovals.set(requestId, {clientId:client.id,agent,threadId,turnId,finish,method:typeof params.operation==="string"?params.operation:method,expiresAt:Date.now()+120_000});
     send(client.socket, {type:"approval.request",requestId,kind:"approval",method,data:{...params,threadId,turnId,deviceId:binding.deviceId,workspaceRoot:binding.workspaceRoot,patch:params.patch,expectedVersions:params.expectedVersions,expectedPaths:params.expectedPaths,scope:"this invocation only; client rechecks versions after approval"},sequence:++sequence});
   });
+}
+
+function endAgentSession(session: AgentSession): void {
+  const id = session.deviceId;
+  if (agents.get(id) !== session) return;
+  if (session.hello?.agent.capabilities.includes("activity/v1")
+      && (session.operationBusy || [...pendingAgentRequests.values()].some(p=>p.socket===session.socket))) {
+    unresolvedAgentActivity.add(id);
+  }
+  rejectAgentRequestsForDevice(id, "Local Agent connection closed; execution result unknown", "AGENT_DISCONNECTED");
+  agents.delete(id);
+  // Device action approvals belong to the original Agent socket. Never replay an
+  // operation even if the same installation reconnects with valid credentials.
+  deviceReviewTickets.cancel(p => threadSummaryById.get(p.threadId)?.deviceId === id, "DEVICE_REVIEW_DISCONNECTED");
+  for (const pending of pendingDeviceApprovals.values()) if (pending.agent === session) pending.finish("APPROVAL_DENIED: device disconnected");
+  questions.suspend(p => p.scope?.deviceId === id || clients.get(p.clientId ?? "")?.deviceId === id);
+  pauseDeviceGoals(id);
+  scanScheduledWork();
+  audit("device.disconnect", "disconnected", { deviceId: id });
+  broadcastDeviceStatus(id);
 }
 
 function handleAgentConnection(socket: WebSocket, request: IncomingMessage, principal?:Principal): void {
@@ -2617,20 +2978,12 @@ function handleAgentConnection(socket: WebSocket, request: IncomingMessage, prin
     socket.close(1013, "device already connected");
     return;
   }
+  if (previous) endAgentSession(previous);
   const session: AgentSession = { epoch:randomUUID(), socket, deviceId: requestedDeviceId, ready: false,principal };
   agents.set(requestedDeviceId, session);
   audit("device.connect", "connected", { deviceId: requestedDeviceId });
   socket.on("message", (data) => handleAgentMessage(socket, data, requestedDeviceId, session));
-  socket.on("close", () => {
-    if (agents.get(requestedDeviceId)?.socket === socket) {
-      rejectAgentRequestsForDevice(requestedDeviceId, "Local Agent connection closed; execution result unknown", "AGENT_DISCONNECTED");
-      agents.delete(requestedDeviceId);
-      pauseDeviceGoals(requestedDeviceId);
-      scanScheduledWork();
-      audit("device.disconnect", "disconnected", { deviceId: requestedDeviceId });
-      broadcastDeviceStatus(requestedDeviceId);
-    }
-  });
+  socket.on("close", () => endAgentSession(session));
   socket.on("error", () => undefined);
 }
 
@@ -2675,16 +3028,30 @@ function handleAgentMessage(socket: WebSocket, data: WebSocket.RawData, requeste
     send(socket, createEnvelope("agent.hello_ack", {
       accepted: true,
       server: "central-test-gateway",
-      capabilities: ["agent.request", "agent.response", "agent.event", "job.cancel", "agent.heartbeat", ...(agent.capabilities.includes("catalog/v1")?["catalog/v1"]:[])],
+      capabilities: ["agent.request", "agent.response", "agent.event", "job.cancel", "agent.heartbeat", ...(agent.capabilities.includes("catalog/v1")?["catalog/v1"]:[]), ...(agent.capabilities.includes("activity/v1")?["activity/v1"]:[])],
       heartbeatIntervalMs: 10_000,
     }) as unknown as JsonObject);
     audit("device.hello", "succeeded", { deviceId: requestedDeviceId });
     broadcastDeviceStatus(requestedDeviceId);
+    questions.recover(requestedDeviceId);
     return;
   }
   if (envelope.type === "agent.heartbeat") {
     if (!session.ready) return;
     session.lastHeartbeatAt = new Date().toISOString();
+    const { state, activity } = envelope.payload;
+    const modern = session.hello?.agent.capabilities.includes("activity/v1");
+    if (modern && !((state === "idle" && activity === "idle")
+        || (state === "busy" && ["operation","workbench","transfer"].includes(String(activity))))) {
+      session.activityAt = undefined;
+    } else {
+      session.operationBusy = state === "busy";
+      session.activityAt = Date.now();
+      if (modern && !session.operationBusy) {
+        unresolvedAgentActivity.delete(requestedDeviceId);
+        checkDetachedCommands(session);
+      }
+    }
     broadcastDeviceStatus(requestedDeviceId);
     return;
   }
@@ -2761,7 +3128,7 @@ function sanitizeThreadMetadata(value: unknown): unknown {
   if(value.type==="imageGeneration") return {type:"imageGeneration",id:value.id,status:value.status,failure:value.failure};
   const sanitized: JsonObject = {};
   for (const [key, nested] of Object.entries(value)) {
-    if (["cwd", "workingDirectory", "workspaceRoot", "workspacePath", "clientProject", "environments", "runtimeWorkspaceRoots", "internalSubmission"].includes(key)) continue;
+    if (["cwd", "workingDirectory", "workspaceRoot", "workspacePath", "clientProject", "environments", "runtimeWorkspaceRoots", "internalSubmission", "internalReadSpans", "userStoppedTurnId", "historyLinks", "historyAccessRevision"].includes(key)) continue;
     if (["url", "image_url", "imageUrl"].includes(key) && typeof nested === "string" && nested.startsWith("data:image/")) continue;
     sanitized[key] = ["message", "error"].includes(key) && typeof nested === "string" ? explainRuntimeError(nested) : sanitizeThreadMetadata(nested);
   }
@@ -2829,7 +3196,7 @@ function isRecord(value: unknown): value is JsonObject {
 
 httpServer.listen(listenPort, listenHost, () => {
   console.log(`Central test gateway listening on ${auth?"wss":"ws"}://${listenHost}:${listenPort}/ws (App Server via stdio; platformAuth=${Boolean(auth)})`);
-  if(nativeService&&!nativeService.isStopping)void nativeService.emit('ready').then(()=>nativeService.startMetrics(()=>collectServiceMetrics(agents.values(),workers.snapshot()))).catch(()=>nativeService.stop());
+  if(nativeService&&!nativeService.isStopping)void nativeService.emit('ready').then(()=>nativeService.startMetrics(()=>collectServiceMetrics(agents.values(),workers.snapshot()),gatewayWorkload)).catch(()=>nativeService.stop());
 });
 
 let shutdownPromise:Promise<void>|undefined;
@@ -2859,19 +3226,38 @@ async function shutdown():Promise<void>{
 }
 for(const signal of ["SIGINT","SIGTERM"] as const)process.on(signal,()=>{shutdownPromise??=shutdown();});
 nativeService?.bindStop(()=>{shutdownPromise??=shutdown();});
-nativeService?.bindIdleStop(()=>deviceGatewayCalls.size===0&&pendingAgentRequests.size===0&&pendingServerRequests.size===0&&!childAgents.hasPending()&&!schedules.busy()&&workers.quiesceIfIdle());
+function gatewayWorkload(){
+  const updated=[...agents.values()].filter(a=>a.ready&&a.socket.readyState===WebSocket.OPEN&&!!a.report);
+  const unavailableActions=updated.reduce((n,a)=>n+a.report!.features.reduce((m,f)=>m+Object.keys(f.unavailable??{}).length,0),0);
+  const inFlightIds=new Set([...pendingAgentRequests.keys(),...activeDeviceTools.keys()]);
+  const activeDevices=new Set([...pendingAgentRequests.values(),...activeDeviceTools.values()].map(op=>op.deviceId));
+  const observed=new Set([...agents.keys(),...unresolvedAgentActivity]);
+  const detached=[...observed].filter(id=>!activeDevices.has(id)&&reportedActivity(id)).length;
+  return {...workers.workload(),updatedAgents:updated.length,unavailableActions,storageHealthy:stateStorageHealthy&&!auditFailed,
+    waitingApprovals:pendingServerRequests.size+pendingDeviceApprovals.size+deviceReviewTickets.size,
+    deviceOperations:inFlightIds.size+detached};
+}
+nativeService?.bindIdleStop(()=>{
+  const activity=gatewayWorkload();
+  return activity.storageHealthy && !activity.waitingApprovals && !activity.deviceOperations &&
+    !deviceGatewayCalls.size && !workbenchRequests.size && !taskControlBusy.size &&
+    !skillBusy.size && !recheckingSubmissions.size && !childAgents.hasPending() &&
+    !schedules.busy() && !hookQueue.busy && workers.quiesceIfIdle();
+});
 nativeService?.bindVerification(async()=>{
   const user=auth?.serviceUsers().find(user=>!user.disabled);
   if(!user||!modelBroker||!nativeService)throw Error('UPDATE_MODEL_UNAVAILABLE');
   const expected=await modelBroker.verifyCatalog(user.id,nativeService.runtimeVersion);
   const bridge=workers.forUser(user.id);
   const available=new Set<string>();let cursor:string|undefined;
-  for(let page=0;page<6;page++){
+  const seenCursors=new Set<string>();
+  for(;;){
     const catalog=await bridge.request('model/list',{limit:100,includeHidden:false,...(cursor?{cursor}:{})}) as {data?:Array<{id:string}>;nextCursor?:string|null};
     if(!Array.isArray(catalog.data)||!catalog.data.length)throw Error('UPDATE_MODEL_LIST_INVALID');
     for(const model of catalog.data)available.add(model.id);
     if(!catalog.nextCursor){cursor=undefined;break;}
-    if(catalog.nextCursor===cursor)throw Error('UPDATE_MODEL_LIST_INVALID');
+    if(typeof catalog.nextCursor!=="string"||seenCursors.has(catalog.nextCursor))throw Error('UPDATE_MODEL_LIST_INVALID');
+    seenCursors.add(catalog.nextCursor);
     cursor=catalog.nextCursor;
   }
   if(cursor||!expected.length||expected.some(id=>!available.has(id)))throw Error('UPDATE_MODEL_LIST_STALE');

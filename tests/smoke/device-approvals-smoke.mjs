@@ -16,4 +16,10 @@ assert.throws(()=>tickets.complete(identity,first.token,{id:2,outcome:'approved'
 const cancelled=tickets.prepare(identity);const rejected=assert.rejects(cancelled.completion,/DISCONNECTED/);
 tickets.cancel(p=>p.clientId==='a','DISCONNECTED');await rejected;
 const timeout=tickets.prepare(identity,10);await assert.rejects(timeout.completion,/TIMEOUT/);
+// A callback may be queued behind an incoming message. The absolute deadline
+// must still win if complete() runs before setTimeout's callback.
+const expired=tickets.prepare(identity,0);
+const expiration=assert.rejects(expired.completion,/TIMEOUT/);
+assert.throws(()=>tickets.complete(identity,expired.token,{id:3,outcome:'approved',reason:''}),/STALE/);
+await expiration;
 console.log('PASS permission policy, concrete read allowlist, invocation identity, single use, cancellation and timeout');

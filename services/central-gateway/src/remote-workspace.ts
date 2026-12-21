@@ -5,6 +5,13 @@ export const REMOTE_WORKSPACE_POLICY = "remote-workspace/v1";
 export function explainRuntimeError(message: string): string {
   const modelCode=/\b(MODEL_[A-Z_0-9]+)\b/.exec(message)?.[1];
   if(modelCode){
+    if(/^MODEL_(?:SELECTION_|EFFORT_|TIER_|IMAGE_UNSUPPORTED|CATALOG_INVALID|PROVIDER_OVERRIDE_DENIED)/.test(modelCode)){
+      const reason=modelCode==="MODEL_IMAGE_UNSUPPORTED"?"当前模型不接受图片输入":
+        modelCode==="MODEL_EFFORT_UNSUPPORTED"?"当前模型不支持所选推理强度":
+        modelCode==="MODEL_TIER_UNSUPPORTED"?"当前模型不支持所选速度":
+        modelCode==="MODEL_SELECTION_CONFLICT"?"模型或推理强度存在冲突":"所选模型或当前目录不可用";
+      return `${modelCode}: ${reason}，请刷新模型目录并重新选择。`;
+    }
     if(/^MODEL_PROXY_/.test(modelCode))return `${modelCode}: 中央网络配置暂不可用，本次模型请求尚未发送。中央会自动重新检查代理；网络恢复后可重新发送，无需重启客户端。`;
     const transport=/^MODEL_PROVIDER_(?:REQUEST|STREAM|CATALOG)_TRANSPORT_FAILED(?:_(DNS|TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|UNREACHABLE|TLS|CANCELLED|MIXED|UNKNOWN))?$/.exec(modelCode);
     if(transport?.[1]==='CANCELLED'||modelCode==='MODEL_REQUEST_CANCELLED')return `${modelCode}: 模型请求已取消；当前任务不会自动重发。`;
