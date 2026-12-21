@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 platform-security = { path = "../platform-security" }
 portable-pty = "0.9"
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+zeroize = "1"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "json", "multipart"] }
 scraper = "0.24"
 futures-util.workspace = true

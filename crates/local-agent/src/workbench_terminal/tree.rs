@@ -27,8 +27,14 @@ mod platform {
             let process = child
                 .as_raw_handle()
                 .ok_or("TERMINAL_PROCESS_HANDLE_MISSING")?;
-            // SAFETY: the child remains owned by the monitor. The new
-            // non-inheritable handle belongs exclusively to this terminal.
+            Self::bind_handle(process)
+        }
+
+        pub(crate) fn bind_handle(
+            process: std::os::windows::io::RawHandle,
+        ) -> Result<Self, String> {
+            // Both the PTY and extension monitors own their child until this
+            // call returns. The new handle belongs exclusively to that monitor.
             let job = unsafe { CreateJobObjectW(null(), null()) };
             if job.is_null() {
                 return Err("TERMINAL_JOB_CREATE_FAILED".into());

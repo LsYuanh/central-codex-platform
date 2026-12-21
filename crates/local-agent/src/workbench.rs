@@ -35,14 +35,40 @@ pub fn report(revision: u64) -> Value {
         .iter()
         .filter_map(Value::as_str)
     {
-        if !has_git {
+        if !has_git && !matches!(op, "actions" | "action.run" | "action.cancel" | "inspect") {
             blocked.insert(op.to_owned(), json!("GIT_MISSING"));
         } else if !has_gh && (op.starts_with("pr.") || op == "ci") {
             blocked.insert(op.to_owned(), json!("GH_MISSING"));
         }
     }
     git["unavailable"] = json!(blocked);
-    let features = vec![
+    let mut browser = operations(
+        "browser",
+        "status open navigate back forward reload inspect capture annotate click fill scroll fetch search download takeover resume close",
+    );
+    if !crate::workbench_browser::installed() {
+        let unavailable = browser["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|op| !matches!(*op, "status" | "fetch" | "search" | "download"))
+            .map(|op| (op.to_owned(), json!("BROWSER_MISSING")))
+            .collect::<serde_json::Map<_, _>>();
+        browser["unavailable"] = Value::Object(unavailable);
+    }
+    let events = crate::workbench_extensions::events();
+    let mut features = vec![
+        operations(
+            "extensions",
+            "list preview install enable disable remove rollback discover call skill.read",
+        ),
+        browser,
+        #[cfg(windows)]
+        operations(
+            "computer",
+            "start status heartbeat pause stop observe screenshot invoke toggle select setValue",
+        ),
         git,
         operations("files", "inspect read open reveal"),
         operations(
@@ -51,14 +77,28 @@ pub fn report(revision: u64) -> Value {
         ),
         operations("receipt", "status"),
     ];
+    // Hook subscriptions are event metadata, never an invokable model or UI tool.
+    if !events.is_empty() {
+        let actions = events
+            .iter()
+            .map(|name| format!("on.{name}"))
+            .collect::<Vec<_>>();
+        features.push(json!({"id":"hooks","version":1,"operations":actions}));
+    }
     json!({"revision":revision,"features":features})
 }
 
 pub fn close_all() {
+    crate::local_voice::close_all();
+    crate::workbench_computer::close_all();
+    crate::workbench_browser::close_all();
     workbench_terminal::close_all();
 }
 pub fn active() -> bool {
-    workbench_terminal::active_count() > 0
+    crate::local_voice::active_count() > 0
+        || crate::workbench_computer::active_count() > 0
+        || crate::workbench_browser::active_count() > 0
+        || workbench_terminal::active_count() > 0
 }
 
 pub(super) fn home() -> Result<PathBuf> {
@@ -182,8 +222,11 @@ impl Receipt {
 fn mutates(family: &str, action: &str) -> bool {
     // A terminal session rejects repeated input by its own monotonic sequence.
     match family {
+        "extensions" => !matches!(action, "list" | "preview" | "skill.read"),
         "files" => matches!(action, "open" | "reveal"),
         "terminal" => matches!(action, "open" | "export" | "terminate" | "forget"),
+        "computer" => !matches!(action, "status" | "heartbeat" | "observe"),
+        "browser" => !matches!(action, "status" | "inspect"),
         "git" => !matches!(
             action,
             "inspect"
@@ -223,7 +266,10 @@ pub async fn call(
     if family == "receipt" && action == "status" {
         return Receipt::status(&home()?, owner, id(&params["operationId"])?);
     }
-    if !matches!(family, "files" | "terminal" | "git") {
+    if !matches!(
+        family,
+        "files" | "terminal" | "git" | "browser" | "computer" | "extensions"
+    ) {
         return Err("WORKBENCH_UNSUPPORTED".into());
     }
     let receipt = if mutates(family, action) {
@@ -232,6 +278,11 @@ pub async fn call(
         None
     };
     let result = match family {
+        "extensions" => {
+            crate::workbench_extensions::call(root, owner, action, params, cancel).await
+        }
+        "computer" => crate::workbench_computer::call(root, owner, action, params, cancel).await,
+        "browser" => crate::workbench_browser::call(root, owner, action, params, cancel).await,
         "git" => crate::workbench_git::call(root, owner, action, params, cancel).await,
         "files" => workbench_files::call(root, action, params, cancel).await,
         "terminal" => workbench_terminal::call(root, owner, action, params, cancel).await,

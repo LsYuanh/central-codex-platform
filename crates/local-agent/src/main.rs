@@ -26,6 +26,7 @@ use tokio_tungstenite::{client_async_tls_with_config, tungstenite::Message};
 mod attachments;
 mod command_output;
 mod documents;
+mod local_voice;
 mod outputs;
 mod process;
 mod process_sessions;
@@ -34,6 +35,9 @@ mod skills;
 #[cfg(windows)]
 mod windows_job;
 mod workbench;
+mod workbench_browser;
+mod workbench_computer;
+mod workbench_extensions;
 mod workbench_files;
 mod workbench_git;
 mod workbench_terminal;
@@ -313,6 +317,8 @@ async fn run_connection(
     let cancellations = Arc::new(Mutex::new(HashMap::<String, watch::Sender<bool>>::new()));
     let sessions = Arc::new(process_sessions::Sessions::default());
     let mut tasks = JoinSet::new();
+    let mut catalog_changes = workbench_extensions::subscribe();
+    let mut negotiated = false;
     let connection_result: AgentResult<()> = loop {
         tokio::select! {
             Ok(reply) = &mut drain => {
@@ -322,6 +328,11 @@ async fn run_connection(
                 }).await.is_ok();
                 if closed { drained = Some(reply); }
                 break Ok(());
+            }
+            Ok(()) = catalog_changes.changed(), if negotiated => {
+                let revision=*catalog_changes.borrow_and_update();
+                let report=workbench::report(revision);
+                if outbound.send(versioned_message("agent.capabilities",report,None,None,None)).is_err() { break Err("AgentRPC writer closed".into()); }
             }
             _ = heartbeat.tick() => {
                 // A removed network can leave TCP half-open. Reconnect with the
@@ -362,7 +373,8 @@ async fn run_connection(
                 if envelope.message_type == "agent.hello_ack" {
                     // Old gateways continue receiving only the original string capabilities.
                     if envelope.payload.as_ref().is_some_and(|p|p["accepted"]==true && p["capabilities"].as_array().is_some_and(|a|a.iter().any(|v|v=="catalog/v1"))) {
-                        let body = workbench::report(1);
+                        negotiated=true;
+                        let body = workbench::report(*catalog_changes.borrow_and_update());
                         let _=outbound.send(versioned_message("agent.capabilities",body,None,None,None));
                     }
                     continue;
@@ -670,6 +682,16 @@ fn start_attachment_stdio(
                         return Ok(json!({"ready":true}));
                     }
                     let _operation = activity.enter()?;
+                    if matches!(method, "connector/credential" | "connector/details") {
+                        return workbench_extensions::local(method, &v["params"]);
+                    }
+                    if method.starts_with("voice/") {
+                        return local_voice::call(method, &v["params"]);
+                    }
+                    if method == "computer/stop" {
+                        workbench_computer::close_all();
+                        return Ok(json!({"stopped":true}));
+                    }
                     files.lock().unwrap().call(method, &v["params"], true)
                 })() {
                     Ok(result) => json!({"id":v["id"],"ok":true,"result":result}),

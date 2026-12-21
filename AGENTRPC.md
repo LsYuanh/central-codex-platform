@@ -2,6 +2,14 @@
 
 # Local AgentRPC
 
+## 设备扩展、浏览器和电脑操作（2026-12-21，开发分支）
+
+- `extensions` 支持 `list preview install enable disable remove rollback discover call skill.read`。安装需要预览返回的来源目录、插件 ID、完整 SHA-256、目录修订和确认。目录变更递增能力报告版本并中止活动连接器请求。MCP 调用先用指定服务和类别重新发现，按条目 ID 和描述摘要核对，失败或结果未知不重试。Agent 只接受已登记的服务，不从工具调用接收 URL、命令、令牌或原始 MCP 报文。
+- `hooks` 中的 `on.UserPromptSubmit` 等名称是订阅信息。仅网关的生命周期分发器能生成内部 `extensions.hook`，用户界面和模型均无通用分发入口。命令返回退出码 2 或拒绝决定表示阻断。已执行动作的后置错误单独报告。
+- `browser` 通过独立浏览器资料和私有管道受控操作网页。网络搜索、抓取、下载、交互与截图按操作审批。接管后联机动作暂停。资料与浏览器进程按用户、设备安装身份、对话和指定名称分隔。
+- Windows `computer` 使用本机窗口选择、短期租约和 UI Automation。前台目标、进程、控件快照、屏幕状态或权限变化会中断操作。网关不能提供任意窗口句柄、伪造本机同意或恢复已撤销的会话。
+- `connector/credential`、`connector/details`、`computer/stop` 及 `voice/*` 仅接受 Tauri 继承的本机管道请求。识别文本由用户决定是否插入草稿。设备上报不含麦克风数据、口令或命令参数。
+
 ## 设备能力报告和工作台调用（2026-12-21，开发分支）
 
 `agent.hello` 仍报告字符串能力。只有双方在 hello 与 hello_ack 中都声明 `catalog/v1` 时，新 Agent 才发送 `agent.capabilities`。每次完整快照含正整数 `revision` 及 `features`。每个条目含 `id`、`version`、`operations` 和按动作列原因码的可选 `unavailable`。连接内只接收严格递增的版本。新连接独立协商。网关按已实现的动作、会话权限、用户和设备能力取交集，未知能力不注入模型。旧协议仍可处理原有方法。

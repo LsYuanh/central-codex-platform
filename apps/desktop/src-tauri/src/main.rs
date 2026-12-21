@@ -32,6 +32,35 @@ struct AttachmentIpc {
 }
 
 #[tauri::command]
+fn reveal_main_window(app: tauri::AppHandle) {
+    tray::show_main_window(&app);
+}
+
+// Local-only IPC. Credentials never pass through a gateway action or a chat turn.
+#[tauri::command]
+async fn workbench_local(
+    state: tauri::State<'_, DesktopRuntime>,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    if !matches!(
+        method.as_str(),
+        "connector/credential"
+            | "connector/details"
+            | "computer/stop"
+            | "voice/status"
+            | "voice/transcribe"
+            | "voice/result"
+            | "voice/cancel"
+    ) {
+        return Err("LOCAL_OPERATION_UNSUPPORTED".into());
+    }
+    let runtime = state.0.read().await;
+    let process = runtime.process.as_ref().ok_or("AGENT_OFFLINE")?;
+    process.ipc.request(&method, params).await
+}
+
+#[tauri::command]
 async fn attachment_request(
     state: tauri::State<'_, DesktopRuntime>,
     method: String,
@@ -335,6 +364,8 @@ fn main() {
             language::set_desktop_language,
             tray::set_tray_new_conversation_enabled,
             window_frame::set_window_caption_color,
+            reveal_main_window,
+            workbench_local,
             attachment_request,
             select_attachment_paths,
             attachment_device_id,

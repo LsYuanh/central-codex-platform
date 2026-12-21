@@ -3367,11 +3367,13 @@ dependencies = [
  "dirs",
  "futures-util",
  "image",
+ "keyring",
  "libc",
  "office_oxide",
  "pdfium-render",
  "platform-security",
  "portable-pty",
+ "regex",
  "reqwest 0.12.28",
  "scraper",
  "serde",
@@ -3384,6 +3386,7 @@ dependencies = [
  "uuid",
  "windows 0.61.3",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
