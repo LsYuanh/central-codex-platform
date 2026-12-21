@@ -2,9 +2,9 @@
 
 维护基线：2026-12-21。这里汇总仓库中最近一次已记录的实现和部署状态，不代表每次打开文档时都重新检查了运行服务。
 
-开发分支的六阶段改动、40 个工作流、20 组验收证据与跨机缺口见[V1.0 实施与验收矩阵](远舟%20V1.0%20实施与验收矩阵.md)。分组复演见[开发指南](开发指南.md)。2026-12-21 仅 Mac 中央已部署 `4aff9e6` 对应运行包，见[部署验收记录](../harness/verification/v1-central-4aff9e6-20261221.json)和[回退说明](发布与回退手册.md)。后续 Windows 与 Mac 原生窗口、一次性日程及隔离回退见[双机验收记录](../harness/verification/v1-two-host-4aff9e6-20261221.json)。客户端发布基线保持不变。
+开发分支的六阶段改动、40 个工作流、20 组验收证据与跨机缺口见[V1.0 实施与验收矩阵](远舟%20V1.0%20实施与验收矩阵.md)。分组复演见[开发指南](开发指南.md)。2026-12-21 Mac 中央先部署 `4aff9e6` 对应运行包，见[部署验收记录](../harness/verification/v1-central-4aff9e6-20261221.json)和[回退说明](发布与回退手册.md)。后续 Windows 与 Mac 原生窗口、一次性日程及隔离回退见[双机验收记录](../harness/verification/v1-two-host-4aff9e6-20261221.json)。同日已切换至断流诊断包 `b66d2e486d24f936`，见[正式链路复验](../harness/verification/v1-central-stream-20261221.json)。
 
-客户端 0.3.7 已发布到 GitHub Latest 和远舟应用内更新渠道，支持 Windows x64、macOS Apple Silicon 和 Intel。详见[发布与回退](发布与回退手册.md)。
+[客户端 0.3.8](../harness/verification/client-published-038-20261221.json) 已发布到 GitHub Latest 和远舟应用内更新渠道，支持 Windows x64、macOS Apple Silicon 和 Intel。详见[发布与回退](发布与回退手册.md)。
 
 Mac 中央 App 0.1.12 已在 2026-12-14 升级到 App Server 0.177.4，现有客户端可选择 GPT-6.3 Astra。部署版本、验收和回退见[模型认证](模型认证维护手册.md)与[发布与回退](发布与回退手册.md)。
 

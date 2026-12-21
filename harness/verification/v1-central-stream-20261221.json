@@ -1,0 +1,80 @@
+{
+  "date": "2026-12-21",
+  "gatewayCommit": "75cc63c",
+  "catalogCommit": "8dc6703",
+  "central": {
+    "platform": "macOS-arm64",
+    "app": "0.1.12",
+    "appServer": "0.177.4",
+    "previousPackage": "macos-arm64-node24-qa1-d41ea13ddcb364ff",
+    "package": "macos-arm64-node24-qa1-b66d2e486d24f936",
+    "manifest": {
+      "path": "manifest.json",
+      "bytes": 181010,
+      "sha256": "b66d2e486d24f93647a9e71360cab52da2cbfd4f2089dd5307157df537f5218e"
+    },
+    "files": 893,
+    "revision": [
+      26,
+      27
+    ],
+    "preflight": true,
+    "stoppedProfileCloneDiffPassed": true,
+    "previousAppRetained": true,
+    "adHocSignatureVerified": true,
+    "otherConfigurationPreserved": true,
+    "devicesBeforeAfter": [
+      2,
+      2
+    ],
+    "clientsBeforeAfter": [
+      2,
+      2
+    ],
+    "model": "ready"
+  },
+  "formalQA": {
+    "model": "gpt-6.3-astra",
+    "windows": [
+      {
+        "agent": "development",
+        "requests": 4
+      },
+      {
+        "agent": "0.3.8 NSIS payload",
+        "requests": 4
+      }
+    ],
+    "eachWindowsRun": {
+      "reconnected": true,
+      "versionBoundRead": true,
+      "schedules": true,
+      "toolReadCount": 1,
+      "toolExecCount": 1,
+      "randomFileProof": true,
+      "readOnlyPowerShell": true,
+      "resumeHistoryVerified": true
+    },
+    "macOS": {
+      "client": "isolated native test build",
+      "requests": 1,
+      "filePreview": true,
+      "modelReply": true
+    },
+    "threadsArchived": true,
+    "testDevicesRevoked": true,
+    "audit": {
+      "started": 9,
+      "succeeded": 9,
+      "failed": 0,
+      "requestIdsMatched": true,
+      "connectRetry": 0
+    }
+  },
+  "limitations": [
+    "no provider fault injection on production",
+    "no repeat of original failed task",
+    "no live rollback",
+    "memory investigation deferred"
+  ]
+}
