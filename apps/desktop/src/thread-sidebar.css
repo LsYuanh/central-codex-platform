@@ -35,10 +35,15 @@
   text-align: left;
 }
 .thread-page-action:hover:not(:disabled) { background: var(--rail-hover); color: var(--ink); }
-/* Keep keyboard navigation and native text lookup while skipping layout and
-   painting work for distant rows. Row menus are portaled to document.body. */
-.sidebar-lists .conversation-item {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 30px;
+/* Keep row geometry in sync with SidebarWindow. Menus are portaled to the body. */
+.sidebar-window { min-width:0; overflow-anchor:none; }
+.sidebar-window .conversation-select,
+.sidebar-window .project-show-more,
+.sidebar-window .project-empty-thread { height:30px; }
+.sidebar-window .project-select { height:32px; }
+.sidebar-window .project-show-more,.sidebar-window .project-empty-thread { display:block; }
+@media(pointer:coarse) {
+  .sidebar-window .conversation-select,.sidebar-window .project-select,
+  .sidebar-window .project-show-more,.sidebar-window .project-empty-thread { height:44px; }
 }
 .thread-search:has(input:valid:not(:placeholder-shown)) + .sidebar-lists .conversation-select { cursor: pointer; }

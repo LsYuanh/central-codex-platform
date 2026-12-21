@@ -5,6 +5,7 @@ import { invoke } from "./native-invoke";
 import { isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 type LocalFile = { deviceId: string; deviceKey?: string; path?: string; version?: string; status?: string };
+type FileChunk={data:string;offset:number;done:boolean;transferId?:string;totalBytes?:number;sequence?:number};
 const request = <T>(method: string, params: Record<string, unknown> = {}) => invoke<T>("attachment_request", { method, params });
 
 export async function checkLocalFile(file: LocalFile) {
@@ -27,19 +28,25 @@ export async function readFullImage(file: LocalFile, cancelled: () => boolean) {
   let transferId: string | undefined;
   try {
     if (cancelled()) throw new UiError("图片读取已取消");
-    const opened = await request<{transferId: string; totalBytes: number; chunkBytes: number; mimeType: string}>("file/read_image", {path: file.path, version: file.version});
+    const opened = await request<{transferId: string; totalBytes: number; chunkBytes: number; mimeType: string; version?:string}>("file/read_image", {path: file.path, version: file.version});
     transferId = opened.transferId;
+    if(opened.version!==undefined&&opened.version!==file.version)throw new UiError("文件已变化，请重新提供最新文件");
     if (!Number.isSafeInteger(opened.totalBytes) || opened.totalBytes <= 0 || opened.chunkBytes !== 256 * 1024 || !/^image\/[a-z0-9.+-]+$/i.test(opened.mimeType)) throw new UiError("图片预览格式或大小不受支持");
-    const data = new Uint8Array(opened.totalBytes);
-    for (let offset = 0; offset < data.length; offset += opened.chunkBytes) {
+    const parts:BlobPart[]=[];
+    for (let offset = 0; offset < opened.totalBytes; offset += opened.chunkBytes) {
       if (cancelled()) throw new UiError("图片读取已取消或超时");
-      const chunk = await request<{data: string; offset: number; done: boolean}>("file/read_chunk", {transferId, offset});
-      const raw = atob(chunk.data), expected = Math.min(opened.chunkBytes, data.length - offset);
-      if (chunk.offset !== offset || raw.length !== expected || chunk.done !== (offset + expected === data.length)) throw new UiError("图片内容校验失败");
-      for (let i = 0; i < raw.length; i++) data[offset + i] = raw.charCodeAt(i);
+      const chunk:FileChunk = await request<FileChunk>("file/read_chunk", {transferId, offset});
+      const raw = atob(chunk.data), expected = Math.min(opened.chunkBytes, opened.totalBytes - offset);
+      if (chunk.offset !== offset || raw.length !== expected || chunk.done !== (offset + expected === opened.totalBytes)
+        ||chunk.transferId!==undefined&&chunk.transferId!==transferId||chunk.totalBytes!==undefined&&chunk.totalBytes!==opened.totalBytes
+        ||chunk.sequence!==undefined&&chunk.sequence!==offset/opened.chunkBytes) throw new UiError("图片内容校验失败");
+      const part=new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) part[i] = raw.charCodeAt(i);
+      parts.push(part);
     }
+    if(opened.version===undefined)await checkLocalFile(file);
     if (cancelled()) throw new UiError("图片读取已取消");
-    return URL.createObjectURL(new Blob([data], {type: opened.mimeType}));
+    return URL.createObjectURL(new Blob(parts, {type: opened.mimeType}));
   } finally { if (transferId) await request("file/close_transfer", {transferId}).catch(() => undefined); }
 }
 

@@ -6,9 +6,10 @@ import { t, useLocale, type MessageKey } from "./i18n";
 
 const labels = {active:"目标进行中",paused:"目标已暂停",blocked:"目标遇到阻碍",usageLimited:"额度受限",budgetLimited:"目标已暂停",complete:"目标已完成"} as const satisfies Record<string,MessageKey>;
 export type Goal = {threadId:string;objective:string;status:keyof typeof labels;tokenBudget:number|null;tokensUsed:number;timeUsedSeconds:number};
-export function readGoal(value:unknown): Goal | null {
+export function readGoal(value:unknown, threadId?:string): Goal | null {
   if(value === null)return null;
   const g=value as Goal;
+  if (threadId && g?.threadId !== threadId) throw Error(t("目标状态格式不兼容"));
   if(!g||typeof g.threadId!=="string"||typeof g.objective!=="string"||!Object.hasOwn(labels,g.status)||!Number.isFinite(g.tokensUsed)||!Number.isFinite(g.timeUsedSeconds)||(g.tokenBudget!==null&&(!Number.isSafeInteger(g.tokenBudget)||g.tokenBudget<=0)))throw Error(t("目标状态格式不兼容"));
   return g;
 }
@@ -29,24 +30,35 @@ export function useGoalControl({client,threadId,scope,online,disabled,planMode,e
   const refresh=useCallback(async()=>{
     if(!enabled||!threadId||!client||!online)return;
     const version=++revision.current;patch({loading:true,error:""});
-    try{const reply=await client.request("thread/goal/get",{threadId});if(version===revision.current)patch({goal:readGoal((reply.result as {goal:unknown}).goal),observedAt:Date.now()});}
+    try{const reply=await client.request("thread/goal/get",{threadId});if(version===revision.current)patch({goal:readGoal((reply.result as {goal:unknown}).goal,threadId),observedAt:Date.now()});}
     catch(e){if(version===revision.current)patch({error:String(e)});}
     finally{if(version===revision.current)patch({loading:false});}
   },[client,threadId,online,enabled,patch]);
-  useEffect(()=>{patch({error:"",busy:false,loading:false});void refresh();return()=>{revision.current++;};},[refresh,patch]);
+  useEffect(()=>{patch({error:"",busy:false,loading:false});void refresh();return()=>{revision.current++;cancelSave();};},[refresh,patch,cancelSave]);
   useEffect(()=>client?.subscribe(message=>{
-    const p=message.params as {threadId?:string;goal?:unknown}|undefined;
+    const p=message.params as {threadId?:string;goal?:unknown;agent?:string}|undefined;
+    // React may batch a fast offline/online pair. Invalidate an in-flight
+    // pause / edit / resume immediately, even if the socket object survives.
+    if (message.method==="gateway/disconnected" || message.method==="gateway/runtimeUnavailable"
+        || message.method==="device/status" && p?.agent!=="online") {
+      revision.current++;
+      cancelSave();
+      return;
+    }
     if(!enabled||!p||!threadId||p.threadId!==threadId)return;
     if(message.method!=="thread/goal/updated"&&message.method!=="thread/goal/cleared")return;
     revision.current++;
-    try{patch({goal:message.method.endsWith("cleared")?null:readGoal(p.goal),observedAt:Date.now(),error:"",loading:false});}catch(e){patch({error:String(e),loading:false});}
-  }),[client,threadId,enabled,patch]);
+    try{patch({goal:message.method.endsWith("cleared")?null:readGoal(p.goal,threadId),observedAt:Date.now(),error:"",loading:false});}catch(e){patch({error:String(e),loading:false});}
+  }),[client,threadId,enabled,patch,cancelSave]);
   const mutate=async(action:"set"|"clear",params:Record<string,unknown>)=>{
-    if(!client||!threadId||!online||operation.current)return false;
+    if(!client||!threadId||!online||operation.current||snapshot.loading)return false;
+    if (params.status==="active" && (disabled || planMode)) return false;
+    const cancellation=cancelVersion.current;
     operation.current=true;patch({busy:true,error:""});const version=++revision.current;
     try{
       const response=await client.request(`thread/goal/${action}`,{threadId,...params});
-      if(version===revision.current)patch({goal:action==="clear"?null:readGoal((response.result as {goal:unknown}).goal),observedAt:Date.now()});
+      if(cancellation!==cancelVersion.current)return false;
+      if(version===revision.current)patch({goal:action==="clear"?null:readGoal((response.result as {goal:unknown}).goal,threadId),observedAt:Date.now()});
       if(action==="clear")setDrafts(old=>{const next={...old};delete next[key];return next;});
       return current.current===key;
     }catch(e){patch({error:String(e)});return false;}
@@ -65,7 +77,7 @@ export function useGoalControl({client,threadId,scope,online,disabled,planMode,e
     const request=async(action:"get"|"set",params:Record<string,unknown>={})=>{
       check();const version=++revision.current;
       const response=await client.request(`thread/goal/${action}`,{threadId,...params});
-      check();const goal=readGoal((response.result as {goal:unknown}).goal);
+      check();const goal=readGoal((response.result as {goal:unknown}).goal,threadId);
       if(version===revision.current)patch({goal,observedAt:Date.now()});
       return goal;
     };
@@ -95,17 +107,19 @@ export function GoalStatusBar({control:c,expanded,showDetails,close}:{control:Re
   useLocale();
   const trigger=useRef<HTMLButtonElement>(null);
   const {goal,busy,error,locked,planMode,online}=c;
+  const pending = !online || c.loading;
+  const ticking = !pending && !error && goal?.status==="active";
   const [now,setNow]=useState(Date.now());
-  useEffect(()=>{if(goal?.status!=="active")return;setNow(Date.now());const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[goal]);
+  useEffect(()=>{if(!ticking)return;setNow(Date.now());const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[ticking,goal]);
   if(!goal&&!error)return null;
   const collapse=()=>{close();trigger.current?.focus();};
-  const seconds=Math.floor((goal?.timeUsedSeconds??0)+(goal?.status==="active"?Math.max(0,now-c.observedAt)/1000:0));
+  const seconds=Math.floor((goal?.timeUsedSeconds??0)+(ticking?Math.max(0,now-c.observedAt)/1000:0));
   return <div className="goal-status">
     <div className="goal-status-bar">
-      <button ref={trigger} type="button" className="goal-status-summary" aria-expanded={expanded} title={error||goal?.objective} onClick={()=>expanded?collapse():showDetails()}><UiIcon name="goal"/><strong aria-live="polite">{error?t("目标·需核对"):t(labels[goal!.status])}</strong><span className="goal-objective">{goal?.objective}</span>{goal&&<small>{seconds}s</small>}</button>
+      <button ref={trigger} type="button" className="goal-status-summary" aria-expanded={expanded} title={error||goal?.objective} onClick={()=>expanded?collapse():showDetails()}><UiIcon name="goal"/><strong aria-live="polite">{pending||error?t("目标·需核对"):t(labels[goal!.status])}</strong><span className="goal-objective">{goal?.objective}</span>{goal&&!pending&&<small>{seconds}s</small>}</button>
       {goal&&<>
-        <button type="button" className="goal-icon-button" aria-label={t("清除目标")} title={t("清除目标")} disabled={busy||!online} onClick={()=>void c.mutate("clear",{}).then(ok=>{if(ok)close();})}><UiIcon name="trash"/></button>
-        {goal.status!=="complete"&&<button type="button" className="goal-icon-button" aria-label={t(goal.status==="active"?"暂停目标":"继续目标")} title={t(goal.status==="active"?"暂停目标":"继续目标")} disabled={goal.status==="active"?busy||!online:locked||planMode} onClick={()=>void c.mutate("set",{status:goal.status==="active"?"paused":"active",...(goal.status!=="active"?{tokenBudget:null}:{})})}><UiIcon name={goal.status==="active"?"pause":"play"}/></button>}
+        <button type="button" className="goal-icon-button" aria-label={t("清除目标")} title={t("清除目标")} disabled={busy||pending} onClick={()=>void c.mutate("clear",{}).then(ok=>{if(ok)close();})}><UiIcon name="trash"/></button>
+        {goal.status!=="complete"&&<button type="button" className="goal-icon-button" aria-label={t(goal.status==="active"?"暂停目标":"继续目标")} title={t(goal.status==="active"?"暂停目标":"继续目标")} disabled={goal.status==="active"?busy||pending:locked||planMode} onClick={()=>void c.mutate("set",{status:goal.status==="active"?"paused":"active",...(goal.status!=="active"?{tokenBudget:null}:{})})}><UiIcon name={goal.status==="active"?"pause":"play"}/></button>}
       </>}
       <button type="button" className="goal-icon-button" aria-label={t(expanded?"收起目标":"展开目标")} title={t(expanded?"收起目标":"展开目标")} onClick={()=>expanded?collapse():showDetails()}><UiIcon name={expanded?"chevronDown":"expand"}/></button>
     </div>

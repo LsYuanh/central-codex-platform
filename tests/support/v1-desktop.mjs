@@ -32,7 +32,7 @@ async function ensureUnused(port) {
 }
 
 export async function startV1Desktop({
-  port, userId = 'v1-qa', deviceId = 'v1-qa', workspaceRoot, output,
+  port, userId = 'v1-qa', deviceId = 'v1-qa', workspaceRoot, output, env = {}, pairing,
   native = process.argv.includes('--native'), viewport = { width: 1240, height: 820 }, language = 'zh-CN',
 } = {}) {
   assert(Number.isInteger(port) && port > 0 && port < 65536, 'A loopback fixture port is required');
@@ -41,10 +41,11 @@ export async function startV1Desktop({
   workspaceRoot = resolve(workspaceRoot ?? join(output, 'workspace'));
   await mkdir(workspaceRoot, { recursive: true });
   await mkdir(output, { recursive: true });
-  const gatewayUrl = `ws://${host}:${port}/ws`;
+  if(pairing)assert(native && pairing.startsWith('yzpair1.'),'WSS QA requires the native pairing flow');
+  const gatewayUrl = (pairing?'wss://':'ws://')+host+':'+port+'/ws';
   const appUrl = gatewayUrl + '?' + new URLSearchParams({ userId, deviceId });
   const { chromium } = await loadPlaywright();
-  let browser, child, page, server, boot = native, closed = false;
+  let browser, child, page, server, launchCheck, boot = native, closed = false;
   async function close() {
     if (closed) return;
     closed = true;
@@ -77,30 +78,51 @@ export async function startV1Desktop({
       const agent = resolve(process.env.AGENT_SMOKE_BINARY ?? process.env.LOCAL_AGENT_BIN ?? 'target/debug/local-agent.exe');
       await access(agent);
       await ensureUnused(9233);
-      child = spawn(exe, [], { windowsHide: true, stdio: 'ignore', env: {
-        ...process.env, APPDATA: output, LOCALAPPDATA: output, WEBVIEW2_USER_DATA_FOLDER: join(output, 'webview'),
+      // WebView2 and Known Folder APIs require the real profile on Windows.
+      // Git is isolated through GIT_CONFIG_GLOBAL, HOME and its disposable working tree.
+      const childEnv={...env};
+      if(process.platform==='win32') delete childEnv.USERPROFILE;
+      const qaEnv = {
+        ...process.env, ...childEnv, APPDATA: output, LOCALAPPDATA: output, WEBVIEW2_USER_DATA_FOLDER: join(output, 'webview'),
+        YUANZHOU_WORKBENCH_DATA_DIR:env.YUANZHOU_WORKBENCH_DATA_DIR ?? join(output, 'workbench-state'),
         CODEXIA_WORKSPACE_ROOT: workspaceRoot, CODEXIA_LOCAL_AGENT_PATH: agent,
-        CODEXIA_GATEWAY_AGENT_URL: gatewayUrl + '/agent?' + new URLSearchParams({ deviceId }),
+        ...(!pairing?{CODEXIA_GATEWAY_AGENT_URL:gatewayUrl+'/agent?'+new URLSearchParams({deviceId})}:{}),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9233',
-      } });
+      };
+      child = spawn(exe, [], { windowsHide: true, stdio: ['ignore','ignore','pipe'], env: qaEnv });
+      launchCheck = () => {
+        // Reuse the same isolated app identity and configuration as the first launch.
+        const second=spawnSync(exe,[],{windowsHide:true,env:qaEnv,stdio:'ignore',timeout:15000});
+        assert.equal(second.status,0,second.error?.message ?? 'A second QA instance did not exit');
+      };
+      let diagnostics='';
+      child.stderr.on('data',chunk=>{diagnostics=(diagnostics+chunk).slice(-700);});
       await new Promise((ok, fail) => child.once('spawn', ok).once('error', fail));
       for (let i = 0; i < 50 && child.exitCode === null; i++) {
         try { browser = await chromium.connectOverCDP('http://127.0.0.1:9233', { timeout: 1000 }); break; }
         catch { await delay(400); }
       }
-      assert(browser, 'Isolated Tauri WebView did not start');
+      assert(browser, 'Isolated Tauri WebView did not start, exit '+child.exitCode+' '+diagnostics);
       const context = browser.contexts()[0];
       page = context.pages()[0] ?? await context.waitForEvent('page', { timeout: 15000 });
       page.setDefaultTimeout(15000);
       await page.waitForFunction(() => !!window.__TAURI_INTERNALS__ && document.title === 'V1 native QA');
       assert.equal(await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('plugin:app|identifier')), identifier);
+      if(pairing) {
+        const identity=await page.evaluate(async ({pairing,gateway})=>{
+          const info=await window.__TAURI_INTERNALS__.invoke('platform_account',{gateway,action:'pair-bundle',input:{code:pairing}});
+          if(info.gatewayUrl!==gateway||!info.paired)throw Error('QA pairing failed');
+          return {deviceId:info.deviceId,userId:info.user.id};
+        },{pairing,gateway:gatewayUrl});
+        ({deviceId,userId}=identity);
+      }
       const status = await page.evaluate(async ({ config, language }) => {
         const invoke = window.__TAURI_INTERNALS__.invoke;
         await invoke('set_desktop_language', { language });
         return invoke('apply_desktop_config', { config });
       }, { config: { gatewayUrl, userId, deviceId, workspaceRoot }, language });
       assert(status.running && !status.error, status.error ?? 'Local Agent unavailable');
-      assert.equal(status.uiGatewayUrl, appUrl);
+      assert.equal(status.uiGatewayUrl, pairing?gatewayUrl+"?deviceId="+encodeURIComponent(deviceId):appUrl);
       boot = false;
       await page.reload();
     } else {
@@ -114,7 +136,7 @@ export async function startV1Desktop({
       await page.goto(server.resolvedUrls.local[0]);
     }
     await page.locator('.desktop-shell').waitFor();
-    return { page, output, close, native };
+    return { page, output, close, native, deviceId, userId, gatewayUrl, qaProcess:child, launchCheck };
   } catch (error) {
     await page?.screenshot({ path: join(output, 'startup-failure.png'), timeout: 3000 }).catch(() => {});
     await close();

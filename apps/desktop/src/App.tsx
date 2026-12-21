@@ -6,6 +6,7 @@ import { useSkills, SkillsPanel, type Skill } from "./skills";
 import { SkillComposer, type ComposerDocument, type SkillMention } from "./SkillComposer";
 import { PermissionPicker, isPermissionMode, type PermissionMode } from "./PermissionPicker";
 import { ProjectSidebar } from "./ProjectSidebar";
+import { SidebarWindow } from "./SidebarWindow";
 import { matchesThread } from "./thread-pages";
 import { useThreadSidebar } from "./useThreadSidebar";
 import "./thread-sidebar.css";
@@ -38,6 +39,11 @@ import { ThemePicker } from "./ThemePicker";
 import { LanguagePicker } from "./LanguagePicker";
 import { ConnectionModePicker, type TestMode } from "./ConnectionModePicker";
 import { ThreadActions } from "./ThreadActions";
+import { Workbench, WorkbenchButton } from "./Workbench";
+import { HookWarning } from "./HookWarning";
+import { VoiceInput } from "./VoiceInput";
+import { CommandMenuButton, DesktopCommands, notifyTask, openTaskNotice } from "./DesktopCommands";
+import { useAgentImpact } from "./use-agent-impact";
 import { ThreadDeleteDialog } from "./ThreadDeleteDialog";
 import { ArchivedChats } from "./ArchivedChats";
 import { loadArchivedChats } from "./archived-chats";
@@ -45,7 +51,7 @@ import { useThreadIdCopy } from "./useThreadIdCopy";
 import { TurnTimingStore, timingScope } from "./turn-timing";
 import { groupConversation, reduceConversationEvent } from "./conversation-content";
 import { TurnConversation } from "./TurnConversation";
-import { UserInputQuestions } from "./UserInputQuestions";
+import { QuestionDrafts, UserInputQuestions } from "./UserInputQuestions";
 import { ComposerActions, type ComposerPopover } from "./ComposerActions";
 import { GoalEditorPanel, GoalStatusBar, readGoal, useGoalControl } from "./GoalPanel";
 import { ClientUpdatePanel, SidebarSettingsRow, useClientUpdates } from "./client-updates";
@@ -76,6 +82,7 @@ interface ModelDescriptor {
   defaultReasoningEffort: string;
   defaultServiceTier?: string;
   supportedReasoningEfforts: ModelReasoningOption[];
+  inputModalities?: string[];
   serviceTiers: ModelServiceTier[];
 }
 
@@ -95,6 +102,8 @@ interface ThreadDraft {
 interface BackgroundNotice {
   id: string;
   threadId: string;
+  turnId?: string;
+  approvalId?: ApprovalRequest["id"];
   message: import("./i18n").UiMessage;
 }
 
@@ -138,6 +147,9 @@ export default function App() {
   const [gateway, setGateway] = useState<GatewayStatus>({ gateway: "connecting", agent: "offline" });
   const [deviceState, setDeviceState] = useState<DeviceState>("offline");
   const [platformCapabilities, setPlatformCapabilities] = useState<PlatformCapabilities>({});
+  const [showWorkbench,setShowWorkbench] = useState(false);
+  const [requestedFeature,setRequestedFeature] = useState<{id:string}>();
+  const {check:checkAgentImpact,dialog:impactDialog} = useAgentImpact(!!platformCapabilities.subagents,currentLanguage()==="en");
   const [engineState, setEngineState] = useState<CentralEngineState>("unknown");
   const [deviceId, setDeviceId] = useState("");
   const [runtimeVersion, setRuntimeVersion] = useState("browser preview");
@@ -180,6 +192,7 @@ export default function App() {
   const appModelRef = useRef(appModel);
   const appEffortRef = useRef(appEffort);
   const appServiceTierRef = useRef(appServiceTier);
+  const modelRefreshVersion=useRef(0);
   appModelRef.current = appModel;
   appEffortRef.current = appEffort;
   appServiceTierRef.current = appServiceTier;
@@ -203,7 +216,8 @@ export default function App() {
   const collaboration = collaborationModes[threadId ?? "__new__"] ?? "default";
   const [goalDraft,setGoalDraft]=useState(false);
   const closeGoalDetails=useCallback(()=>setComposerPopover(null),[]);
-  useEffect(()=>{setComposerPopover(null);},[threadId]);
+  // Do not briefly show an old goal editor under the newly selected thread.
+  useLayoutEffect(()=>{setComposerPopover(null);},[threadId]);
   const selectCollaboration = (value:"default"|"plan") => setCollaborationModes(current=>({...current,[threadId??"__new__"]:value}));
   const [draftProject, setDraftProject] = useState<ClientProject>();
   const projectScope = JSON.stringify([mode, appUrl, runtimeConfig?.effective.userId, deviceId]);
@@ -246,6 +260,13 @@ export default function App() {
     return {text,mentions:current.mentions.filter(m=>text.slice(m.start,m.end)==="$"+m.name)};
   }), []);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const latestPlanId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const row = messages[i];
+      if (row.kind === "plan") return row.itemStatus === "completed" ? row.id : undefined;
+      if (row.role === "user") break;
+    }
+  }, [messages]);
   const markdownImageCache = useRef<MarkdownImageReference[]>([]);
   const markdownImages = useMemo(() => {
     const next = messages.flatMap(message => [...(message.attachments ?? []), ...(message.outputs ?? [])]);
@@ -263,7 +284,16 @@ export default function App() {
   const scrollThreadRef = useRef<string | undefined>(undefined);
   const [showLatest, setShowLatest] = useState(false);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [questionDrafts] = useState(() => new QuestionDrafts());
+  const goalDeviceGeneration = useRef(0);
+  useEffect(() => () => questionDrafts.forget(), [questionDrafts]);
   const [backgroundNotices, setBackgroundNotices] = useState<BackgroundNotice[]>([]);
+  useEffect(() => {
+    // Approval notices disappear on resolution, disconnect or worker reset.
+    setBackgroundNotices(previous=>previous.some(row=>row.approvalId!==undefined)
+      ? previous.filter(row=>row.approvalId===undefined||approvals.some(item=>item.id===row.approvalId&&item.threadId===row.threadId))
+      : previous);
+  },[approvals]);
   const [approvalResponse, setApprovalResponse] = useState('{"decision":"accept"}');
   const [executions, setExecutions] = useState<ExecutionActivity[]>([]);
   const [executionClock, setExecutionClock] = useState(() => Date.now());
@@ -421,7 +451,7 @@ export default function App() {
   });
   const recovery = recoveryStatus?.threadId === threadId ? recoveryStatus : undefined;
   const executionBlocked = Boolean(recovery) || (mode === "central-gateway" && deviceState !== "online");
-  const goalControl=useGoalControl({client:appClientRef.current,threadId,scope:projectScope,online:appState==="online",disabled:sending||Boolean(threadBusy)||executionBlocked||Boolean(uncertainSubmission),planMode:collaboration==="plan",enabled:mode==="central-gateway"&&platformCapabilities.goals===true});
+  const goalControl=useGoalControl({client:appClientRef.current,threadId,scope:projectScope,online:appState==="online"&&deviceState==="online"&&engineState==="ready",disabled:sending||Boolean(threadBusy)||executionBlocked||Boolean(uncertainSubmission),planMode:collaboration==="plan",enabled:mode==="central-gateway"&&platformCapabilities.goals===true});
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 959px)");
@@ -603,7 +633,8 @@ export default function App() {
 
   const refreshModels = useCallback(async (codexia: CodexiaGatewayAdapter) => {
     const epoch = recoveryScope.connection;
-    const current = () => codexiaRef.current === codexia && recoveryScope.connection === epoch;
+    const version=++modelRefreshVersion.current;
+    const current = () => codexiaRef.current === codexia && recoveryScope.connection === epoch && modelRefreshVersion.current===version;
     setModelsLoading(true);
     setModelsError("");
     try {
@@ -612,9 +643,17 @@ export default function App() {
       const availableModels = modelsFromResult(modelResponse.result);
       setModels(availableModels);
       const defaultModel = availableModels.find((model) => model.isDefault) ?? availableModels[0];
-      if (!appModelRef.current.trim() && defaultModel) setAppModel(defaultModel.model || defaultModel.id);
-      if (!appEffortRef.current.trim() && defaultModel?.defaultReasoningEffort) setAppEffort(defaultModel.defaultReasoningEffort);
-      if (!appServiceTierRef.current.trim() && defaultModel?.defaultServiceTier) setAppServiceTier(defaultModel.defaultServiceTier);
+      const desired=appModelRef.current.trim();
+      const currentModel=desired?availableModels.find(item=>item.model===desired||item.id===desired):defaultModel;
+      if(currentModel){
+        // Effort and service tier belong to the selected model. Do not copy
+        // the catalog default's options to another saved selection.
+        setAppModel(currentModel.model);
+        if(!currentModel.supportedReasoningEfforts.some(v=>v.reasoningEffort===appEffortRef.current))
+          setAppEffort(currentModel.defaultReasoningEffort||"");
+        if(!desired||appServiceTierRef.current&&!currentModel.serviceTiers.some(t=>t.id===appServiceTierRef.current))
+          setAppServiceTier(currentModel.defaultServiceTier??"");
+      }
     } catch (error) {
       if (!current()) return;
       setModels([]);
@@ -632,6 +671,7 @@ export default function App() {
       if (event.kind === "capabilities") { setPlatformCapabilities(event.capabilities); setEngineState("ready"); return; }
       if (event.kind === "runtime-unavailable") {
         recoveryScope.disconnect();
+        questionDrafts.forget();
         setApprovals([]);
         setModelsLoading(false);
         const recoverable = asRecord(message.params)?.recoverable === true;
@@ -658,6 +698,9 @@ export default function App() {
       const eventTurnId = typeof eventTurn?.id === "string" ? eventTurn.id : typeof params?.turnId === "string" ? params.turnId
         : timingThreadId ? timingStoreRef.current?.forThread(timingThreadId).find(row => row.status === "running")?.turnId : undefined;
       const terminalEvent = message.method === "turn/completed" || message.method === "turn/failed" || message.method === "turn/cancelled";
+      if (terminalEvent && eventThreadId && eventTurnId) notifyTask({
+        threadId: eventThreadId, turnId: eventTurnId, status: String(eventTurn?.status ?? message.method?.replace("turn/", "")),
+      });
       if (timingThreadId && (message.method === "turn/started" || terminalEvent || message.method === "error")) recoveryScope.observeTurn(timingThreadId);
       const activityItem = asRecord(params?.item);
       if (eventThreadId && eventTurnId && (message.method === "turn/started" || message.method === "item/agentMessage/delta" || (message.method === "item/completed" && activityItem?.type === "agentMessage"))) sidebarOrder.activity(eventThreadId, `turn:${eventTurnId}`);
@@ -667,6 +710,11 @@ export default function App() {
           status: eventTurn?.status ?? message.method?.replace("turn/", ""),
         }, terminalEvent ? "finish" : "start");
         refreshTimings();
+        if (terminalEvent) {
+          const succeeded = (eventTurn?.status ?? message.method?.replace("turn/", "")) === "completed";
+          updateThreadMessages(timingThreadId, rows => rows.map(row => row.turnId === eventTurnId && row.kind === "plan"
+            && (!succeeded || row.itemStatus === "running") ? {...row, itemStatus:succeeded ? "completed" : "failed"} : row));
+        }
         if (message.method === "turn/started") {
           const pending = pendingMessageRef.current;
           if (pending?.threadId === timingThreadId) updateThreadMessages(timingThreadId, rows => rows.map(row => row.id === pending.clientMessageId ? { ...row, turnId: eventTurnId } : row));
@@ -695,7 +743,7 @@ export default function App() {
         updateThreadTurnId(eventThreadId, undefined);
         if (eventThreadId !== threadIdRef.current) {
           const status = typeof eventTurn?.status === "string" ? eventTurn.status : message.method?.replace("turn/", "") ?? "completed";
-          setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, message: status === "completed" ? uiMessage("后台对话已完成") : uiMessage("后台对话 {{p0}}", { p0: status }) }].slice(-3));
+          setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, turnId:eventTurnId, message: status === "completed" ? uiMessage("后台对话已完成") : uiMessage("后台对话 {{p0}}", { p0: status }) }].slice(-3));
         }
       }
       if (!eventThreadId && turnFinished && threadIdRef.current) {
@@ -709,7 +757,7 @@ export default function App() {
         updateThreadRunning(eventThreadId, false);
         updateThreadTurnId(eventThreadId, undefined);
         if (eventThreadId !== threadIdRef.current) {
-          setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, message: uiMessage("后台对话执行失败") }].slice(-3));
+          setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, turnId:eventTurnId, message: uiMessage("后台对话执行失败") }].slice(-3));
         }
       }
       if (event.kind === "output") {
@@ -724,6 +772,10 @@ export default function App() {
 
       if (event.kind === "device") {
         setDeviceState(event.state);
+        if (event.state === "offline") {
+          goalDeviceGeneration.current++;
+          setApprovals([]);
+        }
         if (event.state === "offline" && threadIdRef.current) {
           const id = threadIdRef.current;
           setRecoveryStatus(value => value?.threadId === id && value.state !== "worker" ? value
@@ -775,6 +827,7 @@ export default function App() {
         refreshTimings();
         setAppState(event.retryable===false?"error":"offline");
         if(event.retryable===false){
+          questionDrafts.forget();
           const error=event.uiError ?? event.error ?? uiMessage("本机授权已失效，请在设置中重新配对。");
           setAppError(error);setConfigReady(false);
           setMessages(current=>[...current,{id:crypto.randomUUID(),role:"system",content:formatMessage(error),uiMessage:error}]);
@@ -828,16 +881,18 @@ export default function App() {
 
       if (event.kind === "approval") {
         const { kind } = event.approval;
+        if (kind === "user-input") questionDrafts.attach(event.approval.id, event.approval.params);
         setApprovals((current) => [...current.filter((item) => item.id !== event.approval.id), event.approval]);
         setApprovalResponse(kind === "user-input" ? '{"answers":{}}' : '{"decision":"accept"}');
         if (eventThreadId && kind !== "user-input") updateThreadMessages(eventThreadId, (current) => [...current, { id: crypto.randomUUID(), role: "system", content: t("App Server 请求审批或用户输入"), uiMessage: uiMessage("App Server 请求审批或用户输入") }]);
         if (eventThreadId && eventThreadId !== threadIdRef.current) {
-          setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, message: uiMessage("后台对话需要你的确认") }].slice(-3));
+          setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, approvalId:event.approval.id, message: uiMessage("后台对话需要你的确认") }].slice(-3));
         }
         return;
       }
 
       if (event.kind === "approval-resolved") {
+        if (params?.status !== "suspended") questionDrafts.forget(event.requestId);
         setApprovals((current) => current.filter((item) => item.id !== event.requestId));
         return;
       }
@@ -900,6 +955,7 @@ export default function App() {
     threadIdRef.current = undefined;
     setTurnIdsByThread(new Map());
     setApprovals([]);
+    questionDrafts.forget();
     setUncertainSubmissions(new Map());
     pendingDraftIds.current.clear();
     setApprovalResponse('{"decision":"accept"}');
@@ -993,7 +1049,10 @@ export default function App() {
     setAppError("");
     try {
       try {
-        await codexia.threadArchive(thread.id);
+        const affected = await checkAgentImpact(codexia.transport,thread.id,"archive");
+        if (affected === null) return;
+        if (codexiaRef.current !== codexia) throw new UiError("连接已变化，请关闭弹窗并刷新列表后重试。");
+        await codexia.threadArchive(thread.id,affected);
       } catch (error) {
         if (!isMissingRolloutError(error)) throw error;
       }
@@ -1016,7 +1075,7 @@ export default function App() {
     } finally {
       setThreadBusy(undefined);
     }
-  }, [persistCurrentDraft, restoreThreadDraft, updateThreadTurnId]);
+  }, [persistCurrentDraft, restoreThreadDraft, updateThreadTurnId, checkAgentImpact]);
 
   const restoreThread = useCallback(async (thread: ThreadSummary) => {
     const codexia = codexiaRef.current;
@@ -1026,7 +1085,10 @@ export default function App() {
     setArchiveNotice("");
     try {
       try {
-        await codexia.threadUnarchive(thread.id);
+        const affected = await checkAgentImpact(codexia.transport,thread.id,"restore");
+        if (affected === null) return;
+        if (codexiaRef.current !== codexia) throw new UiError("连接已变化，请关闭弹窗并刷新列表后重试。");
+        await codexia.threadUnarchive(thread.id,affected);
       } catch (error) {
         if (!isMissingRolloutError(error)) throw error;
       }
@@ -1041,7 +1103,7 @@ export default function App() {
     } finally {
       if (codexiaRef.current === codexia) setThreadBusy(undefined);
     }
-  }, []);
+  }, [checkAgentImpact]);
 
   const deleteThread = useCallback(async (thread: ThreadSummary, expectedClient: CodexiaGatewayAdapter | undefined) => {
     const codexia = codexiaRef.current;
@@ -1054,7 +1116,10 @@ export default function App() {
     setAppError("");
     try {
       try {
-        await codexia.threadDelete(thread.id);
+        const affected = await checkAgentImpact(codexia.transport,thread.id,"delete");
+        if (affected === null) return false;
+        if (codexiaRef.current !== codexia) throw new UiError("连接已变化，请关闭弹窗并刷新列表后重试。");
+        await codexia.threadDelete(thread.id,affected);
       } catch (error) {
         if (!isMissingRolloutError(error)) throw error;
       }
@@ -1067,7 +1132,7 @@ export default function App() {
     } finally {
       if (codexiaRef.current === codexia) setThreadBusy(undefined);
     }
-  }, []);
+  }, [checkAgentImpact]);
 
   const confirmArchiveDelete = async () => {
     if (!deleteTarget) return;
@@ -1079,7 +1144,12 @@ export default function App() {
       if (target.completed.has(thread.id)) continue;
       setDeleteProgress(uiMessage("已删除 {{p0}} / {{p1}} 个聊天", { p0: target.completed.size, p1: target.threads.length }));
       try {
-        await deleteThread(thread, target.client);
+        if (await deleteThread(thread, target.client) === false) {
+          // Cancelling a child-impact preview stops the whole batch, including later roots.
+          const progress=uiMessage("已删除 {{p0}} / {{p1}} 个聊天", {p0:target.completed.size,p1:target.threads.length});
+          setArchiveNotice(progress+" · "+(currentLanguage()==="en"?"Cancelled. Check the archived list.":"已取消，请核对已归档列表。"));
+          return;
+        }
         target.completed.add(thread.id);
       } catch (error) {
         failed++;
@@ -1320,6 +1390,14 @@ export default function App() {
     const selectedCollaboration = approvedPlan ? "default" : collaboration;
     const codexia = codexiaRef.current;
     if (engineState === "unavailable" || (!text.trim() && !attachments.drafts.length) || !codexia || appState !== "online" || turnRunning || threadBusy || sendGuard.current || attachments.adding || uncertainSubmission) return;
+    const selected=appModel.trim()?models.find(item=>item.model===appModel.trim()||item.id===appModel.trim()):models.find(item=>item.isDefault)??models[0];
+    const effectiveModel=selected?.model||appModel.trim();
+    if((models.length&&!selected)||(!effectiveModel&&selectedCollaboration==="plan")){
+      setAppError(currentLanguage()==="en"?"Select an available model. Your draft was kept.":"请重新选择可用模型，草稿已保留。");return;
+    }
+    if(attachments.drafts.some(item=>item.kind==="image")&&selected?.inputModalities&&!selected.inputModalities.includes("image")){
+      setAppError(currentLanguage()==="en"?"Choose a model that accepts images. Your draft was kept.":"请选择支持图片输入的模型，草稿已保留。");return;
+    }
     const selectedSkills = new Map<string, {id:string;revision:number}>();
     for (const mention of composerDoc.mentions) {
       const skill = skillService.rows.find(row => row.id === mention.id);
@@ -1355,7 +1433,7 @@ export default function App() {
         const response = await codexia.threadStart({
           ...(platformCapabilities.deviceApproval ? {permissionMode:permission} : {}),
           ...(project ? {projectId:project.id,projectRevision:project.revision} : {}),
-          ...(appModel.trim() ? { model: appModel.trim() } : {}),
+          ...(effectiveModel ? {model:effectiveModel} : {}),
           ...(appServiceTier.trim() ? { serviceTier: appServiceTier.trim() } : {}),
           ...(mode !== "central-gateway" && appCwd.trim() ? { cwd: appCwd.trim() } : {}),
         });
@@ -1376,11 +1454,11 @@ export default function App() {
       pendingMessageRef.current = {threadId:targetThreadId,clientMessageId};
       const response = await codexia.turnStart({
         threadId:targetThreadId, input:[{type:"text",text}],
-        ...(platformCapabilities.planMode ? {collaborationMode:{mode:selectedCollaboration,settings:{model:appModel.trim() || models.find(m=>m.isDefault)?.model || models[0]?.model || models[0]?.id, reasoning_effort:appEffort.trim()||null, developer_instructions:null}}} : {}),
+        ...(platformCapabilities.planMode&&effectiveModel ? {collaborationMode:{mode:selectedCollaboration,settings:{model:effectiveModel, reasoning_effort:appEffort.trim()||null, developer_instructions:null}}} : {}),
         ...(mode === "central-gateway" ? {clientMessageId,attachments:refs,...(selectedSkills.size?{skills:[...selectedSkills.values()]}:{}),...(identity?{deviceKey:identity.deviceKey}:{})} : {}),
-        ...(appModel.trim() ? {model:appModel.trim()} : {}),
+        ...(effectiveModel ? {model:effectiveModel} : {}),
         ...(appEffort.trim() ? {effort:appEffort.trim()} : {}),
-        ...(appServiceTier.trim() ? {serviceTierForTurn:appServiceTier.trim()} : {}),
+        ...(appServiceTier.trim() ? {serviceTierForTurn:appServiceTier.trim()} : selected?{serviceTierForTurn:"default"}:{}),
       });
       if (!current()) return unknown(targetThreadId);
       const result = asRecord(response.result);
@@ -1532,7 +1610,8 @@ export default function App() {
   const visibleThreads = sidebarOrder.rows;
   const threadIdCopy = useThreadIdCopy();
   const threadQuery = threadList.query.trim().toLowerCase();
-  const recentThreads = visibleThreads.filter(row => threadQuery ? matchesThread(row, threadQuery) : sidebarOrder.group(row) === null);
+  const recentThreads = useMemo(() => visibleThreads.filter(row => threadQuery ? matchesThread(row, threadQuery) : sidebarOrder.group(row) === null),
+    [visibleThreads, threadQuery, sidebarOrder.group]);
   const currentProject = threadId ? threads.find(t => t.id === threadId)?.clientProject : projectService.projects.find(p => p.id === draftProject?.id) ?? draftProject;
   const renderThread = (thread: ThreadSummary) => {
                   const busy = threadBusy?.startsWith(`${thread.id}:`);
@@ -1556,7 +1635,7 @@ export default function App() {
   </div>;
   const connectionAction = appState === "online" ? <button className="button-secondary" disabled={configApplying || configBusy} onClick={disconnectAppServer}>{t("断开连接")}</button> : <button className="button-secondary" disabled={configApplying || (desktopRuntime && mode === "central-gateway" && !configReady) || appState === "connecting" || appState === "reconnecting"} onClick={() => void connectAppServer()}>{appState === "connecting" ? t("正在连接…") : appState === "reconnecting" ? t("正在重连…") : appState === "error" ? t("重试连接") : t("连接")}</button>;
   const canStartConversation = mode !== "fake-central" && appState === "online" && engineState !== "unavailable";
-  const selectedModel = models.find((model) => (model.model || model.id) === appModel || model.id === appModel);
+  const selectedModel = appModel?models.find((model) => (model.model || model.id) === appModel || model.id === appModel):models.find(item=>item.isDefault)??models[0];
   const modelLabel = selectedModel?.displayName || selectedModel?.model || appModel || t("服务端默认模型");
   const reasoningOptions = selectedModel?.supportedReasoningEfforts ?? [];
   const serviceTierOptions = selectedModel?.serviceTiers ?? [];
@@ -1606,6 +1685,8 @@ export default function App() {
     if(!goalDraft){await sendTurn();return;}
     if(sendGuard.current||sending||threadBusy||turnRunning||configApplying||uncertainSubmission||appState!=="online"||deviceState!=="online"||!platformCapabilities.goals||collaboration==="plan")return;
     const objective=composer.trim(),client=appClientRef.current,generation=recoveryScope.connection;
+    const deviceGeneration=goalDeviceGeneration.current;
+    const currentGoal=()=>generation===recoveryScope.connection && deviceGeneration===goalDeviceGeneration.current && client===appClientRef.current;
     if(!objective||!client)return;
     if(attachments.drafts.length||composerDoc.mentions.length){setAppError(t("目标仅支持文字，请先移除附件或技能标记；草稿已保留。"));return;}
     if(Array.from(objective).length>4000){setAppError(t("目标不能超过 4000 个字符；草稿已保留。"));return;}
@@ -1614,13 +1695,13 @@ export default function App() {
     let target:string|undefined;
     try {
       target=await createGoalThread();
-      if (generation !== recoveryScope.connection) return;
+      if (!currentGoal()) return;
       // Reconcile the authoritative state before retrying an interrupted submission.
-      const existing=readGoal(((await client.request("thread/goal/get",{threadId:target})).result as {goal:unknown}).goal);
-      if (generation !== recoveryScope.connection) return;
+      const existing=readGoal(((await client.request("thread/goal/get",{threadId:target})).result as {goal:unknown}).goal,target);
+      if (!currentGoal()) return;
       if(existing&&existing.objective!==objective)throw Error(t("已有目标，请先清除后再设置新目标。"));
       if(!existing)await client.request("thread/goal/set",{threadId:target,objective,status:"active",tokenBudget:null});
-      if(generation!==recoveryScope.connection)return;
+      if(!currentGoal())return;
       threadDraftsRef.current.delete(draftKey);
       threadDraftsRef.current.set(target,{text:"",mentions:[],attachments:[],goalMode:false});
       if(threadIdRef.current===target){setComposerDoc({text:"",mentions:[]});setGoalDraft(false);setComposerPopover(null);requestAnimationFrame(()=>composerInputRef.current?.focus());}
@@ -1664,6 +1745,20 @@ export default function App() {
 
   return (
     <main className={`desktop-shell ${sidebarOpen ? "sidebar-open" : ""}`}>
+      <DesktopCommands key={projectScope} scope={projectScope} language={currentLanguage()} threadId={threadId}
+        threads={threads} title={threadDisplayTitle} approvals={approvals} uncertain={uncertainSubmissions} running={runningThreadIds}
+        online={appState==="online"} conversation={activePage==="conversation"}
+        busy={sending||!!threadBusy||configApplying||!!configDirty||!!pendingNavigation||clientUpdate.phase==="installing"}
+        canNew={canStartConversation} canStop={turnRunning||goalControl.goal?.status==="active"}
+        canRetry={(!!recovery||!!uncertainSubmission)&&recovery?.state!=="restoring"}
+        onNew={startConversationFromSidebar} onThread={id=>{navigatePage("conversation");return resumeThread(id);}}
+        onSettings={openSettings} onStop={()=>void interruptTurn()}
+        onRetry={()=>uncertainSubmission?void reconcileSubmission():retryRecovery()}
+        onSidebar={open=>setSidebarOpen(value=>open??!value)}
+        onWorkbench={mode==="central-gateway"&&platformCapabilities.catalog?feature=>{
+          setComposerPopover(null);setRequestedFeature(feature?{id:feature}:undefined);
+          setShowWorkbench(previous=>feature?true:!previous);
+        }:undefined}/>
       {threadIdCopy.feedback}
       {threadDrag.overlay}
       {clientUpdate.phase === "installing" && <div className="update-install-overlay" role="status" aria-live="assertive"><strong>{t("正在安装更新")}</strong><p>{t("远舟即将关闭并重新启动，请稍候。")}</p></div>}
@@ -1700,6 +1795,7 @@ export default function App() {
             <div ref={sidebarListsRef} className={`sidebar-lists${threadDrag.drag ? " thread-dragging" : ""}`} {...(threadQuery ? {} : threadDrag.handlers)}>
             {sidebarOrder.error && <p role="alert" className="project-list-notice">{sidebarOrder.error}</p>}
             {!threadQuery && mode === "central-gateway" && <ProjectSidebar key={projectScope} scope={projectScope} projects={projectService.projects} threads={visibleThreads} partial={threadList.hasMore} activeProjectId={threadId ? sidebarOrder.group(threads.find(t => t.id === threadId) ?? {id:threadId}) ?? undefined : currentProject?.id}
+              activeThreadId={threadId} draggingId={threadDrag.drag?.id}
               disabled={sending || Boolean(threadBusy)} loading={projectService.loading} error={projectService.error}
               unavailable={appState !== "online" ? t("连接后管理本机项目") : !platformCapabilities.projects ? t("中央服务需更新后启用项目") : ""}
               refresh={projectService.refresh} save={projectService.save} remove={projectService.remove}
@@ -1715,7 +1811,8 @@ export default function App() {
                 {recentThreads.length === 0 ? (
                   <div className="sidebar-empty">{appState !== "online" ? t("连接后显示对话") : threadList.loading ? t("正在加载对话…")
                     : threadQuery ? (threadList.hasMore ? t("已加载的对话中没有匹配项") : t("没有匹配的对话")) : t("还没有对话")}</div>
-                ) : recentThreads.map(renderThread)}
+                ) : <SidebarWindow rows={recentThreads} label={threadQuery ? t("对话搜索结果") : t("最近")}
+                  activeId={threadId} draggingId={threadDrag.drag?.id} renderRow={renderThread} />}
               </div>
               {threadList.error && <div className="project-list-notice" role="alert">{threadList.error}
                 <button className="button-quiet" disabled={appState !== "online" || threadList.loading} onClick={() => void threadList.refresh()}>{t("刷新")}</button>
@@ -1748,6 +1845,7 @@ export default function App() {
         )}
       </aside>
 
+      {impactDialog}
       <section className="main-stage" inert={compactLayout && sidebarOpen}>
         <button ref={sidebarToggleRef} className="sidebar-toggle text-icon-button" aria-label={t("打开导航")} aria-controls="app-sidebar" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}><UiIcon name="panel" /></button>
         {activePage === "conversation" ? (
@@ -1759,6 +1857,8 @@ export default function App() {
                 <div><strong>{threadId ? threadDisplayTitle(threads.find((thread) => thread.id === threadId)) : t("新对话")}</strong></div>
               </div>
               {threadId && currentProject && <details className="conversation-project-context"><summary>{projectService.projects.find(p => p.id === currentProject.id)?.name ?? currentProject.name}</summary><div>{currentProject.folders.map((path,i) => <p key={path}><span>{i === 0 ? t("工作目录") : t("关联目录")}</span><code>{path}</code></p>)}</div></details>}
+              <CommandMenuButton language={currentLanguage()}/>
+              {mode==="central-gateway" && platformCapabilities.catalog && <WorkbenchButton open={showWorkbench} onClick={()=>{setComposerPopover(null);setRequestedFeature(undefined);setShowWorkbench(value=>!value);}}/>}
             </header>
 
             {appError && (
@@ -1791,12 +1891,17 @@ export default function App() {
                   running={turnRunning && Boolean(group.turnId) && group.turnId === turnId} now={executionClock}
                   executions={visibleExecutions.filter(execution => execution.turnId === group.turnId)}
                   renderExecution={execution => <ExecutionPanel executions={[execution]} now={executionClock} continuing={false} />}
-                  renderMessage={message => <Fragment key={message.id}><ChatBubble message={message} images={markdownImages} retryOutput={async(output)=>{
+                  renderMessage={message => <Fragment key={message.id}><ChatBubble message={message} images={markdownImages}
+                    reference={attachments.pickerDisabled?undefined:async output=>{
+                      const source=threadIdRef.current;
+                      await attachments.addReference(output,()=>threadIdRef.current===source&&source===output.threadId&&!sendGuard.current);
+                      composerInputRef.current?.focus();
+                    }} retryOutput={async(output)=>{
                   if(!appClientRef.current)throw new UiError("请先连接中央网关");
                   const reply=await appClientRef.current.request("output/retry",{threadId:output.threadId,outputId:output.id});
                   const result=asRecord(reply.result);
                   if(asRecord(result?.output))setMessages(current=>current.map(item=>item.id===`output-${output.id}`?{...item,outputs:[result!.output as OutputArtifact]}:item));
-                }}/>{platformCapabilities.planMode&&collaboration==="plan"&&message.id===messages.filter(m=>m.kind==="plan"&&m.itemStatus==="completed").at(-1)?.id&&<button className="implement-plan-button" type="button" disabled={turnRunning||sending||!!threadBusy||appState!=="online"||executionBlocked||!!uncertainSubmission} onClick={()=>void sendTurn(true)}>{t("开始实施")}</button>}</Fragment>} />)}
+                }}/>{platformCapabilities.planMode&&collaboration==="plan"&&message.id===latestPlanId&&<button className="implement-plan-button" type="button" disabled={turnRunning||sending||!!threadBusy||appState!=="online"||executionBlocked||!!uncertainSubmission||!!approval} onClick={()=>void sendTurn(true)}>{t("开始实施")}</button>}</Fragment>} />)}
               </div>
 
               {showLatest && messages.length > 0 && <button className="jump-to-latest" type="button" aria-label={t("回到最新")} title={t("回到最新")} onClick={() => {
@@ -1808,7 +1913,8 @@ export default function App() {
               }}><UiIcon name="arrowDown" /></button>}
 
               {approval?.kind === "user-input" ? (
-                <UserInputQuestions key={String(approval.id)} params={approval.params} disabled={appState !== "online"} submit={sendApprovalResponse} />
+                <UserInputQuestions key={String(approval.id)} params={approval.params} progress={questionDrafts.forTicket(approval.id)}
+                  disabled={appState !== "online" || mode === "central-gateway" && deviceState !== "online"} submit={sendApprovalResponse} />
               ) : approval && (
                 <div className="approval-card" role="alert" aria-live="assertive">
                   <div className="approval-heading"><span className="approval-icon">!</span><div><strong>{t("需要你的确认")}</strong><p>{t("Codex 请求执行一项操作")}</p><code className="approval-method">{approval.method}</code>{approval.method === "device/fileChange/requestApproval" && <p>{t("仅批准本次客户端补丁；Local Agent 将在执行前重新核对文件版本。目标设备、工作区及完整补丁如下。")}</p>}<pre>{JSON.stringify(approval.params, null, 2)}</pre></div></div>
@@ -1821,6 +1927,8 @@ export default function App() {
               )}
 
               <form ref={composerRef} className={`composer ${turnRunning ? "composer-running" : ""}`} onSubmit={(event) => { event.preventDefault(); if (mode !== "fake-central") void sendComposer(); }}>
+                {mode==="central-gateway" && platformCapabilities.catalog && appClientRef.current &&
+                  <HookWarning key={"hooks:"+projectScope} client={appClientRef.current} threadId={threadId} language={currentLanguage()}/>}
                 {!threadId && mode === "central-gateway" && <ComposerProjectPicker key={projectScope}
                   selected={projectService.projects.find(p => p.id === draftProject?.id) ?? draftProject} projects={projectService.projects}
                   disabled={sending || Boolean(threadBusy) || configApplying} loading={projectService.loading} error={projectService.error}
@@ -1868,7 +1976,7 @@ export default function App() {
                       <div className="model-picker-popover">
                         <details className="model-picker-submenu" open={openModelSubmenu === "model"}>
                           <summary className="model-picker-row" onClick={(event) => { event.preventDefault(); setOpenModelSubmenu((current) => current === "model" ? null : "model"); }}><span>{t("模型")}</span><span className="model-picker-row-value">{modelLabel}</span><span className="model-picker-row-arrow">›</span></summary>
-                          <div className="model-picker-submenu-panel"><span className="model-picker-submenu-title">{t("模型")}</span><button type="button" aria-pressed={appModel === ""} className={appModel === "" ? "selected" : ""} onClick={() => { setAppModel(""); setAppEffort(""); setAppServiceTier(""); }}><span>{t("服务端默认")}</span>{appModel === "" && <UiIcon name="check" />}</button>{models.map((model) => { const key = model.model || model.id; return <button type="button" key={model.id} aria-pressed={appModel === key} className={appModel === key ? "selected" : ""} onClick={() => { setAppModel(key); if (model.defaultReasoningEffort) setAppEffort(model.defaultReasoningEffort); setAppServiceTier(model.defaultServiceTier ?? ""); }}><span>{model.displayName || key}{model.isDefault ? t(" · 默认") : ""}</span>{appModel === key && <UiIcon name="check" />}</button>; })}{modelsLoading && <span className="model-picker-hint">{t("正在读取中央模型列表…")}</span>}</div>
+                          <div className="model-picker-submenu-panel"><span className="model-picker-submenu-title">{t("模型")}</span><button type="button" aria-pressed={appModel === ""} className={appModel === "" ? "selected" : ""} onClick={() => { setAppModel(""); setAppEffort(""); setAppServiceTier(""); }}><span>{t("服务端默认")}</span>{appModel === "" && <UiIcon name="check" />}</button>{models.map((model) => { const key = model.model || model.id; return <button type="button" key={model.id} aria-pressed={appModel === key} className={appModel === key ? "selected" : ""} onClick={() => { setAppModel(key); setAppEffort(model.defaultReasoningEffort||""); setAppServiceTier(model.defaultServiceTier ?? ""); }}><span>{model.displayName || key}{model.isDefault ? t(" · 默认") : ""}</span>{appModel === key && <UiIcon name="check" />}</button>; })}{modelsLoading && <span className="model-picker-hint">{t("正在读取中央模型列表…")}</span>}</div>
                         </details>
                         <details className="model-picker-submenu" open={openModelSubmenu === "effort"}>
                           <summary className="model-picker-row" onClick={(event) => { event.preventDefault(); setOpenModelSubmenu((current) => current === "effort" ? null : "effort"); }}><span>{t("推理强度")}</span><span className="model-picker-row-value">{appEffort || selectedModel?.defaultReasoningEffort || t("自动")}</span><span className="model-picker-row-arrow">›</span></summary>
@@ -1878,11 +1986,16 @@ export default function App() {
                           <summary className="model-picker-row" onClick={(event) => { event.preventDefault(); setOpenModelSubmenu((current) => current === "speed" ? null : "speed"); }}><span>{t("速度")}</span><span className="model-picker-row-value">{serviceTierOptions.find((tier) => tier.id === appServiceTier)?.name || t("标准")}</span><span className="model-picker-row-arrow">›</span></summary>
                           <div className="model-picker-submenu-panel"><span className="model-picker-submenu-title">{t("速度")}</span><button type="button" aria-pressed={appServiceTier === ""} className={appServiceTier === "" ? "selected" : ""} onClick={() => setAppServiceTier("")}><span>{t("标准")}</span>{appServiceTier === "" && <UiIcon name="check" />}</button>{serviceTierOptions.map((tier) => <button type="button" key={tier.id} aria-pressed={appServiceTier === tier.id} className={appServiceTier === tier.id ? "selected" : ""} onClick={() => setAppServiceTier(tier.id)}><span>{tier.name}</span>{appServiceTier === tier.id && <UiIcon name="check" />}</button>)}{serviceTierOptions.length === 0 && <span className="model-picker-hint">{t("当前模型不提供额外速度选项")}</span>}</div>
                         </details>
+                        {selectedModel?.inputModalities&&<small className="model-picker-hint">{currentLanguage()==="en"?"Inputs · ":"输入 · "}{selectedModel.inputModalities.map(tag=>currentLanguage()==="en"?tag:({text:"文字",image:"图片",audio:"音频"} as Record<string,string>)[tag]??tag).join(" / ")}</small>}
+                        {!!models.length&&!selectedModel&&<small className="model-picker-error">{currentLanguage()==="en"?"Saved model unavailable. Select a model.":"原模型已不可用，请重新选择。"}</small>}
                         {modelsError && <small className="model-picker-error">{t("无法读取中央模型列表：")}{modelsError}</small>}
                         {!modelsLoading && !modelsError && models.length === 0 && <small className="model-picker-hint">{t("连接中央网关后获取可用模型")}</small>}
                       </div>
                     </details>
                     <div className="button-row">
+                      {desktopRuntime && mode==="central-gateway" && <VoiceInput threadId={projectScope+":"+(threadId??newDraftKey())}
+                        language={currentLanguage()} online={appState==="online"&&deviceState==="online"&&!sending&&!uncertainSubmission}
+                        onInsert={value=>{setComposer(text=>text+(text&&!/\s$/.test(text)?" ":"")+value);requestAnimationFrame(()=>composerInputRef.current?.focus());}}/>}
                       {sending && !steeringRequestRef.current ? (
                         <button className="send-button" type="button" aria-label={uncertainSubmission ? t("正在核对提交结果…") : t("正在发送…")} title={uncertainSubmission ? t("正在核对提交结果…") : t("正在发送…")} aria-busy="true" disabled><span className="spinner" aria-hidden="true" /></button>
                       ) : turnRunning||goalControl.goal?.status==="active" ? (
@@ -1897,6 +2010,10 @@ export default function App() {
             </section>
           </div>
           {mode==="central-gateway"&&platformCapabilities.goals&&composerPopover==="goal"&&<GoalEditorPanel key={`${projectScope}:${threadId}`} control={goalControl} compact={compactLayout} close={closeGoalDetails}/>}
+          {showWorkbench && mode==="central-gateway" && platformCapabilities.catalog && composerPopover!=="goal" && appClientRef.current &&
+            <Workbench key={projectScope+":"+threadId} client={appClientRef.current} threadId={threadId??""} language={currentLanguage()} requestedFeature={requestedFeature}
+              online={appState==="online"&&deviceState==="online"} projectRoot={currentProject?.folders[0]}
+              openThread={id=>{setShowWorkbench(false);void resumeThread(id);}} close={()=>setShowWorkbench(false)} />}
           </div>
         ) : (
           <div className={`settings-page${settingsSection === "connection" ? " connection-settings-page" : settingsSection === "conversations" ? " archived-settings-page" : ""}`}>
@@ -1941,7 +2058,7 @@ export default function App() {
         )}
       </section>
       {backgroundNotices.length > 0 && <div className="background-notices" aria-live="polite">
-        {backgroundNotices.map((notice) => <button key={notice.id} className="background-notice" disabled={sending || Boolean(threadBusy)} onClick={() => void resumeThread(notice.threadId)}>
+        {backgroundNotices.map((notice) => <button key={notice.id} className="background-notice" disabled={sending || Boolean(threadBusy) || !!configDirty || appState!=="online"} onClick={() => openTaskNotice(notice)}>
           <span><strong>{formatMessage(notice.message)}</strong><small>{threadDisplayTitle(threads.find((thread) => thread.id === notice.threadId))}</small></span><span>{t("查看")}</span>
         </button>)}
       </div>}
@@ -2053,7 +2170,7 @@ function formatDuration(milliseconds: number): string {
     : `${String(minutes).padStart(2,"0")}:${String(seconds).padStart(2,"0")}`;
 }
 
-function ChatBubble({ message, images, retryOutput }: { message: ChatMessage; images: MarkdownImageReference[]; retryOutput:(output:OutputArtifact)=>Promise<void> }) {
+function ChatBubble({ message, images, retryOutput,reference }: { message: ChatMessage; images: MarkdownImageReference[]; retryOutput:(output:OutputArtifact)=>Promise<void>;reference?:(output:OutputArtifact)=>Promise<void> }) {
   useLocale();
   const imageReferences = useMemo(() => [...(message.attachments ?? []), ...(message.outputs ?? []), ...images.slice().reverse()], [message.attachments, message.outputs, images]);
   const displayTime = formatMessageTime(message.createdAt);
@@ -2067,7 +2184,7 @@ function ChatBubble({ message, images, retryOutput }: { message: ChatMessage; im
     <div className={`chat-message-row chat-message-row-${message.role}`}>
       <article className={`chat-bubble bubble-${message.role}`}>
         {message.attachments?.length ? <MessageAttachments attachments={message.attachments}/> : null}
-        {message.outputs?.map(output=><OutputCard key={output.id} output={output} retry={retryOutput}/>)}
+        {message.outputs?.map(output=><OutputCard key={output.id} output={output} retry={retryOutput} reference={reference}/>)}
         <div className="bubble-content">
           <MarkdownMessage content={formatMessage(message.uiMessage ?? message.content)} streaming={message.itemStatus === "running"} images={imageReferences} />
         </div>
@@ -2189,6 +2306,7 @@ function modelsFromResult(result: unknown): ModelDescriptor[] {
       defaultReasoningEffort: typeof item.defaultReasoningEffort === "string" ? item.defaultReasoningEffort : "",
       defaultServiceTier: typeof item.defaultServiceTier === "string" ? item.defaultServiceTier : undefined,
       supportedReasoningEfforts: reasoning,
+      ...(Array.isArray(item.inputModalities)?{inputModalities:item.inputModalities.filter((v):v is string=>typeof v==="string")}:{ }),
       serviceTiers: tiers,
     }];
   });

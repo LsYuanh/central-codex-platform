@@ -22,12 +22,13 @@ export function messagesFromThreadRead(result: unknown): RestoredChatMessage[] {
   const submissions = (Array.isArray(record?.attachmentSubmissions) ? record.attachmentSubmissions : []) as import("../../../packages/agentrpc-types/src/index").AttachmentSubmission[];
   const outputs = (Array.isArray(record?.outputs) ? record.outputs : []) as import("./outputs").OutputArtifact[];
   const shownOutputs = new Set<string>();
-  const itemGroups: Array<{ items: unknown[]; createdAt?: string; turnId?: string }> = turns.map((turnValue) => {
+  const itemGroups: Array<{ items: unknown[]; createdAt?: string; turnId?: string; turnStatus?: string }> = turns.map((turnValue) => {
     const turn = asRecord(turnValue);
     return {
       items: Array.isArray(turn?.items) ? turn.items : [],
       createdAt: dateFromRecord(turn),
       turnId: typeof turn?.id === "string" ? turn.id : undefined,
+      turnStatus: typeof turn?.status === "string" ? turn.status : undefined,
     };
   });
 
@@ -49,6 +50,13 @@ export function messagesFromThreadRead(result: unknown): RestoredChatMessage[] {
       }
       if(item?.type==="imageGeneration")continue;
       const process = processItem(item, group.turnId);
+      // A rollout can contain the partial plan of a failed or interrupted
+      // turn. Keep its text visible without offering it as ready to execute.
+      if (process?.kind === "plan" && group.turnStatus !== "completed") {
+        const status = group.turnStatus ?? "";
+        process.itemStatus = ["inProgress","in_progress"].includes(status) ? "running"
+          : ["failed","cancelled","interrupted"].includes(status) ? "failed" : "unknown";
+      }
       if (process) { if (process.content) restored.push(process); continue; }
       if (item?.type === "reasoning") continue;
       const raw = extractItemText(item);

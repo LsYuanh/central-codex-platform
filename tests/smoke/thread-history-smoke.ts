@@ -41,3 +41,10 @@ assert.equal(generated[0].content,"");
 assert.equal(generated.filter(m=>m.outputs?.length).length,1);
 assert(!JSON.stringify(generated).includes("DO_NOT_RENDER_BASE64"));
 console.log("Output history smoke passed: generated image restored once as a client output card");
+
+for (const [status,expected] of [["completed","completed"],["interrupted","failed"],["failed","failed"],["inProgress","running"],[undefined,"unknown"]]) {
+  const [proposal]=messagesFromThreadRead({thread:{turns:[{status,id:"turn",items:[{type:"plan",id:"proposal",text:"Preserved text"}]}]}});
+  assert.equal(proposal.content,"Preserved text");
+  assert.equal(proposal.itemStatus,expected);
+}
+console.log("Plan history smoke passed: interrupted and partial plans remain visible without claiming completion");

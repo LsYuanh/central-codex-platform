@@ -6,12 +6,16 @@ import { createPortal } from "react-dom";
 import { invoke } from "./native-invoke";
 import { isTauri } from "@tauri-apps/api/core";
 import { UiIcon } from "./UiIcon";
+import { SidebarWindow } from "./SidebarWindow";
 import { folderName, type ClientProject, type ProjectDraft } from "./projects";
 import type { ThreadSummary } from "./gateway-ui-events";
 
 type Preferences = Record<string,{collapsed?:boolean;pinned?:boolean}>;
-export function ProjectSidebar({ scope, projects, threads, partial, activeProjectId, disabled, loading, error, unavailable, refresh, save, remove, newThread, renderThread, groupFor, dropGroup, dragging }: {
+const projectRows=(group:{expanded:boolean;children:ThreadSummary[];more:boolean})=>
+  group.expanded?Math.max(1,group.children.length)+Number(group.more):0;
+export function ProjectSidebar({ scope, projects, threads, partial, activeProjectId, activeThreadId, draggingId, disabled, loading, error, unavailable, refresh, save, remove, newThread, renderThread, groupFor, dropGroup, dragging }: {
   scope:string; projects:ClientProject[]; threads:ThreadSummary[]; partial?:boolean; activeProjectId?:string;
+  activeThreadId?:string; draggingId?:string;
   disabled:boolean; loading:boolean; error:string; unavailable:string;
   refresh:()=>Promise<void>; save:(p:ProjectDraft)=>Promise<ClientProject>; remove:(p:ClientProject)=>Promise<void>;
   newThread:(p:ClientProject)=>void; renderThread:(t:ThreadSummary)=>ReactNode;
@@ -48,25 +52,34 @@ export function ProjectSidebar({ scope, projects, threads, partial, activeProjec
     }
     return groups;
   }, [threads, groupFor]);
-  const sorted = [...projects].sort((a,b) => Number(!!preferences[b.id]?.pinned) - Number(!!preferences[a.id]?.pinned) || a.name.localeCompare(b.name));
+  const sorted = useMemo(()=>[...projects]
+    .sort((a,b) => Number(!!preferences[b.id]?.pinned) - Number(!!preferences[a.id]?.pinned) || a.name.localeCompare(b.name))
+    .map(project=>{
+      const children=grouped.get(project.id)??[];
+      // Recalculate the nested viewport on pin/reorder even when two projects
+      // swap positions without changing the total height of the sidebar.
+      return {id:project.id,project,expanded:!preferences[project.id]?.collapsed,count:children.length,
+        children:children.slice(0,all.has(project.id)?undefined:5),more:children.length>5};
+    }),[projects,preferences,grouped,all]);
+  const dragged=useMemo(()=>draggingId?threads.find(row=>row.id===draggingId):undefined,[threads,draggingId]);
   return <section className="project-list-section" aria-label={t("项目")}>
     <div className="conversation-list-heading"><span>{t("项目")}</span><button className="text-icon-button" title={unavailable || t("添加项目")} aria-label={t("添加项目")} disabled={disabled || !!unavailable} onClick={() => setEditing("new")}><UiIcon name="plus" /></button></div>
     {unavailable ? <p className="project-list-notice">{unavailable}</p> : loading && !projects.length ? <p className="project-list-notice" role="status">{t("正在加载项目…")}</p> : !projects.length && !error ? <button className="project-empty" disabled={disabled} onClick={() => setEditing("new")}><UiIcon name="folderPlus" />{t("添加本机项目")}</button> : null}
     {(error || notice) && <div className="project-list-notice" role="alert">{error || notice}{error && <button className="button-quiet" onClick={() => void refresh()}>{t("重试")}</button>}</div>}
-    {sorted.map(p => {
-      const children = grouped.get(p.id) ?? [];
-      const expanded = !preferences[p.id]?.collapsed;
+    {!!sorted.length && <SidebarWindow rows={sorted} projectRows={projectRows} label={t("项目")} activeId={activeProjectId}
+      draggingId={dragged?groupFor(dragged)??undefined:undefined} renderRow={({project:p,expanded,count,children,more})=>{
       return <div data-thread-group={p.id} className={`project-group${dropGroup === p.id ? " thread-drop-group" : ""}`} key={p.id}>
-        <ProjectRow dragging={dragging} project={p} expanded={expanded} active={activeProjectId === p.id} count={children.length} partial={partial} pinned={!!preferences[p.id]?.pinned} disabled={disabled || !!unavailable}
+        <ProjectRow dragging={dragging} project={p} expanded={expanded} active={activeProjectId === p.id} count={count} partial={partial} pinned={!!preferences[p.id]?.pinned} disabled={disabled || !!unavailable}
           toggle={() => preference(p.id,{collapsed:expanded})} pin={() => preference(p.id,{pinned:!preferences[p.id]?.pinned})}
           edit={() => setEditing(p)} create={() => newThread(p)} />
         {expanded && <div className="project-threads" aria-label={t("{{p0}}的对话", { p0: p.name })}>
-          {children.slice(0,all.has(p.id) ? undefined : 5).map(renderThread)}
+          {!!children.length && <SidebarWindow rows={children} label={t("{{p0}}的对话", { p0: p.name })}
+            activeId={activeThreadId} draggingId={draggingId} renderRow={renderThread} />}
           {!children.length && <button className="project-empty-thread" disabled={disabled || !!unavailable} onClick={() => newThread(p)}>{t("开始新对话")}</button>}
-          {children.length > 5 && <button className="project-show-more" onClick={() => setAll(s => {const next=new Set(s);next.has(p.id)?next.delete(p.id):next.add(p.id);return next;})}>{all.has(p.id)?t("收起"):t("展开显示")}</button>}
+          {more && <button className="project-show-more" aria-expanded={all.has(p.id)} onClick={() => setAll(s => {const next=new Set(s);next.has(p.id)?next.delete(p.id):next.add(p.id);return next;})}>{all.has(p.id)?t("收起"):t("展开显示")}</button>}
         </div>}
       </div>;
-    })}
+    }}/>}
     {editing && <ProjectDialog initial={editing === "new" ? undefined : editing} save={save} remove={remove} close={() => setEditing(undefined)} saved={p => {setEditing(undefined); if(editing === "new") newThread(p);}} />}
   </section>;
 }

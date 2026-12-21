@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.computer-panel { padding:16px; font-size:13px; line-height:1.6; overflow-wrap:anywhere; }
+.computer-panel h3 { margin:0 0 12px; font-size:15px; }
+.computer-panel p,.computer-panel small,.computer-panel figcaption { color:var(--ink-muted); }
+.computer-panel label,.computer-buttons,.computer-state,.computer-target,.computer-control { display:flex; gap:8px; align-items:center; }
+.computer-panel label { margin:12px 0; cursor:pointer; }
+.computer-panel input[type=checkbox] { width:16px; height:16px; margin:0; flex:none; accent-color:var(--accent); }
+.computer-panel button { min-height:34px; padding:5px 12px; color:var(--ink); border-radius:8px; background:var(--surface-raised); border:1px solid var(--line); }
+.computer-panel button:hover:not(:disabled) { background:var(--hover); }
+.computer-panel .computer-start { background:var(--primary); color:var(--canvas); }
+.computer-panel .computer-start:hover:not(:disabled) { background:var(--ink-muted); }
+.computer-panel .computer-stop,.computer-panel [role=alert] { color:var(--danger); }
+.computer-buttons { margin:12px 0; flex-wrap:wrap; }
+.computer-buttons button { flex:1; }
+.computer-state { background:var(--surface); padding:9px 12px; border-radius:10px; }
+.computer-state::before { content:""; width:8px; height:8px; background:var(--ink-muted); border-radius:50%; flex:none; }
+.computer-state[data-phase=active]::before { background:var(--success); }
+.computer-state[data-phase=approval]::before,.computer-state[data-phase=confirming]::before { background:var(--accent); }
+.computer-target,.computer-control { justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line); }
+.computer-panel figure { margin:14px 0; }
+.computer-panel img { width:100%; height:auto; border:1px solid var(--line); border-radius:8px; }
+.computer-privacy { padding-top:10px; font-size:12px; border-top:1px solid var(--line); }

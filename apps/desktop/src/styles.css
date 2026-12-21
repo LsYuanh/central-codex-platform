@@ -2999,9 +2999,12 @@ button.composer-remove-button { display: grid; place-items: center; flex: none; 
   .model-picker-meta {
     display: none;
   }
+  /* The model selector may wrap independently of the send and voice buttons. */
+  .composer-footer { position: relative; }
+  .composer-footer > .model-picker { position: static; }
   .model-picker-popover {
-    right: -44px;
-    width: min(260px,calc(100vw - 48px));
+    right: 0;
+    width: min(260px,100%);
   }
   .settings-content {
     padding: 0 16px 32px;

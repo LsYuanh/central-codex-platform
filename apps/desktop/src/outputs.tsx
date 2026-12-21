@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { t, useLocale, message as uiMessage, errorMessage, UiError, useMessageState } from "./i18n";
+import { t, useLocale, currentLanguage, message as uiMessage, errorMessage, UiError, useMessageState } from "./i18n";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { localAttachment } from "./attachments";
@@ -10,7 +10,7 @@ import { checkLocalFile, revealLocalFile, useFullImage } from "./file-preview";
 import type { OutputArtifact } from "../../../packages/agentrpc-types/src/index";
 export type { OutputArtifact };
 
-export function OutputCard({ output, retry }: { output: OutputArtifact; retry: (output: OutputArtifact) => Promise<void> }) {
+export function OutputCard({ output, retry, reference }: { output: OutputArtifact; retry: (output: OutputArtifact) => Promise<void>; reference?:(output:OutputArtifact)=>Promise<void> }) {
   useLocale();
   const [preview, setPreview] = useState("");
   const [error, setError] = useMessageState("");
@@ -44,6 +44,8 @@ export function OutputCard({ output, retry }: { output: OutputArtifact; retry: (
       {(output.error || error || viewer.error) && <p role="alert" className="attachment-error-text">{error || viewer.error || output.error}</p>}
       <div className="output-actions">
         {output.path && <CopyButton text={output.path} label={t("复制路径")}/>}
+        {output.status==="saved"&&output.kind==="image"&&reference&&<button type="button" disabled={pending}
+          onClick={()=>void act(()=>reference(output))}>{currentLanguage()==="en"?"Use as reference":"用作参考图"}</button>}
         {output.status === "saved" && <>{output.kind === "image" && <button type="button" onClick={() => void viewer.open()} disabled={pending}>{t("查看大图")}</button>}<button type="button" onClick={() => void act(() => revealLocalFile(output))} disabled={pending}>{t("打开所在目录")}</button>{error && <button type="button" onClick={() => void reload()} disabled={pending}>{t("重新读取")}</button>}</>}
         {output.status === "failed" && output.source === "generatedImage" && <button type="button" onClick={() => void act(() => retry(output))} disabled={pending}>{t("重试保存")}</button>}
         {pending && <span role="status">{t("正在处理…")}</span>}

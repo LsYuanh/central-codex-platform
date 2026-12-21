@@ -30,13 +30,31 @@ export class CodexiaGatewayAdapter {
   /** A page size is a transport choice, never a total catalog/history limit. */
   private async allPages(method:string, params:Record<string,unknown>):Promise<AppServerMessage>{
     const rows:unknown[]=[];const cursors=new Set<string>();let cursor=params.cursor;
+    let revision:unknown;
+    const modelIds=new Map<string,unknown>();
     while(true){
       const response=await this.transport.request(method,{...params,...(cursor?{cursor}:{})});
       const value=response.result as Record<string,unknown>|undefined;
       const key=value&&['data','threads','models'].find(key=>Array.isArray(value[key]));
-      if(!value||!key)return response;
-      rows.push(...value[key] as unknown[]);
-      if(typeof value.nextCursor!=='string'||!value.nextCursor)return {...response,result:{...value,[key]:rows,nextCursor:null}};
+      if(!value||!key){
+        if(cursors.size)throw Error('CATALOG_PAGINATION_INVALID: missing results');
+        return response;
+      }
+      if(!cursors.size)revision=value.platformCatalogRevision;
+      if(revision!==value.platformCatalogRevision)throw Error('CATALOG_PAGINATION_INVALID: model account changed');
+      for(const item of value[key] as unknown[]){
+        if(method==="model/list"&&item&&typeof item==="object"&&"id" in item&&typeof item.id==="string"){
+          const name="model" in item?item.model:item.id;
+          if(modelIds.has(item.id)){
+            if(modelIds.get(item.id)!==name)throw Error('CATALOG_PAGINATION_INVALID: conflicting models');
+            continue;
+          }
+          modelIds.set(item.id,name);
+        }
+        rows.push(item);
+      }
+      if(value.nextCursor==null||value.nextCursor==='')return {...response,result:{...value,[key]:rows,nextCursor:null}};
+      if(typeof value.nextCursor!=='string')throw Error('CATALOG_PAGINATION_INVALID: malformed cursor');
       if(cursors.has(value.nextCursor))throw Error('CATALOG_PAGINATION_INVALID: repeated cursor');
       cursors.add(value.nextCursor);cursor=value.nextCursor;
     }

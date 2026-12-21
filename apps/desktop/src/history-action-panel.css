@@ -1,0 +1,29 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.hist-panel{padding:10px 16px 20px;overflow-wrap:anywhere;line-height:1.55}
+.hist-panel h3{font-size:14px;font-weight:600;margin:12px 0 6px}
+.hist-panel p{margin:8px 0}
+.hist-panel small,.hist-panel p{color:var(--ink-muted);font-size:12px}
+.hist-panel small{display:block}
+.hist-panel [role=alert]{color:var(--danger,#b43c31)}
+.hist-panel label,.hist-panel summary{cursor:pointer}
+.hist-line,.hist-panel label:not(:has(textarea)),.hist-link{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hist-line{margin:9px 0}
+.hist-panel button:not(.button-primary){border:1px solid var(--line);border-radius:8px;min-height:31px;padding:5px 10px;color:var(--ink);background:var(--surface-raised);font-size:13px}
+.hist-panel button:not(.button-primary):enabled:hover{background:var(--surface)}
+.hist-panel input[type=search],.hist-panel select,.hist-panel textarea{color:inherit;background:var(--surface-raised);border:1px solid var(--line);border-radius:8px;min-height:34px;padding:6px 8px;font:inherit}
+.hist-panel input[type=search]{min-width:0;flex:1}
+.hist-panel textarea{display:block;resize:vertical;width:100%;margin:6px 0}
+.hist-panel .hist-item:not(.button-primary){display:block;width:100%;padding:11px 6px;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0}
+.hist-item strong,.hist-item span{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:500}
+.hist-item span{font-size:12px;margin-top:3px}
+.hist-context,.hist-preview{padding:4px 12px 12px;background:var(--surface);border-radius:12px;margin:6px 0 14px}
+.hist-link{border-top:1px solid var(--line);padding-top:9px;margin-top:9px}
+.hist-link>div{flex:1;min-width:0}
+.hist-turns{max-height:43vh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.hist-turns article{padding:9px 11px;margin:0 0 6px;border-radius:8px;border:1px solid var(--line);background:var(--surface-raised)}
+.hist-turns article.selected{border-color:var(--ink-muted)}
+.hist-turns article p{color:var(--ink);white-space:pre-wrap;margin:5px 0}
+.hist-turns article b{font-weight:500;color:var(--ink-muted);margin-right:8px}
+.hist-preview .hist-turns{max-height:30vh;margin-top:9px}
+.hist-panel .button-primary{min-height:34px;font-size:13px}
+@media(pointer:coarse){.hist-panel button:not(.button-primary),.hist-panel label{min-height:42px}}

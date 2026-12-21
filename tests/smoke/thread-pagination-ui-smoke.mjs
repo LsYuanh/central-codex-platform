@@ -79,7 +79,9 @@ try {
   const editor = page.locator('[contenteditable="true"]');
   const items = page.locator('.sidebar-lists .conversation-item');
   const active = page.locator('[data-thread-id="t-0"].active');
-  const count = n => page.waitForFunction(expected => document.querySelectorAll('.sidebar-lists .conversation-item').length === expected, n);
+  // Logical set sizes include offscreen items, while the DOM stays bounded.
+  const count = n => page.waitForFunction(expected =>
+    [...document.querySelectorAll('.sidebar-lists [data-thread-count]')].reduce((total,list)=>total+Number(list.dataset.threadCount),0)===expected,n);
   await active.waitFor({ state: 'attached' });
   await count(100);
   await editor.fill('未提交的草稿');
@@ -95,7 +97,19 @@ try {
   await count(200);
   assert.deepEqual(calls, ['start', 'empty', 'middle', 'middle']);
   assert.equal(await active.locator('strong').textContent(), '对话 0');
-  assert.equal(new Set(await items.evaluateAll(list => list.map(el => el.dataset.threadId))).size, 200);
+  const ids=await page.locator('.sidebar-lists').evaluate(async root=>{
+    const seen=new Set();
+    for(let top=0;;top+=Math.max(1,Math.floor(root.clientHeight*.8))){
+      root.scrollTop=top;
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+      const mounted=[...root.querySelectorAll('[data-thread-id]')].map(row=>row.dataset.threadId);
+      if(new Set(mounted).size!==mounted.length)throw Error('duplicate conversation in viewport');
+      for(const id of mounted)seen.add(id);
+      if(root.scrollTop+root.clientHeight>=root.scrollHeight-1)break;
+    }
+    return [...seen];
+  });
+  assert.deepEqual(new Set(ids),new Set(rows.slice(0,200).map(item=>item.id)));
   await search.fill('MaNgO');
   await count(0);
   await scan.click();

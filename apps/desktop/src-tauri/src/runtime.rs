@@ -676,6 +676,10 @@ mod tests {
         assert!(env::var_os("CODEXIA_LOCAL_AGENT_PATH").is_some());
         assert!(env::var_os("CODEXIA_GATEWAY_AGENT_URL").is_none());
         assert!(env::var_os("CODEXIA_WORKSPACE_ROOT").is_none());
+        // Keep the lifecycle-only test on an owned loopback port. No real
+        // gateway or configured LAN address is needed for these IPC checks.
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = format!("ws://{}/ws", local.local_addr().unwrap());
         let temp = tempfile::tempdir().unwrap();
         let root_a = temp.path().join("workspace-a");
         let root_b = temp.path().join("workspace-b");
@@ -686,7 +690,7 @@ mod tests {
         let suggested_runtime = DesktopRuntime::with_options(
             suggested_path.clone(),
             DesktopConfig {
-                gateway_url: "ws://central.example:4510/ws".into(),
+                gateway_url: gateway.clone(),
                 user_id: "automatic-user".into(),
                 device_id: format!("automatic-device-{}", std::process::id()),
                 workspace_root: suggested_root.to_string_lossy().into_owned(),
@@ -703,7 +707,7 @@ mod tests {
         drop(suggested_runtime);
         let path = temp.path().join("desktop-runtime-v1.json");
         let config = DesktopConfig {
-            gateway_url: "ws://central.example:4510/ws".into(),
+            gateway_url: gateway.clone(),
             user_id: "runtime-smoke".into(),
             device_id: format!("runtime-smoke-{}", std::process::id()),
             workspace_root: root_a.to_string_lossy().into_owned(),

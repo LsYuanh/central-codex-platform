@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.voice-trigger {
+  flex:none;
+  display:inline-grid;
+  place-items:center;
+  width:32px;
+  height:32px;
+  padding:0;
+  border:0;
+  border-radius:50%;
+  background:none;
+  color:var(--ink);
+  cursor:pointer;
+}
+.voice-trigger:disabled { opacity:.5; cursor:default; }
+.voice-trigger:not(:disabled):hover { background:var(--hover); }
+.voice-dialog {
+  color:var(--ink);
+  background:var(--surface-raised);
+  width:min(450px,90vw);
+  max-height:86vh;
+  overflow:auto;
+  padding:22px;
+  border:1px solid var(--line);
+  border-radius:16px;
+  box-shadow:0 18px 56px rgb(0 0 0 / .12);
+  font-size:14px;
+}
+.voice-dialog[open] { display:grid; gap:14px; grid-template-columns:minmax(0,1fr); }
+.voice-dialog::backdrop { background:rgb(0 0 0 / .25); }
+.voice-dialog p { margin:0; color:var(--ink-muted); line-height:1.6; }
+.voice-dialog p[role=alert], .voice-dialog .voice-stop, .voice-level strong { color:var(--warning,#cc3c35); }
+.voice-dialog :is(select,textarea,button) { min-width:0; padding:8px; border:1px solid var(--line); border-radius:9px; background:var(--surface); color:inherit; font:inherit; }
+.voice-dialog textarea { resize:vertical; user-select:text; line-height:1.55; }
+.voice-dialog button { cursor:pointer; }
+.voice-dialog button:disabled { opacity:.55; cursor:default; }
+.voice-controls,.voice-level { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.voice-level meter { flex:1; min-width:100px; }
+.voice-level strong::before { content:""; display:inline-block; width:8px; height:8px; margin-right:7px; background:#cc3c35; border-radius:50%; }
+.voice-dialog .voice-insert { color:var(--surface-raised); background:var(--ink); }

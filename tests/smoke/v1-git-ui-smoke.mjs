@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+// Real client Git and Local Agent. The desktop uses only the loopback UI relay.
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fixture, edited, secret } from './v1-git-fixture.mjs';
+import { startV1Workbench } from '../support/v1-workbench.mjs';
+
+const { repo, root, git, env } = await fixture();
+const en = process.argv.includes('--en');
+const t = (zh,english)=>en?english:zh;
+await writeFile(join(repo,'alpha.txt'),edited);
+await writeFile(join(repo,'beta 名称.txt'),'unselected staged work\n');
+git(repo,'add','--','beta 名称.txt');
+const desktop = await startV1Workbench({workspaceRoot:repo,env,language:en?'en':'zh-CN'});
+const { page, output, calls, errors, native } = desktop;
+const shot = name => page.screenshot({path:join(output,'git-'+name+'.png'),animations:'disabled'});
+const panel=page.locator('.git-panel');
+const wait = () => page.locator('.git-panel[aria-busy="false"]').waitFor();
+const button = label => panel.getByRole('button',{name:label,exact:true});
+const confirm=page.getByTestId('git-confirm');
+try {
+  await desktop.openPanel('git');
+  await page.getByTestId('git-summary').waitFor();
+  await wait();
+  await panel.locator('[data-git-file="alpha.txt"]').click();
+  await page.getByTestId('git-lines').waitFor();
+  const hunks=panel.locator('.git-lines input[type=checkbox]');
+  assert.equal(await hunks.count(),2);
+  await hunks.nth(0).check();
+  await panel.locator('.git-lines [data-kind=add] button').first().click();
+  await panel.getByLabel(t('审查依据','Review evidence')).fill('Synthetic review note');
+  await button(t('保存意见','Save note')).click();
+  await page.getByTestId('git-review').waitFor();
+  assert.match(await page.getByTestId('git-review').innerText(),/Synthetic review note/);
+  await shot('review');
+  await button(t('暂存所选块 (1)','Stage hunks (1)')).click();
+  await wait();
+  assert.match(git(repo,'diff','--cached'),/chosen-first/);
+  assert.doesNotMatch(git(repo,'diff','--cached'),/chosen-second/);
+  await panel.locator('[data-git-scope="index"]').click();
+  await panel.getByRole('checkbox',{name:t('选择提交','Include in commit')+' alpha.txt'}).check();
+  await panel.getByLabel(t('提交说明','Commit message')).fill('isolated UI commit');
+  await page.getByTestId('git-commit').click();
+  const prompt=panel.getByRole('dialog');
+  await prompt.waitFor();
+  assert.match(await prompt.innerText(),/alpha\.txt/);
+  assert.doesNotMatch(await prompt.innerText(),/beta/);
+  await shot('confirm');
+  await page.keyboard.press('Escape');
+  await prompt.waitFor({state:'hidden'});
+  assert.equal(calls.filter(q=>q.action==='commit').length,0);
+  await page.getByTestId('git-commit').click();
+  await confirm.click();
+  await wait();
+  assert.equal(git(repo,'log','-1','--pretty=%s'),'isolated UI commit');
+  assert.match(git(repo,'diff','--cached'),/unselected staged work/);
+  assert.match(git(repo,'diff'),/chosen-second/);
+  await panel.locator('[data-git-tab="trees"]').click();
+  await panel.locator('[data-git-tree="main"]').waitFor();
+  await panel.getByLabel(t('新工作树路径','New worktree path')).fill(join(root,'ui-tree'));
+  await panel.getByLabel(t('新分支名','New branch')).fill('task-ui');
+  await button(t('创建工作树','Create worktree')).click();
+  await confirm.click();
+  await panel.locator('[data-git-tree="task-ui"]').waitFor();
+  await shot('trees');
+  await panel.locator('[data-git-tree="task-ui"]').getByRole('button',{name:t('准备与测试','Prepare & test')}).click();
+  const prepare = panel.locator('.git-card').filter({hasText:'准备项目'});
+  await prepare.getByRole('button',{name:t('运行','Run')}).click();
+  assert(!String(await prompt.textContent()).includes(secret));
+  await confirm.click();
+  const result=page.getByTestId('git-action-output');
+  await result.waitFor();
+  const outputText=await result.innerText();
+  assert.match(outputText,/ui-tree/);
+  assert.match(outputText,/\[redacted\]/);
+  assert(!outputText.includes(secret));
+  await button(t('返回原目录','Return to original folder')).click();
+  await panel.locator('[data-git-tree="main"]').waitFor();
+  await panel.locator('[data-git-tab="remote"]').click();
+  await button(t('推送','Push')).click();
+  await prompt.waitFor();
+  assert.match(await prompt.innerText(),/local-only\.git/);
+  assert.match(await prompt.innerText(),/refs\/heads\/main/);
+  await page.keyboard.press('Escape');
+  assert.equal(calls.filter(q=>q.action==='push').length,0);
+  await panel.locator('[data-git-tab="changes"]').click();
+  await panel.locator('[data-git-scope="worktree"]').click();
+  await panel.locator('[data-git-file="alpha.txt"]').click();
+  await page.getByTestId('git-lines').waitFor();
+  await page.evaluate(()=>{document.documentElement.dataset.theme='dark';document.documentElement.style.colorScheme='dark';});
+  await shot('dark');
+  if(!native) {
+    await page.setViewportSize({width:420,height:700});
+    await shot('narrow');
+    assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'panel overflow');
+  }
+  assert.deepEqual(errors,[]);
+  console.log(JSON.stringify({ok:true,test:'V1_GIT_UI_OK',native,en,output,operations:calls.filter(q=>q.family==='git').map(q=>q.action)}));
+} catch(error) {
+  await shot('failed').catch(()=>{});
+  console.log(JSON.stringify({output,calls:calls.map(q=>q.action??q.operation),errors,body:(await panel.textContent().catch(()=>''))?.slice(0,1000)}));
+  throw error;
+} finally {
+  await desktop.close();
+}

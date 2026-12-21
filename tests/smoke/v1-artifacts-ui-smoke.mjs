@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+// Synthetic files only. Real Agent + loopback workbench. Do not launch external apps.
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { readFile,writeFile } from 'node:fs/promises';
+import { startV1Workbench } from '../support/v1-workbench.mjs';
+const en=process.argv.includes('--en'),tr=(zh,english)=>en?english:zh;
+const desktop=await startV1Workbench({language:en?'en':'zh-CN'});
+const {page,output,root,errors,native,call}=desktop;
+const panel=page.locator('.artifact-panel'),preview=panel.getByTestId('artifact-preview');
+const button=(zh,english)=>panel.getByRole('button',{name:tr(zh,english),exact:true});
+const click=(zh,english)=>button(zh,english).click();
+const input=(zh,english)=>panel.getByLabel(tr(zh,english),{exact:true});
+const wait=()=>page.locator('.artifact-panel[aria-busy=false]').waitFor();
+const shot=name=>page.screenshot({path:join(output,'artifact-'+name+'.png'),animations:'disabled'});
+const dialog=panel.getByRole('dialog');
+const name='sample.md';
+const destination=join(root,name);
+const changed='## Changed\n\nsecond revision';
+const create=async(name,content)=>{
+  await click('新建','Create');
+  await input('文件名','File name').fill(name);
+  await input('内容','Content').fill(content);
+  await click('创建版本','Create revision');
+  await preview.waitFor();
+  await wait();
+};
+try{
+  await desktop.openPanel('artifacts');
+  await wait();
+  await create(name,'# First\n\ninitial revision');
+  assert.match(await preview.innerText(),/initial revision/);
+  await click('编辑','Edit');
+  await input('编辑源文件','Edit source').fill(changed);
+  await click('保存新版本','Save revision');
+  await preview.waitFor();
+  assert.match(await preview.innerText(),/second revision/);
+  await click('历史','History');
+  await panel.locator('.art-version').first().waitFor();
+  assert.equal(await panel.locator('.art-version').count(),2);
+  await shot('history');
+
+  await click('导出','Export');
+  await input('保存路径','Destination').fill(destination);
+  await click('核对并导出','Review export');
+  assert((await dialog.innerText()).includes(name));
+  await writeFile(destination,'external content');
+  await click('确认导出','Confirm export');
+  await panel.getByRole('alert').waitFor();
+  assert.equal(await readFile(destination,'utf8'),'external content');
+  await shot('conflict');
+  await click('核对并导出','Review export');
+  await click('确认覆盖','Confirm overwrite');
+  await button('本机打开','Open locally').waitFor();
+  assert.equal(await readFile(destination,'utf8'),changed);
+  await click('本机打开','Open locally');
+  await dialog.waitFor();
+  assert((await dialog.innerText()).includes(name));
+  await click('取消','Cancel');
+  assert(!desktop.calls.some(q=>q.family==='artifacts'&&q.action==='open'));
+  await writeFile(destination,'external edit');
+  await click('检查变化','Check changes');
+  await click('将外部修改导入为新版本','Import external edits as a revision');
+  await click('保存新版本','Save revision');
+  await preview.waitFor();
+  assert.match(await preview.innerText(),/external edit/);
+
+  await click('全部产物','All artifacts');
+  await click('导入','Import');
+  await input('本机路径','Local path').fill(destination);
+  await click('核对原件','Review original');
+  await click('导入快照','Import snapshot');
+  await preview.waitFor();
+  assert.match(await preview.innerText(),/external edit/);
+
+  await click('全部产物','All artifacts');
+  await create('static.html','<h2>Static preview</h2><script>window.fixtureExecuted=true</script><iframe srcdoc="<b>hidden</b>"></iframe><a href="https://example.invalid/">link</a>');
+  assert.match(await preview.innerText(),/Static preview/);
+  assert.equal(await preview.locator('script,iframe,a,object').count(),0);
+  assert(!await page.evaluate(()=>window.fixtureExecuted));
+  await click('全部产物','All artifacts');
+  await create('shape.svg','<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 30"><script>window.fixtureExecuted=true</script><rect width="50" height="16" fill="#184a3d"/><text x="54" y="14">Demo</text></svg>');
+  const src=await preview.locator('img').getAttribute('src');
+  assert(!decodeURIComponent(src).includes('fixtureExecuted'));
+  await shot('graphic');
+  await click('全部产物','All artifacts');
+  await create('deck.pptx','Intro\nFirst slide\n---\nResults\nLast slide');
+  await click('下一项','Next');
+  await wait();
+  assert.match(await preview.innerText(),/Last slide/);
+  await panel.locator('.art-extract summary').click();
+  await click('提取为新产物','Extract to new artifact');
+  await panel.locator('.art-title strong').filter({hasText:'deck.2-2.md'}).waitFor();
+  assert.match(await preview.innerText(),/Last slide/);
+  await shot('range');
+  assert.equal((await call('artifacts','list')).total,6);
+  assert.deepEqual(errors,[]);
+  console.log('Passed artifact editing, conflict, import, inert previews and Office range',native?'Tauri':'browser',en?'en':'zh',output);
+}catch(error){
+  console.error('Synthetic panel state',await panel.innerText({timeout:1000}).catch(()=>'unavailable'),output);
+  await shot('error').catch(()=>{});
+  throw error;
+}finally{await desktop.close();}

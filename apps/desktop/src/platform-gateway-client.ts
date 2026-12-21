@@ -19,11 +19,13 @@ type GatewayEnvelope = {
   name?: string;
   method?: string;
   kind?: "approval" | "user-input" | "tool-call";
+  status?: string;
   sequence?: number;
   agent?: string;
   agentInfo?: unknown;
   deviceId?: string;
   lastHeartbeatAt?: string;
+  capabilityRevision?: string;
 };
 
 type PlatformGatewayClientOptions = {
@@ -177,7 +179,8 @@ export class PlatformGatewayClient implements RpcClient {
       const timer = window.setTimeout(() => {
         this.pending.delete(requestId);
         reject(new UiError("{{p0}} 请求超时", { p0: operation }));
-      }, operation === "conversation.turn.create" ? 110_000 : 60_000);
+      }, operation === "conversation.turn.create" ? 110_000 :
+        operation === "workbench.action" ? (params.action === "action.run" ? 650_000 : 175_000) : 60_000);
       this.pending.set(requestId, { resolve, reject, timer });
       socket.send(JSON.stringify({ type: "request", requestId, operation, payload: params }));
     });
@@ -246,7 +249,9 @@ export class PlatformGatewayClient implements RpcClient {
       if (message.ok === false) {
         const error=message.error??t("中央测试网关请求失败");
         if(terminalIdentityError(error))this.stopReconnect();
-        pending.reject(connectionError(error));
+        // A negative RPC reply is distinct from a local timeout or disconnect.
+        // Only the former plus an absent submission can prove non-dispatch.
+        pending.reject(Object.assign(connectionError(error), { gatewayRejected: true }));
         const code=gatewayAuthCode(error);
         if(code&&this.socket instanceof NativeGatewaySocket){this.socket.failureError=code;this.socket.close();}
       }
@@ -260,7 +265,7 @@ export class PlatformGatewayClient implements RpcClient {
     }
     if (message.type === "approval.resolved") {
       if (!this.acceptSequence(message.sequence)) return;
-      this.emit({ method: "serverRequest/resolved", params: { requestId: message.requestId }, sequence: message.sequence });
+      this.emit({ method: "serverRequest/resolved", params: { requestId: message.requestId, status: message.status }, sequence: message.sequence });
       return;
     }
     if (message.type === "gateway.ready") {
@@ -271,7 +276,7 @@ export class PlatformGatewayClient implements RpcClient {
     if (message.type === "event") {
       if (this.acceptSequence(message.sequence)) this.emit(normalizeEvent(message));
     }
-    if (message.type === "device.status") this.emit({ method: "device/status", params: { agent: message.agent, deviceId:message.deviceId, agentInfo: message.agentInfo, lastHeartbeatAt: message.lastHeartbeatAt } });
+    if (message.type === "device.status") this.emit({ method: "device/status", params: { agent: message.agent, deviceId:message.deviceId, agentInfo: message.agentInfo, lastHeartbeatAt: message.lastHeartbeatAt, capabilityRevision:message.capabilityRevision } });
   }
 
   private acceptSequence(sequence: number | undefined): boolean {
@@ -300,6 +305,13 @@ function operationForMethod(method: string): string | undefined {
   return {
     initialize: "session.initialize",
     "model/list": "model.list",
+    "agent/action": "agent.action",
+    "schedule/action": "schedule.action",
+    "history/action": "history.action",
+    "memory/action": "memory.action",
+    "capability/list": "capability.list",
+    "workbench/action": "workbench.action",
+    "workbench/cancel": "workbench.cancel",
     "collaborationMode/list": "collaboration.list",
     "thread/goal/get": "conversation.goal.get",
     "thread/permissions/set": "conversation.permissions.set",

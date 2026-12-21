@@ -87,7 +87,7 @@ export function TurnConversation({ group, timing, running, now, executions, rend
     </div>;
     return renderMessage(row);
   };
-  return <section className="conversation-turn" aria-label={t("本轮对话")}>
+  return <section className="conversation-turn" aria-label={t("本轮对话")} data-turn-id={group.turnId} tabIndex={-1}>
     {leading.map(renderMessage)}
     {showHeader && <div className="turn-process-header">
       <button type="button" className="turn-process-toggle" aria-label={t("{{p0}}处理过程", { p0: open ? t("收起") : t("展开") })} aria-expanded={open} aria-controls={contentId}

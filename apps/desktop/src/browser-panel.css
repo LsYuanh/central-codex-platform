@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.browser-panel,.browser-panel :is(form:not(.browser-row),.browser-location,.browser-response,.browser-capture) {
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  align-content:start;
+  gap:10px;
+  min-width:0;
+}
+.browser-panel { padding:14px; color:var(--ink); overflow-wrap:anywhere; font-size:13px; }
+.browser-panel p { margin:0; color:var(--ink-muted); line-height:1.6; }
+.browser-panel :is(small,code) { font-size:12px; color:var(--ink-muted); }
+.browser-panel code { user-select:text; overflow-wrap:anywhere; }
+.browser-panel p.browser-alert { color:var(--warning); }
+.browser-location,.browser-response { border-radius:9px; background:var(--surface); padding:12px; }
+.browser-response pre { white-space:pre-wrap; max-height:33vh; overflow:auto; margin:0; user-select:text; font:inherit; line-height:1.6; }
+.browser-row { display:flex; flex-wrap:wrap; gap:8px; min-width:0; align-items:center; }
+.browser-row>:is(input:not([type=checkbox]),select,span) { flex:1 1 110px; min-width:0; }
+.browser-panel :is(input:not([type=checkbox]),select,button) {
+  min-width:0;
+  min-height:32px;
+  max-width:100%;
+  padding:6px 9px;
+  font:inherit;
+  border:1px solid var(--line);
+  border-radius:8px;
+  color:var(--ink);
+  background:var(--surface-raised);
+}
+.browser-panel button { cursor:pointer; }
+.browser-panel :disabled { cursor:default; opacity:.6; }
+.browser-panel button:not(:disabled):hover { background:var(--hover); }
+.browser-network { border-top:1px solid var(--line); padding:12px 0; }
+.browser-network summary { font-weight:500; cursor:pointer; }
+.browser-network[open]>:not(summary), .browser-panel dialog .browser-row { margin-top:10px; }
+.browser-panel dialog p { margin:10px 0; }
+.browser-source { display:grid; gap:5px; text-align:left; overflow-wrap:anywhere; }
+.browser-screen { position:relative; user-select:none; cursor:crosshair; touch-action:none; overflow:hidden; border-radius:6px; outline:1px solid var(--line); }
+.browser-screen img { display:block; width:100%; height:auto; }
+.browser-screen span { position:absolute; pointer-events:none; outline:2px solid #d12455; background:rgb(209 36 85 / 15%); }

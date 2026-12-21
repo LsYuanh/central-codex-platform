@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { t, useLocale, message as uiMessage, errorMessage, UiError, useMessageState } from "./i18n";
+import { t, useLocale, currentLanguage, message as uiMessage, errorMessage, UiError, useMessageState } from "./i18n";
 
 import { invoke } from "./native-invoke";
 import { isTauri } from "@tauri-apps/api/core";
@@ -9,7 +9,7 @@ import { UiIcon } from "./UiIcon";
 import { CopyButton, fileDescription } from "./result-controls";
 import { checkLocalFile, revealLocalFile, useFullImage } from "./file-preview";
 import { ImageViewer } from "./ImageViewer";
-import type { AttachmentRef, MessageAttachment } from "../../../packages/agentrpc-types/src/index";
+import type { AttachmentRef, MessageAttachment, OutputArtifact } from "../../../packages/agentrpc-types/src/index";
 export type { AttachmentRef, MessageAttachment };
 export type DraftAttachment = Partial<AttachmentRef> & {id:string; name:string; source:AttachmentRef["source"]; preview?:string; clipboard?:File; error?:string};
 export const localAttachment = <T,>(method:string, params:Record<string,unknown> = {}) => invoke<T>("attachment_request",{method,params});
@@ -20,6 +20,24 @@ export function useAttachments(locked:boolean, enabled:boolean) {
   const [error,setError]=useMessageState("");
   const [adding,setAdding]=useState(false);
   const guard=useRef(false);
+  const addReference=async(output:OutputArtifact,stillCurrent:()=>boolean)=>{
+    if(locked||guard.current||!enabled||!stillCurrent())throw new UiError("连接已变化，消息尚未发出，草稿已保留。");
+    guard.current=true;setAdding(true);setError("");
+    try{
+      // Reopen only a verified version on its original Local Agent. Neither
+      // the compressed preview nor a central generation path is a reference.
+      await checkLocalFile(output);
+      const stat=await localAttachment<AttachmentRef>("file/stat",{path:output.path});
+      if(stat.kind!=="image"||stat.version!==output.version||output.bytes!==undefined&&stat.bytes!==output.bytes)
+        throw new UiError("文件已变化，请重新提供最新文件");
+      let preview:string|undefined,error:string|undefined;
+      try{preview=(await localAttachment<{url:string}>("attachment/preview",{path:stat.path,version:stat.version})).url;}
+      catch(reason){error=String(reason);}
+      if(!stillCurrent())throw new UiError("连接已变化，消息尚未发出，草稿已保留。");
+      const draft:DraftAttachment={...stat,id:crypto.randomUUID(),source:"localFile",preview,error};
+      setDrafts(current=>current.some(item=>item.path===draft.path&&item.version===draft.version)?current:[...current,draft]);
+    }finally{guard.current=false;setAdding(false);}
+  };
   const addPaths=useCallback(async(paths:string[])=>{
     if(locked || guard.current || !enabled)return;
     if(!isTauri()){setError(uiMessage("请在桌面客户端添加本机附件"));return;}
@@ -90,12 +108,23 @@ export function useAttachments(locked:boolean, enabled:boolean) {
     {error&&<p role="alert" className="attachment-error-text">{error}</p>}
     {drafts.length>0&&<p className="attachment-notice">{t("点击发送后，附件内容会经中央推理链路处理。普通文件按需读取。")}</p>}
   </>;
-  return {drafts,setDrafts,prepare,paste,controls,pickFiles,pickerDisabled:locked||adding||!enabled,adding};
+  return {drafts,setDrafts,prepare,paste,controls,pickFiles,addReference,pickerDisabled:locked||adding||!enabled,adding};
 }
 
 export function MessageAttachments({attachments}:{attachments:MessageAttachment[]}) {
   useLocale();
   return <div className="attachment-list">{attachments.map(attachment=><HistoryAttachment key={attachment.id} attachment={attachment}/>)}</div>;
+}
+
+function AttachmentState({file}:{file:MessageAttachment}){
+  const en=currentLanguage()==="en";
+  const state={referenced:t("仅引用，尚未读取"),read:t("已读取"),partial:t("部分已读取"),failed:t("读取失败"),unavailable:t("源文件不可用")}[file.state];
+  const uploaded=file.transfer==="uploaded"?(en?"Uploaded to central":"已上传至中央"):"";
+  const read=file.kind==="image"&&uploaded?"":state;
+  const rejected=file.providerStatus==="rejected"?(en?"Provider rejected this input":"提供方拒绝了本次输入"):"";
+  const cursor=file.state==="partial"&&file.readThrough;
+  const range=cursor?(en?`Through section ${cursor.section}, byte ${cursor.offset}`:`已读至第 ${cursor.section} 节第 ${cursor.offset} 字节`):"";
+  return <small role="status">{[uploaded,read,range,rejected].filter(Boolean).join(" · ")}</small>;
 }
 function HistoryAttachment({attachment}:{attachment:MessageAttachment}){
   useLocale();
@@ -118,7 +147,7 @@ function HistoryAttachment({attachment}:{attachment:MessageAttachment}){
   const reveal = async () => { setBusy(true); setError(""); try { await revealLocalFile(attachment); } catch (reason) { setError(errorMessage(reason)); } finally { setBusy(false); } };
   return <><div className="attachment-card" title={t("来源设备：{{p0}}", { p0: attachment.deviceId })}>
     {preview?<button className="result-image-button" type="button" disabled={viewer.busy} aria-label={t("放大图片 {{p0}}", { p0: attachment.name })} onClick={()=>void viewer.open()}><img src={preview} alt={attachment.name}/></button>:<span className="attachment-file-icon"><UiIcon name="file" /></span>}
-    <div><strong title={attachment.name}>{attachment.name}</strong><small>{fileDescription(attachment)}</small><small role="status">{({referenced:t("仅引用，尚未读取"),read:t("已读取"),partial:t("部分已读取"),failed:t("读取失败"),unavailable:t("源文件不可用")}[attachment.state])}</small><details className="attachment-location"><summary>{t("文件位置")}</summary><p>{attachment.path}</p></details><div className="attachment-actions"><CopyButton text={attachment.path} label={t("复制路径")}/><button className="result-control" type="button" disabled={busy} onClick={()=>void reveal()}>{t("打开所在目录")}</button>{attachment.kind==="image"&&error&&<button className="result-control" type="button" onClick={()=>void reload()} disabled={busy}>{t("重新读取预览")}</button>}</div>{(error||viewer.error)&&<p className="attachment-error-text" role="alert">{error||viewer.error}</p>}{(busy||viewer.busy)&&<small role="status">{t("正在读取…")}</small>}</div>
+    <div><strong title={attachment.name}>{attachment.name}</strong><small>{fileDescription(attachment)}</small><AttachmentState file={attachment}/><details className="attachment-location"><summary>{t("文件位置")}</summary><p>{attachment.path}</p></details><div className="attachment-actions"><CopyButton text={attachment.path} label={t("复制路径")}/><button className="result-control" type="button" disabled={busy} onClick={()=>void reveal()}>{t("打开所在目录")}</button>{attachment.kind==="image"&&error&&<button className="result-control" type="button" onClick={()=>void reload()} disabled={busy}>{t("重新读取预览")}</button>}</div>{(error||viewer.error)&&<p className="attachment-error-text" role="alert">{error||viewer.error}</p>}{(busy||viewer.busy)&&<small role="status">{t("正在读取…")}</small>}</div>
   </div>{viewer.full&&<ImageViewer url={viewer.full} name={attachment.name} onClose={viewer.close} returnFocus={viewer.returnFocus}/>}</>;
 }
 function sizeLabel(bytes?:number){return bytes===undefined?t("大小待确认"):bytes<1024?`${bytes} B`:bytes<1024*1024?`${(bytes/1024).toFixed(1)} KB`:`${(bytes/1024/1024).toFixed(1)} MB`;}

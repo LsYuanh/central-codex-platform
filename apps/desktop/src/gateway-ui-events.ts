@@ -26,6 +26,7 @@ export interface ApprovalRequest {
   kind: "approval" | "user-input" | "tool-call" | "other"; threadId?: string;
 }
 export interface PlatformCapabilities {
+  catalog?: boolean;
   planMode?: boolean;
   deviceApproval?: boolean;
   goals?: boolean;
@@ -106,6 +107,7 @@ export function normalizeGatewayUiEvent(message: AppServerMessage, now = Date.no
   }
   if (message.method === "gateway/capabilities") {
     const capabilities: PlatformCapabilities = {};
+    if (typeof record(p.catalog).revision === "string") capabilities.catalog = true;
     for (const key of ["planMode", "goals", "deviceApproval", "projects", "skills", "remoteWorkspace", "imageGeneration", "plugins", "subagents"] as const) {
       if (typeof p[key] === "boolean") capabilities[key] = p[key];
     }

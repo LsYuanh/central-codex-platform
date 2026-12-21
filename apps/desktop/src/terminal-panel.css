@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.terminal-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--canvas);
+  padding: 12px;
+  font: inherit;
+  font-size: 13px;
+}
+.terminal-panel p { margin: 0; overflow-wrap: anywhere; }
+.terminal-panel > :not(.terminal-viewport) { flex-shrink: 0; }
+.terminal-tools, .terminal-actions, .terminal-confirm, .terminal-detail, .terminal-stream-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.terminal-panel :is(button, select, input, textarea) {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 31px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 5px 9px;
+}
+.terminal-panel button { cursor: pointer; }
+.terminal-panel button:hover:not(:disabled) { background: var(--hover); }
+.terminal-panel button.terminal-primary { color: var(--on-primary); background: var(--primary); }
+.terminal-panel button.terminal-primary:hover:not(:disabled) { background: var(--primary-hover); }
+.terminal-panel button.terminal-stop { color: var(--danger); }
+.terminal-panel :disabled { cursor: default; opacity: .55; }
+.terminal-tools select { flex: 1 1 130px; text-overflow: ellipsis; }
+.terminal-panel label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.terminal-launch { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.terminal-launch textarea { resize: vertical; font-family: "Cascadia Mono", Menlo, Consolas, monospace; }
+.terminal-actions, .terminal-stream-state { justify-content: flex-end; }
+.terminal-actions > span:first-child, .terminal-stream-state > span:first-child { margin-right: auto; color: var(--ink-muted); }
+.terminal-confirm { padding: 10px; background: var(--surface); border-radius: 9px; }
+.terminal-confirm > span { flex: 1 1 100%; overflow-wrap: anywhere; }
+.terminal-confirm > input { flex: 1 1 160px; }
+.terminal-warning { color: var(--warning); overflow-wrap: anywhere; }
+.terminal-backend, .terminal-detail, .terminal-hint, .terminal-stream-state {
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.terminal-detail code { max-width: 100%; overflow-wrap: anywhere; user-select: text; }
+.terminal-viewport {
+  flex: 1 0 190px;
+  min-width: 0;
+  min-height: 190px;
+  padding: 8px;
+  background: #14171b;
+  border-radius: 9px;
+  overflow: hidden;
+  color-scheme: dark;
+  outline-offset: -1px;
+}
+.terminal-viewport:focus-within { outline: 1px solid var(--focus); }
+.terminal-viewport .xterm { height: 100%; }
+/* Keep global composer form styles off xterm's invisible IME input. */
+.terminal-viewport .xterm textarea.xterm-helper-textarea {
+  min-width: 0;
+  min-height: 0;
+  width: 0;
+  height: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  opacity: 0;
+}
