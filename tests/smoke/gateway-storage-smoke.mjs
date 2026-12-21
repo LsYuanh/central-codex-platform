@@ -126,3 +126,25 @@ test("offline CLI backup and reverse export are equivalent, no live switch or pr
   }
   assert.deepEqual(readdirSync(out),copies);
 });
+
+test('live JSON and rehearsal reject ambiguous state without exposing or rewriting its contents',()=>{
+  const source=join(dir,'ambiguous.json');
+  const store=new JsonGatewayStore(source);
+  const encoded='{"version":1,"users":{"one":[{"id":"t","summary":{"name":"private-text","\\u006eame":"b"}}]}}';
+  const badBytes=Buffer.concat([Buffer.from('{"version":1,"users":{},"extra":"'),Buffer.from([0xff]),Buffer.from('"}')]);
+  for(const value of [encoded,'{"version":1,"users":{"a":[],"\\u0061":[]}}',
+    '{"version":1,"users":{},"n":9007199254740993}','{"version":1,"users":{},"n":1e309}',
+    '{"version":1,"users":{},"n":-0}','{"private-text":bad}',badBytes]){
+    const bytes=Buffer.from(value);
+    writeFileSync(source,bytes);
+    assert.throws(()=>new StateCatalog(store),error=>{
+      assert.match(error.message,/GATEWAY_STATE_(CORRUPT|UNREADABLE)/);
+      assert.doesNotMatch(error.message,/private-text|ambiguous\.json/);
+      return true;
+    });
+    assert.deepEqual(readFileSync(source),bytes);
+  }
+  const safe={version:1, users:{one:[],two:[]},extra:[{n:2.5},{n:2.5}],text:'"a":{}\\\n9007199254740993'+ 'x'.repeat(4*1024*1024)};
+  store.replace(safe);
+  assert.deepEqual(store.read(),safe);
+});

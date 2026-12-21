@@ -3,7 +3,7 @@
 import { closeSync, lstatSync, openSync } from "node:fs";
 import { backup, DatabaseSync, type StatementSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { parseGatewayState, type GatewayState, type GatewayStore, type ThreadEntry } from "./gateway-state.js";
+import { parseGatewayState, validateGatewayState, type GatewayState, type GatewayStore, type ThreadEntry } from "./gateway-state.js";
 import { ProjectCatalog, projectInput } from "./projects.js";
 
 type Row = Record<string, unknown>;
@@ -222,7 +222,7 @@ export class SqliteGatewayStore implements GatewayStore {
       for (const row of this.sql(this.selectThread + " ORDER BY t.user_id, t.position").iterate()) {
         users[key(row.user_id)]!.push(this.decodeThread(row));
       }
-      return parseGatewayState(JSON.stringify({ ...root,version:1,users }));
+      return validateGatewayState({ ...root,version:1,users:{...users} });
     });
   }
 

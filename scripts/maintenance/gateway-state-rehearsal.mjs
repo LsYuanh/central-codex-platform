@@ -11,27 +11,8 @@ import { parseGatewayState, writeGatewayState } from "../../services/central-gat
 function parseCopy(path) {
   if (!lstatSync(path).isFile()) throw Error("STATE_SOURCE_NOT_REGULAR");
   const raw = new TextDecoder("utf-8",{fatal:true}).decode(readFileSync(path));
-  // JSON.parse alone silently accepts repeated member names. Check decoded
-  // names (including escapes) before projecting owners into a keyed database.
-  const objects = [];
-  for (const token of raw.matchAll(/"(?:\\[\s\S]|[^"\\])*"\s*:?|[{}]/g)) {
-    const part=token[0];
-    if (part==="{") objects.push(new Set());
-    else if (part==="}") objects.pop();
-    else if (part.endsWith(":")) {
-      const name=JSON.parse(part.slice(0,-1));
-      if (objects.at(-1)?.has(name)) throw Error("STATE_DUPLICATE_KEY");
-      objects.at(-1)?.add(name);
-    }
-  }
-  const parsed=parseGatewayState(raw);
-  // A prospective migration must not silently coerce numeric extension fields.
-  JSON.parse(raw,(_k,v,context)=>{
-    if(typeof v==="number" && (!Number.isFinite(v) || (Number.isInteger(v)&&!Number.isSafeInteger(v)) ||
-      Object.is(v,-0))) throw Error("STATE_NUMBER_OUT_OF_RANGE");
-    return v;
-  });
-  return parsed;
+  // Live startup and rehearsals must reject the same ambiguous or lossy input.
+  return parseGatewayState(raw);
 }
 
 function same(a,b) {
