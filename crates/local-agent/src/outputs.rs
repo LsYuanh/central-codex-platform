@@ -255,7 +255,11 @@ impl Outputs {
             return Err("SOURCE_CHANGED".into());
         }
         if exists {
-            if super::attachments::stat(&target)?["version"] != p["expectedVersion"] {
+            // A versioned artifact may bind approval to file contents as well
+            // as metadata, including edits that preserve length and timestamp.
+            if super::attachments::stat(&target)?["version"] != p["expectedVersion"]
+                || (p["expectedSha256"].is_string() && file_hash(&target)? != p["expectedSha256"])
+            {
                 return Err("SOURCE_CHANGED".into());
             }
             temporary

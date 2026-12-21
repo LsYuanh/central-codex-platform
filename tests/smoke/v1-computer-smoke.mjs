@@ -22,7 +22,12 @@ execFileSync(join(framework,'csc.exe'),[
 const qa=spawn(exe,['0'],{windowsHide:false,stdio:['pipe','pipe','inherit']});
 const lines=createInterface({input:qa.stdout})[Symbol.asyncIterator]();
 let agent,sessionId;
-const call=(action,params={},options)=>agent.call('computer',action,params,options);
+const call=async(action,params={},options)=>{
+  // Keep the caller's stack on failures. Never put the window title, input
+  // text, control descriptions or captured image in regression diagnostics.
+  try{return await agent.call('computer',action,params,options);}
+  catch(error){throw Object.assign(Error(action+' '+error.message),{code:error.code});}
+};
 async function cmd(name) {
   if(name)qa.stdin.write(name+'\n');
   let timer;

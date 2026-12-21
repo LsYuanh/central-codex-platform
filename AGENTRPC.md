@@ -2,6 +2,12 @@
 
 # Local AgentRPC
 
+## 产物与设备回执（2026-12-21，开发分支）
+
+- `workbench/action` 的 `artifacts` 族提供 `list/history` 分页、`inspect` 核对本机路径、`create/import/revise` 创建版本、`read` 分段读取或按页预览、`export/open` 导出与系统打开。使用 `artifactId` 和不可变 `revision` 读取指定快照，修改必须基于当前版本。导入、打开前核对 `path/version/sha256`，导出传目标 `expectedVersion/expectedSha256/overwrite`。冲突先重新检查，不能把旧版预览当作已写入。
+- `receipt.list` 在经认证的原用户、设备安装和对话范围分页返回 `items` 及 `nextCursor`。可选 `status` 为 `all/succeeded/failed/unknown`，下一页原样传回 `cursor`，按开始时间和操作 ID 区分同一毫秒的记录。列表只含操作名、时间、ID 和状态。查询单条使用 `receipt.status`。旧 Agent 只报告 status 时保留按 ID 查询。
+- 设备心跳中的忙碌状态覆盖工作台活动。连接消失或缺少终态均不说明外部操作失败，重连后先核对。
+
 ## 设备扩展、浏览器和电脑操作（2026-12-21，开发分支）
 
 - `extensions` 支持 `list preview install enable disable remove rollback discover call skill.read`。安装需要预览返回的来源目录、插件 ID、完整 SHA-256、目录修订和确认。目录变更递增能力报告版本并中止活动连接器请求。MCP 调用先用指定服务和类别重新发现，按条目 ID 和描述摘要核对，失败或结果未知不重试。Agent 只接受已登记的服务，不从工具调用接收 URL、命令、令牌或原始 MCP 报文。

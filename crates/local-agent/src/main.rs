@@ -35,6 +35,7 @@ mod skills;
 #[cfg(windows)]
 mod windows_job;
 mod workbench;
+mod workbench_artifacts;
 mod workbench_browser;
 mod workbench_computer;
 mod workbench_extensions;
@@ -339,7 +340,7 @@ async fn run_connection(
                 // same credential; never replay commands from the old socket.
                 if last_pong.elapsed() > Duration::from_secs(30) { break Err("CENTRAL_CONNECTION_TIMEOUT".into()); }
                 files.lock().unwrap().expire();
-                let busy = !cancellations.lock().unwrap().is_empty();
+                let busy = !cancellations.lock().unwrap().is_empty() || workbench::active();
                 let message = versioned_message("agent.heartbeat", json!({ "state": if busy { "busy" } else { "idle" } }), None, None, None);
                 if outbound.send(message).is_err() { break Err("AgentRPC writer closed".into()); }
             }

@@ -75,7 +75,11 @@ pub fn report(revision: u64) -> Value {
             "terminal",
             "list attach read open write resize interrupt terminate forget export",
         ),
-        operations("receipt", "status"),
+        operations(
+            "artifacts",
+            "list history inspect read create import revise export open",
+        ),
+        operations("receipt", "status list"),
     ];
     // Hook subscriptions are event metadata, never an invokable model or UI tool.
     if !events.is_empty() {
@@ -183,9 +187,17 @@ impl Receipt {
                     "RECEIPT_STORAGE_UNAVAILABLE"
                 }
             })?;
-        writeln!(file, "{}", json!({"family":family,"action":action}))
-            .and_then(|_| file.sync_all())
-            .map_err(|_| "RECEIPT_STORAGE_UNAVAILABLE")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        writeln!(
+            file,
+            "{}",
+            json!({"family":family,"action":action,"startedAt":now})
+        )
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "RECEIPT_STORAGE_UNAVAILABLE")?;
         Ok(Self { path })
     }
     fn finish(&self, status: &str) -> Result<()> {
@@ -215,13 +227,110 @@ impl Receipt {
             Some("failed") => "failed",
             _ => "unknown",
         };
-        Ok(json!({"status":status,"family":header["family"],"action":header["action"]}))
+        Ok(
+            json!({"status":status,"family":header["family"],"action":header["action"],"startedAt":header["startedAt"],"operationId":operation.to_string()}),
+        )
+    }
+
+    // Scan one owner's small metadata files, retaining a bounded page in memory.
+    // A keyset cursor keeps an arriving receipt from shifting the next page.
+    fn list(
+        base: &Path,
+        owner: &str,
+        params: &Value,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Value> {
+        use std::collections::BTreeMap;
+        let page_size = params["pageSize"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
+        let filter = match params["status"].as_str().unwrap_or("all") {
+            value @ ("all" | "unknown" | "failed" | "succeeded") => value,
+            _ => return Err("RECEIPT_FILTER_INVALID".into()),
+        };
+        let before = if params["cursor"].is_null() {
+            None
+        } else {
+            let item = &params["cursor"];
+            Some((
+                item["startedAt"].as_u64().ok_or("RECEIPT_CURSOR_INVALID")?,
+                id(&item["operationId"])?,
+            ))
+        };
+        let scope = base.join("receipts").join(key(owner));
+        let buckets = match scope.read_dir() {
+            Ok(it) => it,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"items":[],"nextCursor":null}));
+            }
+            _ => return Err("RECEIPT_STORAGE_UNAVAILABLE".into()),
+        };
+        let mut rows = BTreeMap::new();
+        let mut more = false;
+        for bucket in buckets {
+            let dir = bucket.map_err(|_| "RECEIPT_STORAGE_UNAVAILABLE")?;
+            let name = dir.file_name().to_string_lossy().into_owned();
+            if name.len() != 2
+                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                || !dir.file_type().is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            for item in dir
+                .path()
+                .read_dir()
+                .map_err(|_| "RECEIPT_STORAGE_UNAVAILABLE")?
+            {
+                if *cancel.borrow() {
+                    return Err("CANCELLED".into());
+                }
+                let item = item.map_err(|_| "RECEIPT_STORAGE_UNAVAILABLE")?;
+                let Ok(operation) = Uuid::parse_str(&item.file_name().to_string_lossy()) else {
+                    continue;
+                };
+                if !item.file_type().is_ok_and(|t| t.is_file())
+                    || item.path() != Self::path(base, owner, operation)
+                {
+                    continue;
+                }
+                let mut status = Self::status(base, owner, operation)?;
+                if status["status"] == "notFound" || (filter != "all" && status["status"] != filter)
+                {
+                    continue;
+                }
+                let at = status["startedAt"].as_u64().unwrap_or_else(|| {
+                    item.metadata()
+                        .ok()
+                        .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+                        .and_then(|v| v.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or_default()
+                });
+                let pos = (at, operation);
+                if before.is_some_and(|key| pos >= key) {
+                    continue;
+                }
+                status["startedAt"] = json!(at);
+                rows.insert(pos, status);
+                if rows.len() > page_size {
+                    rows.pop_first();
+                    more = true;
+                }
+            }
+        }
+        let cursor = if more {
+            rows.first_key_value().map(
+                |((started, operation), _)| json!({"startedAt":started,"operationId":operation.to_string()}),
+            )
+        } else {
+            None
+        };
+        Ok(json!({"items":rows.into_values().rev().collect::<Vec<_>>(),"nextCursor":cursor}))
     }
 }
 
 fn mutates(family: &str, action: &str) -> bool {
     // A terminal session rejects repeated input by its own monotonic sequence.
     match family {
+        "artifacts" => !matches!(action, "list" | "history" | "inspect" | "read"),
         "extensions" => !matches!(action, "list" | "preview" | "skill.read"),
         "files" => matches!(action, "open" | "reveal"),
         "terminal" => matches!(action, "open" | "export" | "terminate" | "forget"),
@@ -263,12 +372,18 @@ pub async fn call(
     if *cancel.borrow() {
         return Err("CANCELLED".into());
     }
+    if family == "receipt" && action == "list" {
+        let (base, owner, params) = (home()?, owner.to_owned(), params.clone());
+        return tokio::task::spawn_blocking(move || Receipt::list(&base, &owner, &params, &cancel))
+            .await
+            .map_err(|_| "RECEIPT_STORAGE_UNAVAILABLE")?;
+    }
     if family == "receipt" && action == "status" {
         return Receipt::status(&home()?, owner, id(&params["operationId"])?);
     }
     if !matches!(
         family,
-        "files" | "terminal" | "git" | "browser" | "computer" | "extensions"
+        "files" | "terminal" | "git" | "browser" | "computer" | "extensions" | "artifacts"
     ) {
         return Err("WORKBENCH_UNSUPPORTED".into());
     }
@@ -278,6 +393,7 @@ pub async fn call(
         None
     };
     let result = match family {
+        "artifacts" => crate::workbench_artifacts::call(root, owner, action, params, cancel).await,
         "extensions" => {
             crate::workbench_extensions::call(root, owner, action, params, cancel).await
         }
@@ -290,6 +406,8 @@ pub async fn call(
     };
     if let Some(receipt) = receipt {
         let status = match &result {
+            Ok(v) if v["accepted"] == false || v["result"]["isError"] == true => "failed",
+            Ok(v) if matches!(v["status"].as_str(), Some("unknown" | "partial")) => "unknown",
             Ok(_) => "succeeded",
             Err(err)
                 if ["UNKNOWN", "CANCEL", "TIMEOUT", "PARTIAL", "DISCONNECT"]
@@ -330,6 +448,45 @@ mod tests {
         );
         assert!(Receipt::begin(base, "one", op, "git", "commit").is_err());
     }
+    #[test]
+    fn receipt_keyset_covers_all_rows_without_cross_owner_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let (sender, cancel) = watch::channel(false);
+        let mut expected = std::collections::HashSet::new();
+        for i in 0..7 {
+            let id = Uuid::new_v4();
+            expected.insert(id);
+            let r = Receipt::begin(base, "one", id, "git", "commit").unwrap();
+            if i % 2 == 0 {
+                r.finish("succeeded").unwrap();
+            }
+        }
+        Receipt::begin(base, "other", Uuid::new_v4(), "git", "push").unwrap();
+        let mut cursor = Value::Null;
+        loop {
+            let result =
+                Receipt::list(base, "one", &json!({"pageSize":2,"cursor":cursor}), &cancel)
+                    .unwrap();
+            for row in result["items"].as_array().unwrap() {
+                assert!(expected.remove(&id(&row["operationId"]).unwrap()));
+                assert_eq!(row["action"], "commit");
+            }
+            cursor = result["nextCursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert!(expected.is_empty());
+        let uncertain = Receipt::list(base, "one", &json!({"status":"unknown"}), &cancel).unwrap();
+        assert_eq!(uncertain["items"].as_array().unwrap().len(), 3);
+        sender.send(true).unwrap();
+        assert_eq!(
+            Receipt::list(base, "one", &json!({}), &cancel).unwrap_err(),
+            "CANCELLED"
+        );
+    }
+
     #[test]
     fn owner_requires_all_binding_dimensions() {
         let mut v = json!({"__remoteWorkspace":{"userId":"alice","deviceId":"pc","deviceKey":"key"},"__threadId":"t","__sessionOwner":r#"["alice","pc","key","t"]"#});
