@@ -15,6 +15,16 @@ and protocol archives. `upstream/LICENSE`, `upstream/NOTICE` and
 `upstream/Cargo.lock` preserve upstream license notices and the exact dependency inventory.
 The source tar, extracted repository, build products and logs are excluded by `.gitignore`.
 
+## 运行时能力差异（2026-12-21）
+
+网关只暴露已经适配的业务操作。`check-runtime-schema.mjs` 在原有压缩包摘要、基线、提交号及人工评审约束下，附带稳定与实验协议的 `capabilityReport`。对已评审版本，可另运行下列只读对照，参数目录都指向对应源码的 `codex-rs/app-server-protocol/schema/precomputed`。
+
+```powershell
+node harness/runtime-capabilities.mjs 0.169.1 <旧目录> 0.177.4 <新目录> <新的报告文件>
+```
+
+工具会沿方法引用的定义计算差异，记录方向、方法、增删改和对应能力。未归类项目进入 M06 待核对。输出路径必须尚不存在。遇到新增环境、进程、文件、插件或归属字段，负责该能力的开发者需要核对执行位置、权限、兼容回退和真机证据。发现变更不会自动放开中央操作。2026-12-21 已按已评审摘要在 Windows 对照，稳定协议 30 项、实验协议 51 项有差异。0.177.4 的环境接入依赖上游环境和原生资源，当前补丁未开放任意环境注册或中央系统操作，继续采用受管的远程工具和平台工作台。
+
 ## Build and protocol
 
 ### Mac App Server 0.177.4 for GPT-6.3 Astra (2026-12-14)

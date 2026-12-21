@@ -6,6 +6,7 @@ import {zstdDecompressSync} from 'node:zlib';
 import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
+import {methodDiff} from './runtime-capabilities.mjs';
 export function changedContracts(baseline,candidate) {
   return Object.entries(baseline.json_schema).filter(([key,value])=>!candidate.json_schema?.[key]||!isDeepStrictEqual(JSON.parse(value),JSON.parse(candidate.json_schema[key]))).map(([key])=>key);
 }
@@ -15,7 +16,8 @@ export function schemaReviewMatches(review,candidate,mode,baseSha256,sha256) {
 }
 export function checkRuntimeSchema(source,output,candidate) {
   const pin=JSON.parse(readFileSync(new URL('./upstream.json',import.meta.url)));
-  const changes={};
+  const changes={capabilityReport:{baseVersion:pin.version,candidateVersion:candidate?.version,
+    candidateCommit:candidate?.commit,automaticEnablement:false,modes:{}}};
   let review,unreviewed=false,reviewMatched=true;
   if(candidate){
     if(!/^\d+\.\d+\.\d+$/.test(candidate.version)||! /^[a-f0-9]{40}$/.test(candidate.commit))throw Error('RUNTIME_SCHEMA_CANDIDATE_INVALID');
@@ -29,6 +31,9 @@ export function checkRuntimeSchema(source,output,candidate) {
     const candidateBytes=readFileSync(join(source,`codex-rs/app-server-protocol/schema/precomputed/app-server-exports-${mode}.json.zst`));
     const next=JSON.parse(zstdDecompressSync(candidateBytes));
     changes[mode]=changedContracts(baseline,next);
+    changes.capabilityReport.modes[mode]={baseSha256:pin.schema[mode].sha256,
+      candidateSha256:createHash('sha256').update(candidateBytes).digest('hex'),
+      ...methodDiff(baseline,next)};
     // Accept only an explicitly audited snapshot, never all schemas for a version.
     const reviewed=schemaReviewMatches(review,candidate,mode,pin.schema[mode].sha256,createHash('sha256').update(candidateBytes).digest('hex'));
     reviewMatched&&=reviewed;
