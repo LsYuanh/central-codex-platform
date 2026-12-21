@@ -28,3 +28,24 @@ test("reviewed version and archive must match independently; no automatic tool a
   assert.ok(result.modes.stable.before>20);
   assert.throws(()=>releaseDiff("0.177.4",dir,"0.156.1",dir),/ARCHIVE_MISMATCH/);
 });
+
+test("response-only changes are visible, environment shape does not prove routing, external methods stay separate",()=>{
+  const before=snapshot(["environment/info"]);
+  const prior=JSON.parse(before.json_schema["ClientRequest.json"]);
+  prior.definitions.EnvironmentInfoParams={type:"object"};
+  prior.oneOf[0].properties.params={$ref:"#/definitions/EnvironmentInfoParams"};
+  before.json_schema["ClientRequest.json"]=JSON.stringify(prior);
+  const after=structuredClone(before);
+  after.json_schema["v2/EnvironmentInfoResponse.json"]=JSON.stringify({properties:{cwd:{type:"string"}}});
+  after.json_schema["v2/EnvironmentAddParams.json"]=JSON.stringify({required:["execServerUrl"]});
+  const diff=methodDiff(before,after);
+  assert.deepEqual(diff.changes,[]);
+  assert.deepEqual(diff.responses,[{file:"v2/EnvironmentInfoResponse.json",change:"added",candidateMethods:["ClientRequest:environment/info"]}]);
+  assert.deepEqual(diff.environment.registration.required,["execServerUrl"]);
+  assert.equal(diff.environment.verifiedDeviceRouting,false);
+  const report=methodDiff(snapshot(["thread/read"]),snapshot(["thread/read","remoteControl/pairing/start"]));
+  assert.equal(report.changes[0].capability,"E11");
+  assert.equal(report.changes[0].target,"external");
+  assert.equal(report.changes[0].adapter,null);
+  assert.ok(report.changes[0].tests.includes("T08"));
+});
