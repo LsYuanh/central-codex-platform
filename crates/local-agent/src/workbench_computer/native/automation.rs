@@ -281,6 +281,10 @@ fn guarded(session: &Session, epoch: u64, target: &Target, last: u32) -> Result<
     if guard::last_input()? != last {
         return Err("COMPUTER_USER_TAKEOVER".into());
     }
+    // The lease may have been revoked during the window and input queries.
+    if !session.valid(epoch) {
+        return Err("COMPUTER_REVOKED".into());
+    }
     Ok(())
 }
 

@@ -48,6 +48,14 @@ fn respond(reply: Option<Sender>, result: Reply) {
     }
 }
 
+fn settle_write(result: mpsc::Receiver<Result<Outcome, String>>, deadline: Duration) -> Reply {
+    match result.recv_timeout(deadline) {
+        Ok(Ok(Outcome::Applied)) => Ok(json!({"phase":"paused","applied":true})),
+        Ok(Err(error)) => Err(error),
+        _ => Err("COMPUTER_RESULT_UNKNOWN".into()),
+    }
+}
+
 fn action_name(key: &str, en: bool) -> &'static str {
     match (key, en) {
         ("invoke", false) => "触发",
@@ -255,7 +263,21 @@ impl State<'_> {
     }
     fn pause(&mut self, reason: &str) {
         self.session.pause(reason);
+        // Selecting an item may move focus before UIA returns. Revoke the view
+        // immediately. Only the already authorized write's acknowledgement can
+        // survive this transition, never a capture or a further operation.
+        let settling = if reason == guard::LOST && self.work.as_ref().is_some_and(|job| job.write) {
+            self.work.take()
+        } else {
+            None
+        };
         self.clear();
+        if let Some(job) = settling {
+            thread::spawn(move || {
+                let result = settle_write(job.result, Duration::from_secs(1));
+                respond(job.reply, result);
+            });
+        }
     }
     fn launch(&mut self, intent: Intent, reply: Option<Sender>) {
         let Some(target) = self.target.clone() else {
@@ -550,4 +572,33 @@ pub(super) fn run(
     }
     session.stop();
     state.clear();
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+
+    #[test]
+    fn paused_write_needs_its_own_successful_acknowledgement() {
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(
+            settle_write(rx, Duration::ZERO).unwrap_err(),
+            "COMPUTER_RESULT_UNKNOWN"
+        );
+        assert!(tx.send(Ok(Outcome::Applied)).is_err());
+
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(Err("COMPUTER_REVOKED".into())).is_ok());
+        assert_eq!(
+            settle_write(rx, Duration::ZERO).unwrap_err(),
+            "COMPUTER_REVOKED"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(Ok(Outcome::Applied)).is_ok());
+        assert_eq!(
+            settle_write(rx, Duration::ZERO).unwrap(),
+            json!({"phase":"paused","applied":true})
+        );
+    }
 }
