@@ -590,8 +590,13 @@ export class AgentOrchestrator<Client extends Principal> {
   }
 
   cancelScheduled(userId:string, parentId:string, runId:string) {
-    const job = this.scheduled(userId,parentId,runId);
-    if (job) this.stopChildren(userId,parentId,this.find(userId,parentId,job.id));
+    const receipt = this.scheduled(userId,parentId,runId);
+    if (!receipt) return;
+    const job=this.find(userId,parentId,receipt.id);
+    // The scheduler may still be collecting the original output while the
+    // user has already continued this child. Never interrupt the later turn.
+    if (job.scheduledResult && (pending(job.status) || job.turnId!==receipt.turnId)) return;
+    this.stopChildren(userId,parentId,job);
   }
 
   stopChildren(userId: string, parentId: string, selected?: Job, automatic = false) {

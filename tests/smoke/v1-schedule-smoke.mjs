@@ -219,10 +219,12 @@ test('a ledger write error prevents dispatch, partial/corrupt ledgers cannot sta
 
 test('legacy JSON, SQLite and the typed catalog round-trip every grant, receipt and extension',async()=>{
   const f=fixture({extensions:{existing:'preserved'}});
-  const def=await f.save({readOnly:false});
+  const request=example({readOnly:false});
+  const def=(await f.action('save',request)).definition;
   const run=await f.manual(def);
   f.done(run.id,{changedFiles:['q.txt'],outputs:[{name:'A',path:'D:/test/q.txt',status:'saved'}]});
   await f.tick(base+10);
+  const current=await f.save({id:def.id,revision:def.revision,name:'Latest'});
   const state={version:1,users:{[owner.userId]:[{id:'root',summary:{id:'root',agentJobs:[{scheduleRunId:run.id}],other:{key:'value'}}}]},projects:[],...f.snapshot()};
   const dir=await mkdtemp(join(tmpdir(),'v1-schedule-'));
   const path=join(dir,'state.sqlite');
@@ -234,9 +236,18 @@ test('legacy JSON, SQLite and the typed catalog round-trip every grant, receipt 
     const catalog=new StateCatalog(db);
     const copy=fixture({extensions:catalog.extensions});
     assert.equal((await copy.list()).runs[0].execution.outputs[0].path,'D:/test/q.txt');
+    assert.equal((await copy.action('save',request)).definition.revision,current.revision);
     catalog.save(catalog.projects);
     assert.deepEqual(db.read(),state);
   }finally{db.close();}
+  // Pre-receipt ledgers can still recover the exact save key if a run
+  // snapshot survived. A syntactically invalid new ledger must fail closed.
+  const legacy=clean(f.snapshot());
+  delete legacy.schedules.priorSaves;
+  const restored=fixture({extensions:legacy});
+  assert.equal((await restored.action('save',request)).definition.id,def.id);
+  legacy.schedules.priorSaves=[{id:'not-a-definition'}];
+  assert.throws(()=>fixture({extensions:legacy}),/SCHEDULE_STATE_CORRUPT/);
 });
 
 test('successful inference cannot outrun a pending or failed device output',async()=>{
@@ -248,4 +259,61 @@ test('successful inference cannot outrun a pending or failed device output',asyn
   f.done(run.id,{outputs:[{id:'saved',status:'failed'}]});
   await f.tick(base+15);
   assert.equal((await f.list()).runs[0].status,'failed');
+});
+
+test('a lost save reply retried after edits and restart cannot create a second timer',async()=>{
+  const first=fixture(),create=example();
+  const initial=(await first.action('save',create)).definition;
+  const edit=example({id:initial.id,revision:initial.revision,name:'Edited'});
+  const updated=(await first.action('save',edit)).definition;
+  const current=await first.save({id:updated.id,revision:updated.revision,name:'Current'});
+  const restarted=fixture({extensions:first.snapshot()});
+  for(const retry of [create,edit]){
+    const reply=(await restarted.action('save',retry)).definition;
+    assert.equal(reply.id,initial.id);
+    assert.equal(reply.revision,current.revision);
+    assert.equal(reply.name,'Current');
+    assert(!JSON.stringify(reply).includes(retry.requestId));
+    await assert.rejects(restarted.action('save',{...retry,prompt:'Changed'}),/SCHEDULE_REQUEST_CONFLICT/);
+  }
+  assert.equal((await restarted.list()).definitions.length,1);
+  const another={...owner,userId:'second-owner'};
+  const separate=(await restarted.action('save',{...create,enabled:false},another)).definition;
+  assert.notEqual(separate.id,initial.id,'save keys must remain scoped to their owner and device');
+  await restarted.tick(base+minute);
+  assert.equal(restarted.launches.length,1);
+  await restarted.action('remove',{id:current.id,revision:current.revision,running:'cancel'});
+  const next=fixture({extensions:restarted.snapshot()});
+  await next.action('save',create);
+  assert.equal((await next.list()).definitions.length,0,'a removed timer must not be resurrected');
+});
+
+test('cancel after restart cannot turn a missing dispatch receipt into a confirmed stop',async()=>{
+  const f=fixture();
+  await f.save({missed:'queue'});
+  await f.tick(base+minute);
+  const snapshot=f.snapshot(),[lost]=snapshot.schedules.runs;
+  // Crash after the admission commit but before the child receipt is saved.
+  delete lost.execution;lost.status='starting';
+  const restarted=fixture({extensions:snapshot});
+  await restarted.tick(base+minute);
+  assert.equal((await restarted.list()).runs[0].status,'unknown');
+  const result=await restarted.action('cancel',{runId:lost.id});
+  assert.equal(result.run.status,'unknown');
+  await restarted.tick(base+2*minute);
+  assert.equal(restarted.launches.length,0);
+  await restarted.action('reconcile',{runId:lost.id,acknowledge:true});
+  await restarted.tick(base+2*minute);
+  assert.equal(restarted.launches.length,1);
+  assert.notEqual(restarted.launches[0].id,lost.id);
+});
+
+test('marking an inbox item read publishes one durable change for other connected views',async()=>{
+  const f=fixture(),record=await f.manual(await f.save());
+  f.done(record.id);await f.tick(base+1);
+  const before=f.events.length;
+  await f.action('read',{runId:record.id});
+  await f.action('read',{runId:record.id});
+  assert.equal(f.snapshot().schedules.runs[0].unread,false);
+  assert.equal(f.events.length,before+1);
 });

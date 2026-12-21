@@ -2,7 +2,8 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ApprovalRequest, ThreadSummary } from "./gateway-ui-events";
-import { actionFor, bindings, commandIds, commandMatch, commands, nextChat, printable, shortcut, type CommandId } from "./desktop-shortcuts";
+import type { useThreadSidebar } from "./useThreadSidebar";
+import { actionFor, attentionTargets, bindings, commandIds, commandMatch, commands, nextAttention, nextChat, printable, shortcut, type CommandId } from "./desktop-shortcuts";
 import { CommandPreferences, useCommandPreferences } from "./CommandPreferences";
 import { taskLabels, useTaskNotices, type TaskNotice } from "./desktop-notifications";
 import "./desktop-commands.css";
@@ -10,12 +11,14 @@ export { notifyTask } from "./desktop-notifications";
 
 type Props={
   scope:string;language:string;threadId?:string;threads:ThreadSummary[];title:(item:ThreadSummary)=>string;
+  pages:Pick<ReturnType<typeof useThreadSidebar>,"hasMore"|"loading"|"searching"|"stop"|"refresh"|"error">;
   approvals:ApprovalRequest[];uncertain:ReadonlyMap<string,{id:string}>;running:ReadonlySet<string>;
   online:boolean;conversation:boolean;busy:boolean;canNew:boolean;canStop:boolean;canRetry:boolean;
   onNew:()=>void;onThread:(id:string)=>Promise<void>;onSettings:(part:"connection"|"skills"|"conversations"|"updates")=>void;
   onStop:()=>void;onRetry:()=>void;onSidebar:(open?:boolean)=>void;onWorkbench?:(feature?:string)=>void;
 };
-type Tab="actions"|"tasks"|"keys"|"find";
+type Tab="actions"|"chats"|"tasks"|"keys"|"find";
+const pageSize=40;
 type Row={id:string;name:string;detail?:string;shortcut?:string;blocked?:boolean;unread?:boolean;run:()=>void};
 const events=new EventTarget();
 type NoticeTarget={threadId:string;turnId?:string;approvalId?:ApprovalRequest["id"]};
@@ -61,23 +64,25 @@ export function DesktopCommands(props:Props){
   const [tab,setTab]=useState<Tab>();
   const [filter,setFilter]=useState("");
   const [selected,setSelected]=useState(0);
+  const [selectedChat,setSelectedChat]=useState<string>();
+  const scanning=useRef(false);
+  const {pages}=props;
   const [hint,setHint]=useState("");
   const [hidden,setHidden]=useState(false);
   const [matches,setMatches]=useState<HTMLElement[]>([]);
   const tasks=useTaskNotices({...props,english:en,notify:prefs.notify,open:item=>void go(item.threadId,item)});
-  const tabs:[Tab,string][]=[["actions",tr("命令","Commands")],["tasks",tr("任务与通知","Tasks")],["keys",tr("快捷键与偏好","Shortcuts & preferences")]];
+  const tabs:[Tab,string][]=[["actions",tr("命令","Commands")],["chats",tr("对话","Chats")],["tasks",tr("任务与通知","Tasks")],["keys",tr("快捷键与偏好","Shortcuts & preferences")]];
   if(props.conversation)tabs.push(["find",tr("查找","Find")]);
   const available=props.online&&!props.busy;
-  const threads=props.threads.filter(item=>!item.archived);
-  const names=new Map(threads.map(row=>[row.id,props.title(row)]));
-  const pending=[...new Set(tasks.items.filter(row=>!row.read||row.kind==="uncertain"||row.kind==="approval").map(row=>row.threadId))];
-  const work=["workbench","terminal","git","agents","files","schedules","browser","computer"];
+  const threads=props.threads;
+  const attention=attentionTargets(tasks.pending.values(),tasks.items);
+  const work=["workbench","terminal","git","agents","files","schedules","browser","computer","history","receipt","artifacts","extensions"];
   const blocked=(id:CommandId)=>{
     if(work.includes(id))return !props.conversation||!props.onWorkbench;
     switch(id){
       case "new":return !props.canNew||props.busy;
       case "next":case "previous":return !available||!threads.length;
-      case "attention":return !available||!pending.length;
+      case "attention":return !available||!attention.size;
       case "stop":return !available||!props.canStop||!props.conversation;
       case "retry":return !available||!props.canRetry||!props.conversation;
       case "approval":return !available||!props.approvals.length;
@@ -88,14 +93,27 @@ export function DesktopCommands(props:Props){
   };
   function show(next:Tab){
     if(!dialog.current||document.querySelector("dialog[open]:not(.command-dialog)"))return;
-    setFilter("");setSelected(0);setTab(next);
+    stopOwnSearch();
+    setFilter("");setSelected(0);setSelectedChat(undefined);setTab(next);
     if(next==="find")setMatches(Array.from(document.querySelectorAll<HTMLElement>(".message-list .chat-bubble")));
     if(!dialog.current.open)dialog.current.showModal();
     requestAnimationFrame(()=>(search.current??dialog.current?.querySelector<HTMLInputElement>("input[type=search]"))?.focus());
   }
+  // A sidebar search may already be in progress. Closing this dialog must
+  // stop only a search it initiated, leaving the loaded pages and draft intact.
+  function stopOwnSearch(){
+    if(scanning.current){pages.stop();scanning.current=false;}
+  }
+  async function scan(){
+    if(pages.loading||!props.online||!pages.hasMore)return;
+    scanning.current=true;
+    search.current?.focus();
+    try{await pages.refresh("search");}finally{scanning.current=false;}
+  }
   function close(){
+    stopOwnSearch();
     dialog.current?.close();
-    setTab(undefined);setFilter("");setMatches([]);
+    setTab(undefined);setFilter("");setMatches([]);setSelectedChat(undefined);
   }
   async function go(threadId:string,item?:TaskNotice){
     if(!available||document.querySelector("dialog[open]:not(.command-dialog)")){
@@ -106,6 +124,7 @@ export function DesktopCommands(props:Props){
     await props.onThread(threadId);
     await afterPaint();
     if(!dialog.current||latest.current.threadId!==threadId||!latest.current.conversation||document.querySelector("dialog[open]"))return;
+    if(item&&!tasks.valid(item))return;
     if(item)tasks.mark(item.id);
     const target=item?.turnId ? Array.from(document.querySelectorAll<HTMLElement>(".message-list [data-turn-id]")).find(el=>el.dataset.turnId===item.turnId)
       :item?.kind==="approval"?document.querySelector<HTMLElement>(".approval-card, .user-input-questions")
@@ -116,7 +135,7 @@ export function DesktopCommands(props:Props){
   }
   function act(id:CommandId){
     if(blocked(id))return;
-    if(id==="palette"||id==="keys"||id==="activity"||id==="find"){
+    if(id==="palette"||id==="keys"||id==="activity"||id==="find"||id==="chats"){
       show(id==="palette"?"actions":id==="activity"?"tasks":id);return;
     }
     close();
@@ -144,9 +163,14 @@ export function DesktopCommands(props:Props){
         break;
       }
       case "markRead":tasks.mark();break;
-      case "previous":case "next":case "attention":{
-        const target=nextChat(id==="attention"?pending:threads.map(row=>row.id),props.threadId,id==="previous"?-1:1);
-        if(target)void go(target,id==="attention"?tasks.items.find(row=>row.threadId===target):undefined);
+      case "attention":{
+        const target=nextAttention(threads.map(row=>row.id),props.threadId,attention);
+        if(target)void go(target.threadId,target);
+        break;
+      }
+      case "previous":case "next":{
+        const target=nextChat(threads.map(row=>row.id),props.threadId,id==="previous"?-1:1);
+        if(target)void go(target);
         break;
       }
       case "reset":case "larger":case "smaller":
@@ -205,13 +229,22 @@ export function DesktopCommands(props:Props){
       const key=bindings(id,prefs,mac)[0];
       rows.push({id,name:commands[id][en?"en":"zh"],shortcut:key?printable(key,mac):undefined,blocked:blocked(id),run:()=>act(id)});
     }
-    for(const [index,row] of (filter?threads:threads.slice(0,9)).entries()){
-      const name=names.get(row.id)??row.id;
-      if(commandMatch(filter,name,row.id))rows.push({id:"chat-"+row.id,name,detail:tr("对话","Chat"),
+  }
+  if(tab==="actions"||tab==="chats"){
+    const approvals=new Set(props.approvals.map(item=>item.threadId));
+    for(const [index,row] of (filter||tab==="chats"?threads:threads.slice(0,9)).entries()){
+      const name=props.title(row);
+      const status=approvals.has(row.id)?tr("待确认","Needs approval"):props.uncertain.has(row.id)?tr("待核对","Needs review"):
+        props.running.has(row.id)?tr("运行中","Running"):"";
+      const current=row.id===props.threadId?tr("当前","Current"):"";
+      const project=row.clientProject?.name??"";
+      const detail=[current,status,project,row.id].filter(Boolean).join(" · ");
+      if(commandMatch(filter,name,row.id,row.preview??"",project,status,current))rows.push({id:"chat-"+row.id,name,detail,
         shortcut:index<9?printable("Mod+"+(index+1),mac):undefined,blocked:!available,run:()=>void go(row.id)});
     }
   }
   if(tab==="tasks"){
+    const names=new Map(threads.map(row=>[row.id,props.title(row)]));
     for(const item of tasks.items){
       const name=names.get(item.threadId)??item.threadId;
       const detail=taskLabels[item.kind][en?1:0];
@@ -224,7 +257,15 @@ export function DesktopCommands(props:Props){
     const match=content.toLowerCase().indexOf(filter.toLowerCase());
     if(match>=0&&node.isConnected)rows.push({id:"match-"+index,name:content.slice(Math.max(0,match-28),match+96),run:()=>{close();focus(node);}});
   });
-  const index=Math.min(selected,rows.length-1);
+  // Keep the keyboard selection on its original chat during live reordering.
+  const fixed=selectedChat?rows.findIndex(row=>row.id===selectedChat):-1;
+  const index=fixed>=0?fixed:Math.min(selected,rows.length-1);
+  const start=Math.floor(Math.max(0,index)/pageSize)*pageSize;
+  const showSearch=tab==="chats"||tab==="actions"&&!!filter.trim();
+  function select(next:number){
+    setSelected(next);
+    setSelectedChat(rows[next]?.id.startsWith("chat-")?rows[next].id:undefined);
+  }
   useEffect(()=>{
     if(tab&&index>=0)document.getElementById("command-option-"+index)?.scrollIntoView({block:"nearest"});
   },[index,tab,filter]);
@@ -233,33 +274,64 @@ export function DesktopCommands(props:Props){
     <dialog ref={dialog} className="command-dialog" aria-label={tr("命令与通知","Commands and notifications")} onCancel={event=>{event.preventDefault();close();}}>
       {tab&&<>
         <div className="command-sections">
-          {tabs.map(([id,title])=><button key={id} type="button" aria-pressed={tab===id} onClick={()=>show(id)}>{title}{id==="tasks"&&tasks.unread?" · "+tasks.unread:""}</button>)}
+          {tabs.map(([id,title])=><button key={id} type="button" aria-pressed={tab===id} onClick={()=>show(id)}>{id==="keys"?
+            <><span className="command-full">{title}</span><span className="command-short">{tr("快捷键","Shortcuts")}</span></>:title}
+            {id==="tasks"&&tasks.unread?" · "+tasks.unread:""}</button>)}
           <button className="command-close" aria-label={tr("关闭","Close")} type="button" onClick={close}>×</button>
         </div>
         {tab==="keys"?<CommandPreferences {...preferences} english={en} mac={mac} permission={tasks.permission} setPermission={tasks.setPermission}/>:<>
           <input ref={search} type="text" role="combobox" aria-expanded="true" aria-controls="command-items" aria-autocomplete="list"
             aria-label={tr("搜索面板","Search menu")} aria-activedescendant={index>=0?"command-option-"+index:undefined}
-            placeholder={tab==="tasks"?tr("搜索任务或回合 ID","Find a task or turn ID"):tab==="find"?tr("查找已显示的消息","Find visible messages"):tr("搜索命令或已加载的对话","Find commands or loaded chats")}
-            value={filter} onChange={event=>{setFilter(event.target.value);setSelected(0);}}
+            placeholder={tab==="chats"?tr("搜索标题、摘要、项目或对话 ID","Find title, preview, project or chat ID"):tab==="tasks"?tr("搜索任务或回合 ID","Find a task or turn ID"):tab==="find"?tr("查找已显示的消息","Find visible messages"):tr("搜索命令或已加载的对话","Find commands or loaded chats")}
+            value={filter} onChange={event=>{setFilter(event.target.value);setSelected(0);setSelectedChat(undefined);}}
             onKeyDown={event=>{
               if(event.nativeEvent.isComposing||event.keyCode===229)return;
-              if(event.key==="Enter"){event.preventDefault();if(rows[index]&&!rows[index].blocked)rows[index].run();}
+              if(event.key==="Enter"){
+                event.preventDefault();
+                if(event.repeat)return;
+                if(showSearch&&(event.ctrlKey||event.metaKey)){void scan();return;}
+                if(rows[index]&&!rows[index].blocked)rows[index].run();
+              }
+              if(rows.length&&(event.key==="PageDown"||event.key==="PageUp")){
+                event.preventDefault();
+                select(Math.max(0,Math.min(rows.length-1,index+(event.key==="PageDown"?pageSize:-pageSize))));
+              }
               if(rows.length&&["ArrowDown","ArrowUp"].includes(event.key)){
-                event.preventDefault();setSelected((index+(event.key==="ArrowDown"?1:-1)+rows.length)%rows.length);
+                event.preventDefault();select((index+(event.key==="ArrowDown"?1:-1)+rows.length)%rows.length);
               }
             }}/>
+          {showSearch&&<div className="command-task-head command-scope">
+            <span>{pages.hasMore?tr(`已加载 ${threads.length} 条对话`,`${threads.length} chats loaded`):tr(`全部 ${threads.length} 条对话`,`All ${threads.length} chats`)}</span>
+            {tab==="chats"&&props.onWorkbench&&props.conversation&&<button type="button" onClick={()=>act("history")}>{tr("历史与正文搜索","History & message search")}</button>}
+            {pages.hasMore&&<button type="button" disabled={!props.online||pages.loading&&!pages.searching}
+              onClick={()=>pages.searching?pages.stop():void scan()}>
+              {pages.searching?tr("停止搜索","Stop search"):tr("搜索全部对话","Search all chats")}
+              {!pages.searching&&<kbd>{mac?"⌘":"Ctrl"}+Enter</kbd>}
+            </button>}
+            {pages.error&&<><span role="alert">{pages.error}</span><button type="button" disabled={pages.loading||!props.online}
+              onClick={()=>void pages.refresh()}>{tr("刷新列表","Refresh list")}</button></>}
+          </div>}
           {tab==="tasks"&&<div className="command-task-head">
             <span>{tr("当前会话中的任务","Tasks in this session")}</span>
             <button type="button" disabled={!tasks.unread} onClick={()=>tasks.mark()}>{tr("全部标为已读","Mark all read")}</button>
           </div>}
           <div id="command-items" role="listbox" aria-label={tr("结果","Results")}>
-            {rows.map((item,i)=><div role="option" key={item.id} id={"command-option-"+i} aria-selected={i===index} aria-disabled={!!item.blocked}
+            {rows.slice(start,start+pageSize).map((item,offset)=><div role="option" key={item.id} id={"command-option-"+(start+offset)} aria-selected={start+offset===index} aria-disabled={!!item.blocked}
+              aria-posinset={start+offset+1} aria-setsize={rows.length} className={item.id.startsWith("chat-")?"command-chat":undefined} title={item.detail}
               onMouseDown={event=>event.preventDefault()} onClick={()=>{if(!item.blocked)item.run();}}>
               <div>{item.unread&&<span className="command-dot" aria-label={tr("未读","Unread")}/>}<span>{item.name}</span>{item.detail&&<small>{item.detail}</small>}</div>
               {item.shortcut&&<kbd>{item.shortcut}</kbd>}
             </div>)}
           </div>
-          <div role="status" className="command-count">{rows.length?tr(rows.length+" 项 · ↑↓ 选择，Enter 打开",rows.length+" items · ↑↓ to select, Enter to open"):tr("没有匹配项","No matches")}</div>
+          <div className="command-count">
+            <span role="status">{rows.length?rows.length>pageSize?`${start+1}–${Math.min(start+pageSize,rows.length)} / ${rows.length}`:
+              tr(rows.length+" 项 · ↑↓ 选择，Enter 打开",rows.length+(rows.length===1?" item":" items")+" · ↑↓ to select, Enter to open"):
+              showSearch&&pages.hasMore?tr("已加载的对话中没有匹配项","No matches in loaded chats"):tr("没有匹配项","No matches")}</span>
+            {rows.length>pageSize&&<div>
+              <button type="button" disabled={!start} onClick={()=>{select(start-pageSize);search.current?.focus();}}>{tr("上一页","Previous")}</button>
+              <button type="button" disabled={start+pageSize>=rows.length} onClick={()=>{select(start+pageSize);search.current?.focus();}}>{tr("下一页","Next")}</button>
+            </div>}
+          </div>
         </>}
       </>}
     </dialog>

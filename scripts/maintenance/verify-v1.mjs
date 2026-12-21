@@ -27,7 +27,7 @@ if(suite==='core'){
     'agent-orchestration-smoke','v1-steering','v1-fair-admission','v1-question-recovery',
     'v1-history-action-smoke','v1-schedule-smoke','v1-memory','v1-model-selection',
     'v1-model-grant','v1-attachment-media']);
-  series(['harness-state-smoke','device-approvals-smoke','thread-pagination-client-smoke','v1-shortcuts','v1-browser-client',
+  series(['harness-state-smoke','device-approvals-smoke','thread-pagination-client-smoke','v1-shortcuts','v1-attention','v1-browser-client',
     'v1-terminal-client','v1-voice-client','worker-manager-smoke','worker-manager-drain-smoke',
     'worker-manager-start-timeout-smoke','capacity-policy-smoke']);
 } else if(suite==='endurance'){
@@ -48,7 +48,7 @@ if(suite==='core'){
   if(suite==='windows'){
     await access(resolve(root,'target/debug/examples/central-live-client.exe'));
     series(['v1-deferred-ui','markdown-ui-smoke','harness-workspace-smoke','document-capacity-smoke','v1-git-hosting']);
-    series(['v1-capabilities','v1-device-smoke','v1-multi-device','v1-git-smoke','v1-git-worktree-smoke',
+    series(['v1-capabilities','v1-device-smoke','v1-multi-device','v1-cross-device','v1-git-smoke','v1-git-worktree-smoke','v1-git-ignored',
       'v1-terminal-agent','v1-extensions-agent','v1-artifacts-smoke','v1-browser-agent','v1-voice-agent',
       'client-update-session-smoke','skills-smoke','project-gateway-smoke','harness-gateway-smoke',
       'v1-computer-smoke']);
@@ -61,7 +61,7 @@ if(suite==='core'){
     }
     for(const name of ['thread-pagination-ui-smoke','v1-sidebar-window','v1-task-reconnect-ui','agent-panel-ui-smoke','v1-history-action-ui',
       'v1-schedule-ui','v1-model-ui','v1-attachment-ui','v1-git-ui-smoke','v1-terminal-ui','v1-artifacts-ui-smoke',
-      'v1-ocr-ui','v1-files-ui','v1-browser-ui','v1-computer-ui-smoke','v1-commands-ui','v1-voice-ui','v1-extensions-ui','v1-memory-ui'])
+      'v1-ocr-ui','v1-files-ui','v1-browser-ui','v1-computer-ui-smoke','v1-commands-ui','v1-command-switch','v1-voice-ui','v1-extensions-ui','v1-memory-ui'])
       smoke(name,'--native',...options);
   }
 }

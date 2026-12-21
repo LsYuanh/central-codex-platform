@@ -296,6 +296,31 @@ async fn ignored(source: &Repo) -> GitResult<Vec<String>> {
         .collect())
 }
 
+// Git status omits ignored files. Bind explicit deletion confirmation to
+// their contents as well as names, including same-size, same-mtime rewrites.
+async fn ignored_version(source: &Repo, names: &[String]) -> GitResult<String> {
+    let git = source.git.clone();
+    let names = names.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut hash = Sha256::new();
+        for name in names {
+            let path = git.path.join(&name);
+            let info = fs::symlink_metadata(&path).map_err(io_error)?;
+            if !info.is_file() && !info.is_symlink() {
+                return Err("GIT_WORKTREE_IGNORED".into());
+            }
+            let mut content = Sha256::new();
+            snapshot::fingerprint(&path, &mut content, &git)?;
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(content.finalize());
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    })
+    .await
+    .map_err(|_| "GIT_SNAPSHOT_FAILED")?
+}
+
 async fn rows(repo: &Repo, state: &Snapshot, owner: &str) -> GitResult<Value> {
     let raw = repo
         .git
@@ -329,7 +354,7 @@ async fn rows(repo: &Repo, state: &Snapshot, owner: &str) -> GitResult<Value> {
                 row["version"] = json!(active.version);
                 row["ignored"] = json!(ignored.len());
                 row["ignoredPreview"] = json!(ignored.iter().take(8).collect::<Vec<_>>());
-                row["ignoredVersion"] = json!(digest(ignored.join("\0")));
+                row["ignoredVersion"] = json!(ignored_version(&source, &ignored).await?);
                 if let (Some(left), Some(right)) = (&active.head, &state.head) {
                     row["pending"] = json!(
                         record["handed"] != *left && !is_ancestor(&source.git, left, right).await?
@@ -356,17 +381,12 @@ async fn remove(
     if busy(&source.git.path) {
         return Err("GIT_WORKTREE_BUSY".into());
     }
-    let ignored = ignored(source).await?;
-    if !ignored.is_empty()
-        && (p["deleteIgnored"] != true || p["ignoredVersion"] != digest(ignored.join("\0")))
-    {
-        return Err("GIT_WORKTREE_IGNORED".into());
-    }
     let head = current
         .head
         .as_deref()
         .ok_or("GIT_INITIAL_COMMIT_REQUIRED")?;
     let origin = state.head.as_deref().ok_or("GIT_INITIAL_COMMIT_REQUIRED")?;
+    let mut rescue_branch = None;
     if data["handed"] != head && !is_ancestor(&repo.git, head, origin).await? {
         if p["keepBranch"] != true {
             return Err("GIT_WORKTREE_UNMERGED".into());
@@ -374,13 +394,26 @@ async fn remove(
         if current.branch.is_none() {
             let name = required(p, "keepBranchName")?;
             repo.git.branch(name).await?;
-            repo.git.bytes(&["branch", name, head]).await?;
+            rescue_branch = Some(name);
         }
+    }
+    let files = ignored(source).await?;
+    if !files.is_empty()
+        && (p["deleteIgnored"] != true
+            || p["ignoredVersion"] != ignored_version(source, &files).await?)
+    {
+        return Err("GIT_WORKTREE_IGNORED".into());
     }
     state.recheck(repo).await?;
     current.recheck(source).await?;
     if busy(&source.git.path) {
         return Err("GIT_WORKTREE_BUSY".into());
+    }
+    if ignored(source).await? != files {
+        return Err("GIT_WORKTREE_IGNORED".into());
+    }
+    if let Some(name) = rescue_branch {
+        repo.git.bytes(&["branch", name, head]).await?;
     }
     let target = display_path(&source.git.path);
     // No --force, branch deletion or recursive filesystem fallback.
@@ -521,7 +554,13 @@ async fn handoff(
     match required(p, "mode")? {
         "commits" if ff => {
             repo.git
-                .bytes(&["merge", "--ff-only", "--no-autostash", head])
+                .bytes(&[
+                    "merge",
+                    "--ff-only",
+                    "--no-autostash",
+                    "--no-overwrite-ignore",
+                    head,
+                ])
                 .await?;
         }
         "patch" if can_patch => {

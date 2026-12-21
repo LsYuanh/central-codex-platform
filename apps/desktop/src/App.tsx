@@ -1746,12 +1746,16 @@ export default function App() {
   return (
     <main className={`desktop-shell ${sidebarOpen ? "sidebar-open" : ""}`}>
       <DesktopCommands key={projectScope} scope={projectScope} language={currentLanguage()} threadId={threadId}
-        threads={threads} title={threadDisplayTitle} approvals={approvals} uncertain={uncertainSubmissions} running={runningThreadIds}
+        threads={visibleThreads} pages={threadList} title={threadDisplayTitle} approvals={approvals} uncertain={uncertainSubmissions} running={runningThreadIds}
         online={appState==="online"} conversation={activePage==="conversation"}
         busy={sending||!!threadBusy||configApplying||!!configDirty||!!pendingNavigation||clientUpdate.phase==="installing"}
         canNew={canStartConversation} canStop={turnRunning||goalControl.goal?.status==="active"}
         canRetry={(!!recovery||!!uncertainSubmission)&&recovery?.state!=="restoring"}
-        onNew={startConversationFromSidebar} onThread={id=>{navigatePage("conversation");return resumeThread(id);}}
+        onNew={startConversationFromSidebar} onThread={id=>{
+          setSidebarOpen(false);
+          if(compactLayout&&id!==threadId)setShowWorkbench(false);
+          navigatePage("conversation");return resumeThread(id);
+        }}
         onSettings={openSettings} onStop={()=>void interruptTurn()}
         onRetry={()=>uncertainSubmission?void reconcileSubmission():retryRecovery()}
         onSidebar={open=>setSidebarOpen(value=>open??!value)}

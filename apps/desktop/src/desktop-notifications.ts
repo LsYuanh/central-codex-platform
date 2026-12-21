@@ -125,5 +125,5 @@ export function useTaskNotices(source:Sources){
     for(const row of attention.values())record(row);
   },[source.approvals,source.uncertain]);
   const running:TaskNotice[]=Array.from(source.running,threadId=>({threadId,id:"running-"+threadId,kind:"running" as const,read:true,at:0}));
-  return {items:[...history,...running],unread:history.filter(item=>!item.read).length,permission,setPermission,mark,valid};
+  return {items:[...history,...running],pending:pending(source),unread:history.filter(item=>!item.read).length,permission,setPermission,mark,valid};
 }

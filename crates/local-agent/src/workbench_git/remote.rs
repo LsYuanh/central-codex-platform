@@ -385,7 +385,13 @@ async fn synchronize(
             return Err("GIT_VERSION_CONFLICT".into());
         }
         repo.git
-            .bytes(&["merge", "--ff-only", "--no-autostash", &fetched])
+            .bytes(&[
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                &fetched,
+            ])
             .await?;
     }
     Ok(json!({"head":fetched,"remote":remote.name,"branch":branch}))

@@ -99,9 +99,10 @@ try {
   assert.equal(completed.execution.result,'Protocol fixture received one turn');
   assert.notEqual(completed.execution.threadId,threadId);
   assert.equal((await act('list')).runs.length,1);
+  const eventsBeforeRead=ui.events.length;
   assert.equal((await act('read',{runId:first.id})).run.snapshot.prompt,request.prompt);
   assert.equal((await act('list')).unread,0);
-  assert(ui.events.some(e=>e.name==='schedule/changed'));
+  assert(ui.events.slice(eventsBeforeRead).some(e=>e.name==='schedule/changed' && e.data.runId===first.id && e.data.unread===false));
   const {definition:edited}=await act('save',{...request,id:definition.id,revision:1,requestId:randomUUID(),prompt:'WAIT_FOR_INPUT'});
   const second=(await act('run',{id:edited.id,revision:2,requestId:randomUUID()})).run;
   const approval=await find(second.id,'approval');
@@ -122,10 +123,13 @@ try {
   const recovered=await act('list');
   assert.deepEqual(recovered.runs.map(r=>r.status),['cancelled','succeeded']);
   assert.equal(recovered.definitions[0].revision,2);
+  assert.deepEqual((await act('save',request)).definition,recovered.definitions[0]);
+  await assert.rejects(act('save',{...request,prompt:'changed during retry'}),/SCHEDULE_REQUEST_CONFLICT/);
+  assert.equal((await act('list')).definitions.length,1);
   assert.equal((await act('read',{runId:first.id})).run.snapshot.prompt,request.prompt);
   await act('remove',{id:edited.id,revision:2});
   assert.equal((await act('list')).definitions.length,0);
-  console.log(JSON.stringify({ok:true,checks:['preview','owner','offline','resume','idempotency','approval','UI loss','cold restart','revision','inbox']}));
+  console.log(JSON.stringify({ok:true,checks:['preview','owner','offline','resume','idempotency','approval','UI loss','cold restart','revision','inbox','delayed save after edit','read notification']}));
 } finally {
   for(const socket of sockets)socket.terminate();
   await fixture.close();

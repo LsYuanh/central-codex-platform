@@ -107,7 +107,7 @@ fn safe_relative(path: &str) -> GitResult<()> {
     Ok(())
 }
 
-fn fingerprint(path: &Path, hash: &mut Sha256, git: &Git) -> GitResult<()> {
+pub(super) fn fingerprint(path: &Path, hash: &mut Sha256, git: &Git) -> GitResult<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

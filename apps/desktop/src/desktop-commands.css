@@ -40,6 +40,21 @@
 .command-dialog kbd { border-radius:5px; border:1px solid var(--line); padding:2px 6px; white-space:nowrap; }
 .command-count,.command-task-head { padding:9px 18px; border-top:1px solid var(--line); }
 .command-task-head,.command-setting-row { justify-content:space-between; }
+.command-dialog .command-chat>div { display:grid; gap:3px; min-width:0; }
+.command-dialog .command-chat small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.command-dialog .command-scope { padding-block:5px; overflow-wrap:anywhere; }
+.command-dialog .command-scope button { display:flex; align-items:center; gap:7px; color:var(--ink); }
+.command-dialog .command-scope [role=alert] { color:var(--danger); flex-basis:100%; }
+.command-count { display:flex; align-items:center; justify-content:space-between; gap:5px; flex-wrap:wrap; }
+.command-count button { color:var(--ink); }
+.command-dialog .command-short { display:none; }
+@media(max-width:520px){
+  .command-dialog { margin-top:4vh; max-height:92dvh; }
+  .command-dialog .command-sections { gap:2px; padding:6px; }
+  .command-dialog .command-scope kbd { display:none; }
+  .command-dialog .command-full { display:none; }
+  .command-dialog .command-short { display:inline; }
+}
 .command-dot { border-radius:50%; display:inline-block; flex:none; width:7px; height:7px; background:var(--accent,#2364c7); }
 .command-settings { padding:14px 20px 22px; }
 .command-setting-row { padding:7px 0; }

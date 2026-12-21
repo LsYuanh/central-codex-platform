@@ -260,3 +260,26 @@ test('a scheduled child revalidates its own grant after queuing and is independe
   await tick();
   assert.equal(orchestrator.scheduled('alice',root,'case-two').status,'stopped');
 });
+
+test('a delayed schedule cancellation cannot stop a later guided turn in the same child',async()=>{
+  const {orchestrator,list,ordered,finish,act,active}=fixture();
+  const runId='delayed-stop';
+  await orchestrator.action(client,{threadId:root,action:'spawn',...reservation({requestId:'schedule-'+runId})},
+    ()=>{}, {runId,permission:'ask',skills:[]});
+  await tick();
+  const [child]=await list();
+  finish(child);
+  await act('guide',{id:child.id,message:'Follow-up by the user',requestId:randomUUID()});
+  await tick();
+  const [followUp]=await list();
+  assert.equal(followUp.status,'running');
+  assert.notEqual(followUp.turnId,child.turnId);
+  orchestrator.cancelScheduled(client.userId,root,runId);
+  await tick();
+  assert.deepEqual(ordered,[]);
+  assert.equal(active.get(child.threadId),followUp.turnId);
+  assert.equal(orchestrator.scheduled(client.userId,root,runId).turnId,child.turnId);
+  await act('stop',{id:child.id});
+  await tick();
+  assert.deepEqual(ordered.map(item=>item[0]),['fence','interrupt']);
+});

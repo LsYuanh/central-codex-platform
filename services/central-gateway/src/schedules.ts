@@ -30,7 +30,8 @@ export type ScheduleRun = {
   status: RunState; created: number; updated: number; admitted?: number; finished?: number;
   execution?: ScheduleExecution; reason?: string; unread: boolean; cancelReason?: string;
 };
-type Ledger = { version: 1; definitions: ScheduleDefinition[]; runs: ScheduleRun[] };
+type SaveReceipt = Pick<ScheduleDefinition,"id"|"requestId"|"requestDigest">;
+type Ledger = { version: 1; definitions: ScheduleDefinition[]; runs: ScheduleRun[]; priorSaves?: SaveReceipt[] };
 type Availability<Client> = {client: Client} | {waiting: "waitingDevice" | "waitingDesktop" | "revoked"; reason:string};
 type ScheduleHost<Client extends Principal> = {
   extensions: Row;
@@ -91,6 +92,14 @@ function readLedger(input: unknown): Ledger {
     if (definitions.has(item.id)) throw Error("SCHEDULE_STATE_CORRUPT");
     definitions.set(item.id,item);
   }
+  if (input.priorSaves!==undefined) {
+    if (!Array.isArray(input.priorSaves)) throw Error("SCHEDULE_STATE_CORRUPT");
+    for (const item of input.priorSaves) {
+      if (!row(item) || typeof item.id!=="string" || !definitions.has(item.id)
+        || typeof item.requestId!=="string" || !/^[a-zA-Z0-9_-]{8,128}$/.test(item.requestId)
+        || typeof item.requestDigest!=="string" || !/^[0-9a-f]{64}$/.test(item.requestDigest)) throw Error("SCHEDULE_STATE_CORRUPT");
+    }
+  }
   for (const item of input.runs) {
     if (!row(item) || typeof item.id!=="string" || ids.has(item.id) || !Number.isSafeInteger(item.dueAt)
       || !["timer","manual"].includes(String(item.trigger)) || !["queued","waitingDevice","waitingDesktop","starting","running","approval","stopping","unknown","succeeded","failed","skipped","cancelled","reviewed"].includes(String(item.status))) throw Error("SCHEDULE_STATE_CORRUPT");
@@ -120,16 +129,39 @@ function publicRun(run: ScheduleRun, details = false) {
 export class ScheduleCoordinator<Client extends Principal> {
   private readonly state: Ledger;
   private readonly byId = new Map<string,ScheduleRun>();
+  private readonly saved = new Map<string,SaveReceipt|null>();
   private readonly active = new Set<ScheduleRun>();
   private readonly changed = new Set<ScheduleRun>();
   private dirty = false;
   private failed = false;
   constructor(private readonly host: ScheduleHost<Client>, private readonly clock: () => number = Date.now) {
     this.state = readLedger(host.extensions.schedules);
+    const definitions = new Map(this.state.definitions.map(def=>[def.id,def]));
+    for (const def of definitions.values()) this.remember(def,def);
+    for (const receipt of this.state.priorSaves ?? []) this.remember(definitions.get(receipt.id)!,receipt);
     for (const run of this.state.runs) {
+      // Older ledgers may still carry a superseded save in a run snapshot.
+      this.remember(run.definition,run.definition);
       this.byId.set(run.id, run);
       if (!terminal(run.status)) this.active.add(run);
     }
+  }
+
+  private remember(owner: Principal, receipt: SaveReceipt) {
+    const key=JSON.stringify([owner.userId,owner.deviceId,receipt.requestId]);
+    const old=this.saved.get(key);
+    // Ambiguous historical keys must never authorize another timer.
+    if (old===null || old && (old.id!==receipt.id || old.requestDigest!==receipt.requestDigest)) this.saved.set(key,null);
+    else this.saved.set(key,{id:receipt.id,requestId:receipt.requestId,requestDigest:receipt.requestDigest});
+  }
+
+  private replay(client: Principal, requestId: string, digest: string) {
+    const receipt=this.saved.get(JSON.stringify([client.userId,client.deviceId,requestId]));
+    if (receipt===undefined) return;
+    if (!receipt || receipt.requestDigest!==digest) throw Error("SCHEDULE_REQUEST_CONFLICT");
+    const current=this.state.definitions.find(d=>d.id===receipt.id && belongs(client,d));
+    if (!current) throw Error("SCHEDULE_STATE_CORRUPT");
+    return publicDefinition(current);
   }
 
   private flush() {
@@ -209,7 +241,12 @@ export class ScheduleCoordinator<Client extends Principal> {
   private interrupt(run: ScheduleRun, reason: string) {
     try {
       this.host.cancel(run);
-      if (!this.host.observe(run)) this.update(run,run.execution ? "unknown" : "cancelled",reason);
+      if (!this.host.observe(run)) {
+        // Only a local, still-guarded launch can be stopped before a child
+        // exists. After restart a missing receipt cannot prove cancellation.
+        if (!run.execution && this.launching.has(run.id)) this.update(run,"cancelled",reason);
+        else this.update(run,"unknown","SCHEDULE_RECEIPT_MISSING");
+      }
     } catch (error) { this.update(run,"unknown",errorText(error)); }
   }
 
@@ -352,11 +389,8 @@ export class ScheduleCoordinator<Client extends Principal> {
     const threadId = required(input.threadId);
     const key = hash([threadId,input.id,input.revision,input.name,input.prompt,input.model,input.readOnly,input.skills,
       input.rule,input.overlap,input.missed,input.notify,input.enabled,input.running]);
-    const previous = this.state.definitions.find(d=>belongs(client,d) && d.requestId===requestId);
-    if (previous) {
-      if (previous.requestDigest!==key) throw Error("SCHEDULE_REQUEST_CONFLICT");
-      return publicDefinition(previous);
-    }
+    const previous = this.replay(client,requestId,key);
+    if (previous) return previous;
     const old = input.id===undefined ? undefined : this.definition(client,input.id);
     if (old) this.revision(old,input.revision);
     const name = required(input.name), prompt = required(input.prompt);
@@ -375,11 +409,8 @@ export class ScheduleCoordinator<Client extends Principal> {
     if (enabled && nextAt===undefined) throw Error("SCHEDULE_TIME_PAST");
     // A save may have awaited model/skill verification while another client
     // changed the same definition. Re-check both revision and request id.
-    const duplicate = this.state.definitions.find(d=>belongs(client,d) && d.requestId===requestId);
-    if (duplicate) {
-      if (duplicate.requestDigest!==key) throw Error("SCHEDULE_REQUEST_CONFLICT");
-      return publicDefinition(duplicate);
-    }
+    const duplicate = this.replay(client,requestId,key);
+    if (duplicate) return duplicate;
     let applyStops: (()=>void) | undefined;
     if (old) {
       this.revision(old,input.revision);
@@ -388,8 +419,13 @@ export class ScheduleCoordinator<Client extends Principal> {
     }
     const next: ScheduleDefinition = { ...grant, id:old?.id ?? randomUUID(), requestId, requestDigest:key, revision:(old?.revision ?? 0)+1,
       name,prompt,rule,enabled,missed:missed as Disposition,overlap,notify,nextAt,changed:now };
-    if (old) this.state.definitions[this.state.definitions.indexOf(old)] = next;
-    else this.state.definitions.push(next);
+    if (old) {
+      // Store only the displaced receipt, in the same commit as the edit.
+      // A delayed create retry must not restore old instructions or duplicate a timer.
+      (this.state.priorSaves??=[]).push({id:old.id,requestId:old.requestId,requestDigest:old.requestDigest});
+      this.state.definitions[this.state.definitions.indexOf(old)] = next;
+    } else this.state.definitions.push(next);
+    this.remember(next,next);
     this.dirty=true;
     if (applyStops) applyStops(); else this.flush();
     return publicDefinition(next);
@@ -413,7 +449,7 @@ export class ScheduleCoordinator<Client extends Principal> {
     if (["read","cancel","reconcile"].includes(action)) {
       const run=this.run(client,input.runId);
       if (action==="read") {
-        if (run.unread) {run.unread=false;this.dirty=true;}
+        if (run.unread) {run.unread=false;this.changed.add(run);this.dirty=true;}
       } else if (action==="cancel") this.cancel(run,"SCHEDULE_USER_CANCELLED");
       else {
         await this.host.reconcile(client,run);

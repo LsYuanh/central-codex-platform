@@ -188,6 +188,9 @@ async fn run() -> Result<(), &'static str> {
     let url = url::Url::parse(&bootstrap.gateway).map_err(|_| "QA_HELPER_TARGET_INVALID")?;
     let formal = std::env::args().nth(1).as_deref() == Some("--formal-4510")
         && std::env::args().count() == 2;
+    // Only a disposable, isolated QA device may opt into self-revocation.
+    let temporary =
+        std::env::args().nth(1).as_deref() == Some("--ephemeral") && std::env::args().count() == 2;
     let target_valid = if formal {
         // The operator pins the exact formal endpoint separately from stdin.
         std::env::var("CENTRAL_FORMAL_GATEWAY")
@@ -247,9 +250,14 @@ async fn run() -> Result<(), &'static str> {
         .map_err(|_| "QA_HELPER_PAIR_FAILED")?
     };
     drop(code);
-    emit(json!({"kind":"paired","deviceId":credential.device_id,"caPath":bootstrap.ca_path}))?;
+    let mut paired =
+        json!({"kind":"paired","deviceId":credential.device_id,"caPath":bootstrap.ca_path});
+    if temporary {
+        paired["userId"] = json!(credential.user.id);
+    }
     drop(credential);
     let result=async {
+        emit(paired)?;
         let mut socket=platform_security::device_token::agent_socket(&bootstrap.token_root,&bootstrap.namespace,&bootstrap.gateway,&bootstrap.ca_path).await.map_err(|_|"QA_HELPER_SOCKET_FAILED")?;
         emit(json!({"kind":"connected"}))?;
         loop {tokio::select! {
@@ -296,6 +304,23 @@ async fn run() -> Result<(), &'static str> {
         }}
         Ok(())
     }.await;
+    if temporary {
+        let mut cleanup = platform_security::device_token::disconnect(
+            &bootstrap.token_root,
+            &bootstrap.namespace,
+            &bootstrap.gateway,
+            &bootstrap.ca_path,
+        )
+        .await
+        .map_err(|_| "QA_HELPER_TOKEN_CLEANUP_FAILED")?;
+        let revoked = cleanup["remoteRevocationConfirmed"] == true;
+        cleanup["kind"] = json!("cleanup");
+        emit(cleanup)?;
+        if !revoked {
+            return Err("QA_REMOTE_REVOKE_UNCONFIRMED");
+        }
+        return result;
+    }
     platform_security::device_token::remove(
         &bootstrap.token_root,
         &bootstrap.namespace,

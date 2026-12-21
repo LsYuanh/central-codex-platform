@@ -5,6 +5,7 @@ type Binding={zh:string;en:string;keys:string[]};
 const entry=(zh:string,en:string,...keys:string[]):Binding=>({zh,en,keys});
 export const commands={
   palette:entry("打开命令面板","Open command menu","Mod+K","Mod+Shift+P"),
+  chats:entry("切换对话","Switch chats","Mod+Shift+K"),
   keys:entry("快捷键与辅助功能","Shortcuts and accessibility","Mod+/"),
   activity:entry("任务与通知","Tasks and notifications","Mod+Alt+U"),
   attention:entry("下一条需要处理的对话","Next chat needing attention","Mod+Alt+A"),
@@ -23,6 +24,10 @@ export const commands={
   workbench:entry("切换工作台","Toggle workbench","Mod+J"),
   terminal:entry("打开终端","Open terminal","Ctrl+Backquote"),
   files:entry("打开本机文件","Open local files","Mod+Shift+E","Mod+P"),
+  history:entry("查看对话历史与正文搜索","Chat history and message search"),
+  receipt:entry("核对设备操作回执","Device operation receipts"),
+  artifacts:entry("查看文件产物及版本","Artifacts and revisions"),
+  extensions:entry("管理插件和钩子","Plugins and hooks"),
   git:entry("打开 Git 审查","Open Git review","Ctrl+Shift+G"),
   browser:entry("打开本机浏览器面板","Open device browser panel","Mod+T"),
   agents:entry("查看子代理","View agents"),
@@ -89,6 +94,30 @@ export function readPreferences(raw:string|null,mac:boolean):Preferences{
   }catch{ /* Invalid storage cannot block normal shortcuts. */ }
   return prefs;
 }
+// Live requests outrank unread results even after "mark all read". History
+// can still contain a resolved request until notification effects run.
+export function attentionTargets<T extends {threadId:string;kind:string;read:boolean}>(live:Iterable<T>,history:readonly T[]){
+  const targets=new Map<string,T>();
+  for(const item of live){
+    if(item.kind==="approval"&&targets.get(item.threadId)?.kind!=="approval")targets.set(item.threadId,item);
+    if(item.kind==="uncertain"&&!targets.has(item.threadId))targets.set(item.threadId,item);
+  }
+  if(!targets.size)for(const item of history){
+    if(!item.read&&["completed","failed","stopped"].includes(item.kind)&&!targets.has(item.threadId))targets.set(item.threadId,item);
+  }
+  return targets;
+}
+
+export function nextAttention<T>(ids:readonly string[],current:string|undefined,targets:ReadonlyMap<string,T>){
+  // Follow sidebar order, including a deterministic tail for unloaded chats.
+  const order=[...new Set([...ids,...targets.keys()])];
+  const index=current?order.indexOf(current):-1;
+  for(let step=1;step<=order.length;step++){
+    const item=targets.get(order[(index+step)%order.length]);
+    if(item)return item;
+  }
+}
+
 export function nextChat(ids:string[],current:string|undefined,delta:number) {
   if(!ids.length)return;
   const index=current?ids.indexOf(current):-1;
