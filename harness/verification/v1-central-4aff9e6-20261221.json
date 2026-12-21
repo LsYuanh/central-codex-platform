@@ -1,0 +1,98 @@
+{
+  "date": "2026-12-21",
+  "scope": "Mac central only",
+  "status": "deployed",
+  "sourceCommit": "4aff9e653f640e48086c7e29462fd5be6980d8c2",
+  "platform": "darwin-arm64",
+  "appVersion": "0.1.12",
+  "runtimeVersion": "0.177.4",
+  "runtimeCommit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+  "packageId": "macos-arm64-node24-qa1-d41ea13ddcb364ff",
+  "manifest": {
+    "path": "manifest.json",
+    "bytes": 180836,
+    "sha256": "d41ea13ddcb364ffde1cfb9d019901fc195839e795edb87338b120f1ec3f7194"
+  },
+  "dmgDigest": {
+    "bytes": 244485464,
+    "sha256": "a378e9d54854ee398c0761f9998f4c1260d214291399fe0ebc301e27e0cfff63"
+  },
+  "build": "debug",
+  "signature": "ad-hoc",
+  "notarized": false,
+  "qualified": false,
+  "fileCount": 892,
+  "updateSequenceFloor": 1797833893323,
+  "previousPackage": "macos-arm64-node24-qa1-099b9d41298ebe50",
+  "checks": {
+    "priorHarnessPin": true,
+    "strictCodeSignature": true,
+    "dmgVerified": true,
+    "preflight": true,
+    "stoppedProfileCompared": true,
+    "previousApplicationRetained": true,
+    "otherConfigPreserved": true,
+    "listenerOwnershipVerified": true,
+    "revisionBefore": 25,
+    "revisionAfter": 26,
+    "gatewayStateVersion": 1,
+    "threadCountBefore": 270,
+    "threadCountAtCutover": 270,
+    "threadCountAfterQa": 271,
+    "unconfirmedSubmissions": 0,
+    "rollbackTriggered": false
+  },
+  "acceptance": {
+    "client": "Windows x64 native QA helper and Local Agent",
+    "model": "gpt-6.3-astra",
+    "isolated": {
+      "runs": 2,
+      "verifiedModel": true,
+      "realAgentReadAndExec": true,
+      "workbenchFileVersion": true,
+      "scheduleList": true,
+      "temporaryDevicesRevoked": 2,
+      "listenerClosed": true
+    },
+    "formal": {
+      "verifiedModel": true,
+      "workbenchFileVersion": true,
+      "capabilityCatalog": true,
+      "scheduleList": true,
+      "readOnlyDeviceToolCalls": 2,
+      "randomMarkersVerified": true,
+      "resumedHistory": true,
+      "qaThreadArchived": true,
+      "reconnect": {
+        "transientError": "AGENT_OFFLINE",
+        "persistedPairing": true,
+        "elapsedMs": 274
+      },
+      "testDeviceRevoked": true,
+      "localTokenRemoved": true,
+      "qaAgentExited": true
+    },
+    "final": {
+      "healthy": true,
+      "model": "ready",
+      "devices": 1,
+      "clients": 1,
+      "activeTurns": 0
+    }
+  },
+  "unchanged": [
+    "client releases",
+    "update channels",
+    "central storage format",
+    "App Server version"
+  ],
+  "notVerified": [
+    "Mac desktop client",
+    "new desktop release",
+    "concurrent cross-host two-user routing",
+    "writing to production workspaces",
+    "scheduled dispatch on production",
+    "full rollback drill",
+    "memory and endurance"
+  ]
+}

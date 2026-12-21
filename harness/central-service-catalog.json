@@ -536,6 +536,30 @@
         "PROJECT_LICENSE_DISTRIBUTION_REVIEW_PENDING"
       ],
       "updateSequenceFloor": 1797216214222
+    },
+    {
+      "id": "macos-arm64-node24-qa1-d41ea13ddcb364ff",
+      "label": "macOS 中央服务 · Apple Silicon 测试包",
+      "version": "0.177.4",
+      "platform": "darwin",
+      "architecture": "aarch64",
+      "marker": "yuan-zhou-remote-workspace/1",
+      "qualified": false,
+      "manifest": {
+        "path": "manifest.json",
+        "bytes": 180836,
+        "sha256": "d41ea13ddcb364ffde1cfb9d019901fc195839e795edb87338b120f1ec3f7194"
+      },
+      "fileCount": 892,
+      "node": "bin/node",
+      "entrypoint": "app/gateway/dist/index.js",
+      "appServer": "bin/codex-app-server",
+      "seatbeltProfile": "harness/worker-isolated.sb",
+      "blockers": [
+        "PRODUCTION_QUALIFICATION_PENDING",
+        "PROJECT_LICENSE_DISTRIBUTION_REVIEW_PENDING"
+      ],
+      "updateSequenceFloor": 1797833893323
     }
   ]
 }
