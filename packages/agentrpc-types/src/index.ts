@@ -13,6 +13,7 @@ export const AGENTRPC_MAX_MESSAGE_BYTES = Number.MAX_SAFE_INTEGER;
 export const AGENTRPC_MESSAGE_TYPES = [
   "agent.hello",
   "agent.hello_ack",
+  "agent.capabilities",
   "agent.heartbeat",
   "agent.request",
   "agent.response",
@@ -32,6 +33,7 @@ export const AGENTRPC_MESSAGE_TYPES = [
 export type AgentRpcMessageType = (typeof AGENTRPC_MESSAGE_TYPES)[number];
 
 export type AgentRpcMethod =
+  | "workbench/action"
   | "skills/create" | "skills/inspect" | "skills/read" | "skills/check"
   | "file/write_text"
   | "file/write_begin"
@@ -95,6 +97,29 @@ export interface AgentHelloAckPayload {
   server: string;
   capabilities: string[];
   heartbeatIntervalMs: number;
+}
+
+/** Full replacement after both parties advertise catalog/v1. Revision belongs to one socket. */
+export interface AgentCapabilityReport {
+  revision: number;
+  features: { id: string; version: number; operations: string[]; unavailable?: Record<string, string> }[];
+}
+
+export function validCapabilityReport(value: unknown): value is AgentCapabilityReport {
+  if (!isRecord(value) || typeof value.revision !== "number" || !Number.isSafeInteger(value.revision)
+      || value.revision <= 0 || !Array.isArray(value.features)) return false;
+  const names = new Set<string>();
+  const name = (id: unknown): id is string => typeof id === "string" && /^[a-z][a-zA-Z0-9_.-]*$/.test(id);
+  return value.features.every(feature => {
+    if (!isRecord(feature) || !name(feature.id) || names.has(feature.id)
+        || typeof feature.version !== "number" || !Number.isSafeInteger(feature.version) || feature.version <= 0
+        || !Array.isArray(feature.operations) || !feature.operations.every(name)
+        || new Set(feature.operations).size !== feature.operations.length) return false;
+    names.add(feature.id);
+    const ops = new Set(feature.operations);
+    return feature.unavailable === undefined || (isRecord(feature.unavailable)
+      && Object.entries(feature.unavailable).every(([op, reason]) => ops.has(op) && typeof reason === "string" && /^[A-Z][A-Z_0-9]*$/.test(reason)));
+  });
 }
 
 export interface AgentHeartbeatPayload {
@@ -215,6 +240,9 @@ export function validateEnvelope(value: unknown): ProtocolError | undefined {
   if (value.type === "agent.response" && typeof value.payload.ok !== "boolean") {
     return { code: "invalid_envelope", message: "agent.response payload requires boolean ok" };
   }
+  if (value.type === "agent.capabilities" && !validCapabilityReport(value.payload)) {
+    return { code: "invalid_envelope", message: "invalid capability report" };
+  }
   if (value.type === "agent.event") {
     if (typeof value.requestId !== "string") return { code: "missing_field", message: "agent.event requires requestId" };
     const payload = value.payload;
@@ -272,6 +300,7 @@ export function legacyRequestFrom(value: unknown): LegacyAgentRequest | undefine
 }
 
 export const AGENTRPC_METHODS: readonly AgentRpcMethod[] = [
+  "workbench/action",
   "skills/create", "skills/inspect", "skills/read", "skills/check",
   "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths",
   "file/stat", "file/read_document", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer",

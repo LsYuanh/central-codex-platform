@@ -11,7 +11,7 @@
     "version": { "const": 1 },
     "type": {
       "enum": [
-        "agent.hello", "agent.hello_ack", "agent.heartbeat", "agent.request", "agent.response", "agent.event",
+        "agent.hello", "agent.hello_ack", "agent.capabilities", "agent.heartbeat", "agent.request", "agent.response", "agent.event",
         "job.offer", "job.accept", "job.reject", "job.cancel", "job.cancel_ack", "approval.required",
         "approval.result", "workspace.changed", "certificate.rotate_required", "upgrade.required"
       ]
@@ -25,6 +25,24 @@
   },
   "allOf": [
     {
+      "if": { "properties": { "type": { "const": "agent.capabilities" } } },
+      "then": { "properties": { "payload": {
+        "type": "object", "required": ["revision", "features"],
+        "properties": {
+          "revision": { "type": "integer", "minimum": 1 },
+          "features": { "type": "array", "items": {
+            "type": "object", "required": ["id", "version", "operations"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_.-]*$" },
+              "version": { "type": "integer", "minimum": 1 },
+              "operations": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_.-]*$" } },
+              "unavailable": { "type": "object", "additionalProperties": { "type": "string", "pattern": "^[A-Z][A-Z_0-9]*$" } }
+            }
+          } }
+        }
+      } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "agent.request" } } },
       "then": {
         "required": ["requestId"],
@@ -34,7 +52,7 @@
             "additionalProperties": false,
             "required": ["method", "params"],
             "properties": {
-              "method": { "type": "string", "enum": ["file/stat", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer", "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths", "workspace/context", "workspace/search", "workspace/read_text", "workspace/git_status", "workspace/git_diff", "workspace/apply_patch", "workspace/list", "workspace/stat", "read_file", "exec", "fs/list_dir", "fs/read_file", "process/exec", "process/cancel", "git/status", "git/diff"] },
+              "method": { "type": "string", "enum": ["workbench/action", "skills/create", "skills/inspect", "skills/read", "skills/check", "file/read_document", "file/stat", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer", "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths", "workspace/context", "workspace/search", "workspace/read_text", "workspace/git_status", "workspace/git_diff", "workspace/apply_patch", "workspace/list", "workspace/stat", "read_file", "exec", "fs/list_dir", "fs/read_file", "process/exec", "process/cancel", "git/status", "git/diff"] },
               "params": { "type": "object" },
               "operationId": { "type": "string", "minLength": 1 },
               "idempotencyKey": { "type": "string", "minLength": 1 }

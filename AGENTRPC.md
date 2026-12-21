@@ -2,6 +2,17 @@
 
 # Local AgentRPC
 
+## 设备能力报告和工作台调用（2026-12-21，开发分支）
+
+`agent.hello` 仍报告字符串能力。只有双方在 hello 与 hello_ack 中都声明 `catalog/v1` 时，新 Agent 才发送 `agent.capabilities`。每次完整快照含正整数 `revision` 及 `features`。每个条目含 `id`、`version`、`operations` 和按动作列原因码的可选 `unavailable`。连接内只接收严格递增的版本。新连接独立协商。网关按已实现的动作、会话权限、用户和设备能力取交集，未知能力不注入模型。旧协议仍可处理原有方法。
+
+`agent.request` 新增 `method="workbench/action"`。`params` 含 `family`、`action`、`params`、`operationId`。网关经认证、归属、工作目录和审批检查后注入 `__remoteWorkspace`、`__threadId` 和 `__sessionOwner`。后者绑定用户、设备 ID、安装身份和对话，禁止从外部调用参数读取。命令、Git、文件和终端均由目标 Local Agent 执行。通过 `job.cancel` 传递取消意图，收到终态才能确认结果。工具保留程序名 `codexia.tools` 由网关解析，实际内容从不作为中央系统命令执行。
+
+- `files` 支持元数据检查、版本化分页读取和经用户确认的本机打开或定位。相对路径以绑定的项目目录为起点。
+- `terminal` 交互会话按所有者隔离，输出按字节偏移读取，输入按序号去重。设备断开会终止进程，允许在同一个 Agent 进程内重新连接核对日志。原始日志导出需指定未占用的目标。模型沿用独立的 `exec` 会话。
+- `git` 支持本地差异、分块暂存和撤销、选中提交、工作树、交回、动作、行内审查及显式外部操作。依赖本机 Git。PR 和 CI 还需本机已授权的 GitHub CLI。目录报告会标明缺少的依赖。
+- `receipt.status` 按原 `operationId` 核对持久化的设备端操作回执。变更类调用先独占创建回执再派发，重复 ID 不再执行。回执不保存口令、命令、用户输入或返回正文。没有终态时显示 `unknown`，不存在记录时显示 `notFound`，均不能作为允许重放的依据。终端数据帧使用会话序号。
+
 ## Device documents and capacity alignment (2026-10-19, source only)
 
 This section supersedes older platform quotas below. It is implemented and locally

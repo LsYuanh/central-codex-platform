@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
-    path::Path,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -15,6 +15,41 @@ use tokio::{
     time,
 };
 
+// Track the launch directory through the actual child's lifetime, including
+// commands that yielded their first response and plain non-session exec.
+static WORKING_DIRECTORIES: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) struct WorkingDirectory(PathBuf);
+impl WorkingDirectory {
+    pub(crate) fn enter(path: &Path) -> Self {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        *WORKING_DIRECTORIES
+            .lock()
+            .unwrap()
+            .entry(path.clone())
+            .or_default() += 1;
+        Self(path)
+    }
+}
+impl Drop for WorkingDirectory {
+    fn drop(&mut self) {
+        let mut paths = WORKING_DIRECTORIES.lock().unwrap();
+        if let Some(count) = paths.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                paths.remove(&self.0);
+            }
+        }
+    }
+}
+pub fn busy_in(path: &Path) -> bool {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    WORKING_DIRECTORIES
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|cwd| cwd.starts_with(&target))
+}
 struct Session {
     owner: String,
     tasks: Mutex<HashSet<String>>,

@@ -386,6 +386,10 @@ pub async fn run_command_session(
         use std::os::unix::process::CommandExt;
         command.as_std_mut().process_group(0);
     }
+    let _working_directory = command
+        .as_std()
+        .get_current_dir()
+        .map(crate::process_sessions::WorkingDirectory::enter);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let pid = child.id();
     let input_task = if let (Some(mut input), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -502,7 +506,7 @@ async fn finish_capture(handle: &mut JoinHandle<Capture>) -> Capture {
     }
 }
 
-async fn terminate_process_tree(pid: Option<u32>, child: &mut Child) {
+pub(crate) async fn terminate_process_tree(pid: Option<u32>, child: &mut Child) {
     #[cfg(windows)]
     if let Some(pid) = pid {
         let mut killer = Command::new("taskkill");

@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+import assert from 'node:assert/strict';
+import { writeFile, readFile, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { startV1Agent } from '../support/v1-agent.mjs';
+import { fixture, operations, baseline, edited } from './v1-git-fixture.mjs';
+
+const { repo, env, git, bare, root, ordinary, init } = await fixture();
+const agent = await startV1Agent({ workspaceRoot: repo, env });
+const { inspect, call, apply, diff } = operations(agent,repo);
+const alpha = join(repo,'alpha.txt');
+const hunkIds = result => result.lines.filter(row => row.kind === 'hunk').map(row => row.hunk);
+const file = (path,hunks) => ({ files:[{path,hunks}] });
+try {
+  const initial = await inspect();
+  assert.equal(initial.clean,true);
+  assert.equal(initial.branch,'main');
+  assert.equal(initial.head,git(repo,'rev-parse','HEAD'));
+  assert.equal((await inspect({path:ordinary})).kind,'directory');
+  const start = join(root,'new project');
+  await mkdir(start);
+  init(start);
+  await writeFile(join(start,'new.txt'),'first\n');
+  const fresh = operations(agent,start);
+  assert.equal((await fresh.inspect()).head,null);
+  await fresh.apply('stage',file('new.txt'));
+  await fresh.apply('unstage',file('new.txt'));
+  assert.equal((await fresh.inspect()).files[0].worktree,'?');
+  await fresh.apply('stage',file('new.txt'));
+  await fresh.apply('commit',{...file('new.txt'),message:'first local commit'});
+  assert((await fresh.inspect()).clean);
+
+  await writeFile(alpha,edited);
+  await writeFile(join(repo,'beta 名称.txt'),'working beta\n');
+  await writeFile(join(repo,'gamma.txt'),'leave unstaged\n');
+  const preview = await diff('alpha.txt');
+  const [first,second] = hunkIds(preview);
+  assert(first && second && preview.selectable);
+  await assert.rejects(call('stage',{ version:preview.version,...file('alpha.txt') }),/CONFIRMATION_REQUIRED/);
+  await assert.rejects(apply('stage',file('alpha.txt',['unknown'])),/HUNK_CHANGED/);
+  await assert.rejects(apply('stage',file('../outside')),/FILE_CHANGED/);
+  await writeFile(alpha,edited + 'later\n');
+  await assert.rejects(call('stage',{version:preview.version,confirmed:true,...file('alpha.txt',[first])}),/VERSION_CONFLICT/);
+  await writeFile(alpha,edited);
+  await apply('stage',file('alpha.txt',[first]));
+  assert.match(git(repo,'diff','--cached'),/chosen-first/);
+  assert.doesNotMatch(git(repo,'diff','--cached'),/chosen-second/);
+  await apply('unstage',file('alpha.txt',hunkIds(await diff('alpha.txt','index'))));
+  assert.equal(git(repo,'diff','--cached'),'');
+  await apply('discard',file('alpha.txt',[second]));
+  assert.equal(await readFile(alpha,'utf8'),baseline.replace('original-3\n','chosen-first\n'));
+  await writeFile(alpha,edited);
+  await apply('stage',{files:[{path:'alpha.txt'},{path:'beta 名称.txt'}]});
+  const selected = hunkIds(await diff('alpha.txt','index'));
+  const committed = await apply('commit',{message:'only selected hunk',...file('alpha.txt',[selected[0]])});
+  assert.equal(committed.receipt.state,'succeeded');
+  assert.match(git(repo,'show','HEAD:alpha.txt'),/chosen-first/);
+  assert.doesNotMatch(git(repo,'show','HEAD:alpha.txt'),/chosen-second/);
+  assert.match(git(repo,'diff','--cached'),/chosen-second/);
+  assert.match(git(repo,'diff','--cached'),/working beta/);
+  assert.match(git(repo,'diff'),/leave unstaged/);
+  assert.equal(git(repo,'show','HEAD:beta 名称.txt'),'original beta');
+
+  const delta = await diff('gamma.txt');
+  const review = { file:'gamma.txt', scope:'worktree', line:1, side:'right', severity:'P1',
+    evidence:'Review the altered line',patchId:delta.patchId,version:delta.version,confirmed:true };
+  const note = await call('review.save',review);
+  assert.equal((await call('review.list')).rows[0].stale,false);
+  assert.equal((await call('review.list',{}, {threadId:'other'})).rows.length,0);
+  await writeFile(join(repo,'gamma.txt'),'changed after review\n');
+  assert.equal((await call('review.list')).rows[0].stale,true);
+  await assert.rejects(call('review.save',review),/VERSION_CONFLICT/);
+  const resolved = await apply('review.save',{id:note.id,revision:note.revision,status:'resolved'});
+  assert.equal(resolved.status,'resolved');
+  assert.notEqual(resolved.reviewedVersion,resolved.target);
+  await assert.rejects(apply('review.save',{id:note.id,revision:note.revision,status:'open'}),/REVIEW_CHANGED/);
+  const previous = await inspect({base:initial.head});
+  assert(previous.files.some(row=>row.path==='alpha.txt' && row.baseline==='M'));
+  assert((await diff('alpha.txt','base',{base:initial.head})).lines.some(row=>row.text.includes('chosen-first')));
+
+  await writeFile(join(repo,'-literal.txt'),'new\n');
+  await writeFile(join(repo,'image.bin'),Buffer.from([0,1,2,0,255]));
+  assert((await diff('image.bin')).binary);
+  await apply('stage',{files:[{path:'-literal.txt'},{path:'image.bin'}]});
+  await apply('commit',{message:'binary and literal paths',files:[{path:'-literal.txt'},{path:'image.bin'}]});
+  assert.equal(git(repo,'show','HEAD:-literal.txt'),'new');
+  git(repo,'mv','--','-literal.txt','renamed file.txt');
+  assert.equal((await inspect()).files.find(row=>row.path==='renamed file.txt').oldPath,'-literal.txt');
+  await apply('commit',{message:'rename only',...file('renamed file.txt')});
+  assert.equal(git(repo,'show','HEAD:renamed file.txt'),'new');
+  assert.match(git(repo,'diff','--cached'),/working beta/);
+  await writeFile(join(repo,'long.txt'),('x'.repeat(4098)+'中文字\n').repeat(100));
+  const firstPage = await diff('long.txt');
+  assert(firstPage.nextOffset && firstPage.lines.some(l=>l.continued));
+  const next = await diff('long.txt','worktree',{offset:firstPage.nextOffset,patchId:firstPage.patchId});
+  assert.equal(next.patchId,firstPage.patchId);
+  assert(next.lines.length>0);
+  await writeFile(join(repo,'remove-me.bin'),Buffer.from([0,1,3,255]));
+  await apply('discard',file('remove-me.bin'));
+  await assert.rejects(readFile(join(repo,'remove-me.bin')),/ENOENT/);
+  assert((await readFile(join(repo,'long.txt'))).length>0);
+
+  const remote = {remote:'origin',branch:'main',remoteVersion:initial.remotes[0].remoteVersion};
+  const pushed = await apply('push',remote);
+  assert.equal(git(bare,'rev-parse','refs/heads/main'),pushed.head);
+  const fetched = await apply('fetch',remote);
+  assert.equal(fetched.head,pushed.head);
+  await assert.rejects(apply('pull',remote),/WORKTREE_DIRTY/);
+  // Simulate two independent clients of the disposable bare repository.
+  const reader=join(root,'reader'), publisher=join(root,'publisher');
+  git(repo,'worktree','add','-b','reader',reader,'HEAD');
+  git(repo,'worktree','add','-b','publisher',publisher,'HEAD');
+  git(publisher,'commit','--allow-empty','-m','new upstream commit');
+  git(publisher,'push','origin','HEAD:refs/heads/main');
+  const pulled=await apply('pull',{...remote,path:reader});
+  assert.equal(pulled.head,git(reader,'rev-parse','HEAD'));
+  assert.equal(pulled.head,git(publisher,'rev-parse','HEAD'));
+  git(reader,'commit','--allow-empty','-m','unpublished local commit');
+  const unpublished=git(reader,'rev-parse','HEAD');
+  git(publisher,'commit','--allow-empty','-m','concurrent upstream commit');
+  git(publisher,'push','origin','HEAD:refs/heads/main');
+  await assert.rejects(apply('pull',{...remote,path:reader}),/REMOTE_CONFLICT/);
+  await assert.rejects(apply('push',{...remote,path:reader}),/REMOTE_CONFLICT/);
+  assert.equal(git(reader,'rev-parse','HEAD'),unpublished);
+  assert.equal(git(bare,'rev-parse','main'),git(publisher,'rev-parse','HEAD'));
+  git(repo,'remote','set-url','origin','https://user:synthetic-secret@example.invalid/team/repo.git?token=testtoken');
+  const redacted = await inspect();
+  assert(!JSON.stringify(redacted).includes('synthetic-secret'));
+  assert(!JSON.stringify(redacted).includes('testtoken'));
+  await assert.rejects(apply('push',remote),/REMOTE_CHANGED/);
+  // Deliberately stop at the confirmation boundary. No request leaves this machine.
+  await assert.rejects(call('pr.create',{version:redacted.version}),/CONFIRMATION_REQUIRED/);
+  console.log('V1_GIT_OK: real Agent, new repo, file and hunk stage/unstage/discard, selected commit, binary, rename, paging, review versions, local bare sync, remote redaction');
+} finally {
+  await agent.close();
+}

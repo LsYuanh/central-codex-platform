@@ -33,6 +33,10 @@ mod runtime;
 mod skills;
 #[cfg(windows)]
 mod windows_job;
+mod workbench;
+mod workbench_files;
+mod workbench_git;
+mod workbench_terminal;
 mod workspace;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -293,7 +297,7 @@ async fn run_connection(
                 "os": env::consts::OS,
                 "arch": env::consts::ARCH,
                 "workspaceRoot": outputs::display_path(&config.workspace_root),
-                "capabilities": ["skills/v1", "client-paths/v1", "remote-workspace/v1", "workspace/context", "workspace/search", "workspace/read_text", "workspace/git_status", "workspace/git_diff", "workspace/apply_patch", "workspace/list", "read_file", "exec", "exec-stream/v1", "exec-sessions/v1", "job.cancel", "attachments/v1", "documents/v1", "outputs/v1", "file/stat", "file/read_document", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer", "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths"],
+                "capabilities": ["catalog/v1", "skills/v1", "client-paths/v1", "remote-workspace/v1", "workspace/context", "workspace/search", "workspace/read_text", "workspace/git_status", "workspace/git_diff", "workspace/apply_patch", "workspace/list", "read_file", "exec", "exec-stream/v1", "exec-sessions/v1", "job.cancel", "attachments/v1", "documents/v1", "outputs/v1", "file/stat", "file/read_document", "file/read_text", "file/read_image", "file/read_chunk", "file/close_transfer", "file/write_text", "file/write_begin", "file/write_chunk", "file/write_commit", "file/write_abort", "file/copy", "file/publish", "file/output_paths"],
                 "absolutePaths": config.allow_absolute
             }
         }),
@@ -356,6 +360,11 @@ async fn run_connection(
                     }
                 };
                 if envelope.message_type == "agent.hello_ack" {
+                    // Old gateways continue receiving only the original string capabilities.
+                    if envelope.payload.as_ref().is_some_and(|p|p["accepted"]==true && p["capabilities"].as_array().is_some_and(|a|a.iter().any(|v|v=="catalog/v1"))) {
+                        let body = workbench::report(1);
+                        let _=outbound.send(versioned_message("agent.capabilities",body,None,None,None));
+                    }
                     continue;
                 }
                 if let Some(protocol) = envelope.protocol.as_deref() {
@@ -435,6 +444,7 @@ async fn run_connection(
         let _ = cancel.send(true);
     }
     sessions.close().await;
+    workbench::close_all();
     if time::timeout(Duration::from_secs(5), async {
         while tasks.join_next().await.is_some() {}
     })
@@ -495,6 +505,7 @@ async fn handle_request(
     let result = match admission.as_ref() {
         Err(error) => Err(error.clone()),
         Ok(_) => match request.method.as_str() {
+            "workbench/action" => workbench::call(workspace_root, &request.params, cancel).await,
             method if method.starts_with("skills/") => skills::call(method, &request.params),
             "workspace/list" => list_workspace(workspace_root, &request.params),
             "read_file" => read_file(workspace_root, &request.params),
@@ -646,12 +657,16 @@ fn start_attachment_stdio(
                 Ok(v) => match (|| {
                     let method = v["method"].as_str().unwrap_or("");
                     if method == "runtime/prepare_transport_restart" {
-                        activity.pause(|| files.lock().unwrap().has_transfers())?;
+                        activity.pause(|| {
+                            files.lock().unwrap().has_transfers() || workbench::active()
+                        })?;
                         transport.request()?;
                         return Ok(json!({"ready":true}));
                     }
                     if method == "runtime/prepare_restart" {
-                        activity.pause(|| files.lock().unwrap().has_transfers())?;
+                        activity.pause(|| {
+                            files.lock().unwrap().has_transfers() || workbench::active()
+                        })?;
                         return Ok(json!({"ready":true}));
                     }
                     let _operation = activity.enter()?;
