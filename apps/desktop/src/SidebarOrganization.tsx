@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { t, message as uiMessage, useMessageState } from "./i18n";
 
-import { useCallback, useEffect, useRef, useState, type PointerEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import type { ThreadSummary } from "./gateway-ui-events";
 import type { ClientProject } from "./projects";
@@ -38,8 +38,10 @@ export function useSidebarOrganization(scope:string, threads:ThreadSummary[], pr
     write((layout,rows)=>promoteThread(layout,rows,id,token));
   },[write]);
   const layout=current.current.layout;
-  const group=(t:ThreadSummary)=>sidebarGroup(t,layout,new Set(projects.map(p=>p.id)));
-  return {rows:orderedThreads(threads,layout),group,move,activity,error};
+  const projectIds=useMemo(()=>new Set(projects.map(p=>p.id)),[projects]);
+  const group=useCallback((t:ThreadSummary)=>sidebarGroup(t,layout,projectIds),[layout,projectIds]);
+  const rows=useMemo(()=>orderedThreads(threads,layout),[threads,layout]);
+  return {rows,group,move,activity,error};
 }
 
 type Target={group:string|null;anchor?:string;after?:boolean};

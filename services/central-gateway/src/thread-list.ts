@@ -15,6 +15,7 @@ type PageState = {
   field?: "data" | "threads";
   upstream?: string;
   pending: Row[];
+  supplement?: Row[];
   position: number;
 };
 
@@ -32,7 +33,7 @@ function byDate(params: Row) {
   const field = params.sortKey === "created_at" ? "createdAt" : "updatedAt";
   const direction = params.sortDirection === "asc" ? 1 : -1;
   return (a: Row, b: Row) => direction * (timestamp(a[field] ?? a.recencyAt) - timestamp(b[field] ?? b.recencyAt))
-    || String(a.id).localeCompare(String(b.id));
+    || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
 }
 
 function archived(row: Row): boolean {
@@ -44,7 +45,12 @@ function archived(row: Row): boolean {
 /** Only send display metadata. A persisted summary also contains device keys, submissions and output records. */
 function summaryRow(id: string, current: Row, status?: unknown): Row {
   const result: Row = { id, isArchived: archived(current) };
-  for (const key of cacheFields) if (current[key] != null) result[key] = current[key];
+  for (const key of cacheFields) {
+    const value = current[key];
+    if (typeof value === "string" || (key !== "name" && key !== "preview" && typeof value === "number" && Number.isFinite(value))) {
+      result[key] = value;
+    }
+  }
   if (current.clientProject) result.clientProject = current.clientProject;
   if (result.isArchived && typeof current.archivedAt === "string") result.archivedAt = current.archivedAt;
   if (typeof status === "string") result.status = status;
@@ -97,8 +103,20 @@ export class ThreadListPager {
       page = previous;
     }
 
-    if (page.position === page.pending.length) {
-      const result = await fetch({ ...query, ...(page.upstream ? { cursor: page.upstream } : {}) });
+    if (page.position === page.pending.length && page.supplement) {
+      page.pending = page.supplement;
+      page.position = 0;
+      page.supplement = undefined;
+    } else if (page.position === page.pending.length) {
+      let result: unknown;
+      try {
+        result = await fetch({ ...query, ...(page.upstream ? { cursor: page.upstream } : {}) });
+      } catch (error) {
+        // A failed upstream request has not advanced this chain. Allow an
+        // explicit retry, subject to the original expiration and revision.
+        if (typeof cursor === "string" && page.expires > this.now()) book.set(cursor, page);
+        throw error;
+      }
       if ((this.revisions.get(client.userId) ?? 0) !== revision) throw invalidCursor();
       if (!record(result)) throw invalidPage();
       const field = Array.isArray(result.data) ? "data" : "threads";
@@ -117,7 +135,7 @@ export class ThreadListPager {
 
     const data = page.pending.slice(page.position, page.position + limit);
     page.position += data.length;
-    const more = !!page.upstream || page.position < page.pending.length;
+    const more = !!page.upstream || !!page.supplement || page.position < page.pending.length;
     const nextCursor = more ? randomUUID() : null;
     if (nextCursor) {
       page.expires = this.now() + 10 * 60_000;
@@ -165,6 +183,10 @@ export class ThreadListPager {
       const current = threadSummaryById.get(id);
       if (current && archived(current) === onlyArchived) missing.push(summaryRow(id, current));
     }
-    if (missing.length) page.pending = page.pending.concat(missing.sort(byDate(query)));
+    if (missing.length) {
+      missing.sort(byDate(query));
+      if (page.pending.length) page.supplement = missing;
+      else page.pending = missing;
+    }
   }
 }

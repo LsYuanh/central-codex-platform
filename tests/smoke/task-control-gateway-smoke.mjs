@@ -33,7 +33,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes,calls};
  if(q.method==='model/list'&&q.params.fixture==='unload')loaded.clear();
  if(q.method==='model/list'&&q.params.paging)paging=q.params.paging;
- if(q.method==='model/list'&&q.params.missing){missing.add(q.params.missing);loaded.delete(q.params.missing);}
+ if(q.method==='model/list'&&q.params.missing){missing.add(q.params.missing);if(!q.params.hot)loaded.delete(q.params.missing);}
  if(q.method==='thread/start'){result={thread:{id:'control-'+process.pid+'-'+ ++next}};loaded.add(result.thread.id);}
  if(q.method==='thread/loaded/list')result=paging==='loop'||(paging==='pages'&&!q.params.cursor)?{data:[],nextCursor:'next'}:{data:[...loaded],nextCursor:null};
  if(['thread/resume','thread/read'].includes(q.method)&&missing.has(q.params.threadId)){out([{id:q.id,error:{message:'no rollout found for thread id '+q.params.threadId}}]);return;}
@@ -170,6 +170,9 @@ try {
  await a.request('model.list',{paging:'plain'});
  pass('R3: history-only reconnect, warm pagination, concurrent cold recovery and legacy dispatch');
  const empty=(await a.request('conversation.create')).thread.id;
+ await a.request('model.list',{missing:empty,hot:true});
+ await a.request('conversation.resume',{threadId:empty});
+ assert.deepEqual((await a.request('conversation.read',{threadId:empty})).thread.turns,[]);
  await a.request('model.list',{missing:empty});
  await a.request('model.list',{missing:existing});
  const startsBefore=await counts('turn/start'),createsBefore=await counts('thread/start');

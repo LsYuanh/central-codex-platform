@@ -16,12 +16,16 @@ export function sidebarGroup(t:ThreadSummary, layout:SidebarLayout, projects:Rea
 }
 export function orderedThreads(threads:ThreadSummary[], layout:SidebarLayout):ThreadSummary[] {
   const rank=new Map(layout.order.map((id,i)=>[id,i]));
+  // Older pages, fetched after a drag or a live turn, should not jump ahead
+  // of every manually ranked row. Genuinely newer chats still appear first.
+  const time=(row:ThreadSummary)=>Date.parse(row.updatedAt??"")||0;
+  const newest=threads.reduce((max,row)=>!row.archived&&rank.has(row.id)?Math.max(max,time(row)):max,0);
   return threads.filter(t=>!t.archived).sort((a,b)=>{
     const ar=rank.get(a.id),br=rank.get(b.id);
     if(ar!==undefined&&br!==undefined)return ar-br;
-    if(ar!==undefined)return 1;
-    if(br!==undefined)return -1;
-    return (Date.parse(b.updatedAt??"")||0)-(Date.parse(a.updatedAt??"")||0)||a.id.localeCompare(b.id);
+    if(ar!==undefined)return time(b)>newest?1:-1;
+    if(br!==undefined)return time(a)>newest?-1:1;
+    return time(b)-time(a)||(a.id<b.id?-1:a.id>b.id?1:0);
   });
 }
 export function moveThread(layout:SidebarLayout, rows:ThreadSummary[], id:string, group:string|null, anchor?:string, after=false):SidebarLayout {

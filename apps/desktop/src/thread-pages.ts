@@ -14,6 +14,12 @@ function version(row: RawThread): number {
   return typeof date === "string" ? Date.parse(date) || 0 : 0;
 }
 
+function sorted(rows: Iterable<RawThread>, params: Record<string, unknown>) {
+  const direction = params.sortDirection === "asc" ? 1 : -1;
+  const time = (row: RawThread) => params.sortKey === "created_at" ? version({ id: row.id, createdAt: row.createdAt }) : version(row);
+  return [...rows].sort((a, b) => direction * (time(a) - time(b)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
 /** A single cursor chain. Validation also applies when an older gateway sends all cached rows on every page. */
 export class ThreadPages {
   private readonly cursors = new Set<string>();
@@ -75,7 +81,7 @@ export class ThreadPages {
     this.cursor = typeof next === "string" ? next : undefined;
     if (this.cursor) this.cursors.add(this.cursor);
     this.finished = !this.cursor;
-    return { response, key, rows: [...rows.values()] };
+    return { response, key, rows: sorted(rows.values(), this.params) };
   }
 
   async all(isCurrent?: () => boolean): Promise<AppServerMessage> {
@@ -84,7 +90,7 @@ export class ThreadPages {
       const page = await this.next(isCurrent);
       for (const row of page.rows) rows.set(row.id, row);
       if (!this.hasMore) return {
-        ...page.response, result: { ...(page.response.result as object), [page.key]: [...rows.values()], nextCursor: null },
+        ...page.response, result: { ...(page.response.result as object), [page.key]: sorted(rows.values(), this.params), nextCursor: null },
       };
     }
   }

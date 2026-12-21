@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.thread-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--ink-muted);
+}
+.thread-search:focus-within { border-color: var(--input-focus-soft); background: var(--canvas); }
+.thread-search input[type="search"] {
+  flex: 1;
+  min-height: 32px;
+  min-width: 0;
+  font-size: 13px;
+  padding: 0;
+  outline: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+.thread-page-action {
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  margin-block: 4px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 13px;
+  text-align: left;
+}
+.thread-page-action:hover:not(:disabled) { background: var(--rail-hover); color: var(--ink); }
+/* Keep keyboard navigation and native text lookup while skipping layout and
+   painting work for distant rows. Row menus are portaled to document.body. */
+.sidebar-lists .conversation-item {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 30px;
+}
+.thread-search:has(input:valid:not(:placeholder-shown)) + .sidebar-lists .conversation-select { cursor: pointer; }

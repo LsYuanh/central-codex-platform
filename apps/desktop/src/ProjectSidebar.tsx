@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { t, useLocale, message as uiMessage, errorMessage, useMessageState } from "./i18n";
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "./native-invoke";
 import { isTauri } from "@tauri-apps/api/core";
@@ -10,8 +10,8 @@ import { folderName, type ClientProject, type ProjectDraft } from "./projects";
 import type { ThreadSummary } from "./gateway-ui-events";
 
 type Preferences = Record<string,{collapsed?:boolean;pinned?:boolean}>;
-export function ProjectSidebar({ scope, projects, threads, activeProjectId, disabled, loading, error, unavailable, refresh, save, remove, newThread, renderThread, groupFor, dropGroup, dragging }: {
-  scope:string; projects:ClientProject[]; threads:ThreadSummary[]; activeProjectId?:string;
+export function ProjectSidebar({ scope, projects, threads, partial, activeProjectId, disabled, loading, error, unavailable, refresh, save, remove, newThread, renderThread, groupFor, dropGroup, dragging }: {
+  scope:string; projects:ClientProject[]; threads:ThreadSummary[]; partial?:boolean; activeProjectId?:string;
   disabled:boolean; loading:boolean; error:string; unavailable:string;
   refresh:()=>Promise<void>; save:(p:ProjectDraft)=>Promise<ClientProject>; remove:(p:ClientProject)=>Promise<void>;
   newThread:(p:ClientProject)=>void; renderThread:(t:ThreadSummary)=>ReactNode;
@@ -38,16 +38,26 @@ export function ProjectSidebar({ scope, projects, threads, activeProjectId, disa
     setPreferences(next);
     try { localStorage.setItem(storageKey,JSON.stringify(next)); setNotice(""); } catch { setNotice(uiMessage("展开和置顶状态未保存，重启后将恢复默认")); }
   };
+  const grouped = useMemo(() => {
+    const groups = new Map<string, ThreadSummary[]>();
+    for (const thread of threads) {
+      const id = groupFor(thread);
+      if (id === null) continue;
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id)!.push(thread);
+    }
+    return groups;
+  }, [threads, groupFor]);
   const sorted = [...projects].sort((a,b) => Number(!!preferences[b.id]?.pinned) - Number(!!preferences[a.id]?.pinned) || a.name.localeCompare(b.name));
   return <section className="project-list-section" aria-label={t("项目")}>
     <div className="conversation-list-heading"><span>{t("项目")}</span><button className="text-icon-button" title={unavailable || t("添加项目")} aria-label={t("添加项目")} disabled={disabled || !!unavailable} onClick={() => setEditing("new")}><UiIcon name="plus" /></button></div>
     {unavailable ? <p className="project-list-notice">{unavailable}</p> : loading && !projects.length ? <p className="project-list-notice" role="status">{t("正在加载项目…")}</p> : !projects.length && !error ? <button className="project-empty" disabled={disabled} onClick={() => setEditing("new")}><UiIcon name="folderPlus" />{t("添加本机项目")}</button> : null}
     {(error || notice) && <div className="project-list-notice" role="alert">{error || notice}{error && <button className="button-quiet" onClick={() => void refresh()}>{t("重试")}</button>}</div>}
     {sorted.map(p => {
-      const children = threads.filter(t => groupFor(t) === p.id);
+      const children = grouped.get(p.id) ?? [];
       const expanded = !preferences[p.id]?.collapsed;
       return <div data-thread-group={p.id} className={`project-group${dropGroup === p.id ? " thread-drop-group" : ""}`} key={p.id}>
-        <ProjectRow dragging={dragging} project={p} expanded={expanded} active={activeProjectId === p.id} count={children.length} pinned={!!preferences[p.id]?.pinned} disabled={disabled || !!unavailable}
+        <ProjectRow dragging={dragging} project={p} expanded={expanded} active={activeProjectId === p.id} count={children.length} partial={partial} pinned={!!preferences[p.id]?.pinned} disabled={disabled || !!unavailable}
           toggle={() => preference(p.id,{collapsed:expanded})} pin={() => preference(p.id,{pinned:!preferences[p.id]?.pinned})}
           edit={() => setEditing(p)} create={() => newThread(p)} />
         {expanded && <div className="project-threads" aria-label={t("{{p0}}的对话", { p0: p.name })}>
@@ -61,7 +71,7 @@ export function ProjectSidebar({ scope, projects, threads, activeProjectId, disa
   </section>;
 }
 
-function ProjectRow({project:p,expanded,active,count,pinned,disabled,toggle,pin,edit,create,dragging}:{project:ClientProject;expanded:boolean;active:boolean;count:number;pinned:boolean;disabled:boolean;toggle:()=>void;pin:()=>void;edit:()=>void;create:()=>void;dragging:boolean}) {
+function ProjectRow({project:p,expanded,active,count,partial,pinned,disabled,toggle,pin,edit,create,dragging}:{project:ClientProject;expanded:boolean;active:boolean;count:number;partial?:boolean;pinned:boolean;disabled:boolean;toggle:()=>void;pin:()=>void;edit:()=>void;create:()=>void;dragging:boolean}) {
   useLocale();
   const [open,setOpen] = useState(false);
   const [position,setPosition] = useState({left:0,top:0});
@@ -86,7 +96,7 @@ function ProjectRow({project:p,expanded,active,count,pinned,disabled,toggle,pin,
     <div className="project-row-actions"><button ref={more} className="text-icon-button" aria-label={t("项目详情：{{p0}}", { p0: p.name })} aria-haspopup="dialog" aria-expanded={open} onClick={()=>{cancel();focusCard.current=!open;setOpen(v=>!v);}}><UiIcon name="more"/></button><button className="text-icon-button" disabled={disabled} title={t("新建对话")} aria-label={t("在{{p0}}中新建对话", { p0: p.name })} onClick={()=>{setOpen(false);create();}}><UiIcon name="edit"/></button></div>
     {open && createPortal(<div ref={card} className="project-popover" style={position} role="dialog" aria-label={t("{{p0}}项目详情", { p0: p.name })} onPointerEnter={cancel} onPointerLeave={leave} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget)&&!row.current?.contains(e.relatedTarget))setOpen(false);}}>
       <div className="project-popover-title"><UiIcon name="folder"/><strong>{p.name}</strong><button className={`text-icon-button${pinned?" pinned":""}`} aria-label={pinned?t("取消置顶项目"):t("置顶项目")} aria-pressed={pinned} onClick={pin}><UiIcon name="pin"/></button></div>
-      <div className="project-count">{t("聊天数量", { count })}</div>
+      <div className="project-count">{partial ? t("已加载 {{count}} 个聊天", { count }) : t("聊天数量", { count })}</div>
       <div className="project-popover-folders">{p.folders.map((folder,i)=><div key={folder}><UiIcon name="folder"/><span title={folder}>{folder}</span>{p.folders.length>1&&i===0&&<small>{t("主目录")}</small>}</div>)}</div>
       <button className="project-edit-link" disabled={disabled} onClick={()=>{setOpen(false);edit();}}><UiIcon name="settings"/>{t("编辑项目")}</button>
     </div>,document.body)}

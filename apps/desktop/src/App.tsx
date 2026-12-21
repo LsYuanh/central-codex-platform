@@ -6,6 +6,9 @@ import { useSkills, SkillsPanel, type Skill } from "./skills";
 import { SkillComposer, type ComposerDocument, type SkillMention } from "./SkillComposer";
 import { PermissionPicker, isPermissionMode, type PermissionMode } from "./PermissionPicker";
 import { ProjectSidebar } from "./ProjectSidebar";
+import { matchesThread } from "./thread-pages";
+import { useThreadSidebar } from "./useThreadSidebar";
+import "./thread-sidebar.css";
 import { ComposerProjectPicker } from "./ComposerProjectPicker";
 import { useSidebarOrganization, useThreadDrag } from "./SidebarOrganization";
 import { useProjects, readProject, type ClientProject } from "./projects";
@@ -22,7 +25,8 @@ import { CodexiaGatewayAdapter } from "./codexia-gateway-adapter";
 import { PlatformGatewayClient, type RpcClient } from "./platform-gateway-client";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { messagesFromThreadRead } from "./thread-history";
-import { recoverInitialThread, threadRecoveryMessage } from "./thread-recovery";
+import { confirmedNotSubmitted, pendingSubmissionId, recoveryIssue, threadRecoveryMessage } from "./thread-recovery";
+import { useThreadRecovery } from "./use-thread-recovery";
 import { useAttachments, MessageAttachments, localAttachment, type DraftAttachment } from "./attachments";
 import { OutputCard, type OutputArtifact } from "./outputs";
 import { ExecutionLog } from "./ExecutionLog";
@@ -223,12 +227,17 @@ export default function App() {
   const [threadBusy, setThreadBusy] = useState<string | undefined>();
   const [renameTarget, setRenameTarget] = useState<ThreadSummary | undefined>();
   const [renameDraft, setRenameDraft] = useState("");
-  const [threadsLoading, setThreadsLoading] = useState(false);
-  const threadsLoadingRef = useRef(false);
   const [archivedThreadsLoading, setArchivedThreadsLoading] = useState(false);
   const archivedThreadsLoadingRef = useRef(false);
   const archivedThreadIdsRef = useRef<Set<string>>(new Set());
   const restoredThreadIdsRef = useRef<Set<string>>(new Set());
+  const threadList = useThreadSidebar({
+    state: appState, client: codexiaRef, selected: threadIdRef, archived: archivedThreadIdsRef,
+    restored: restoredThreadIdsRef, runtime: runtimeWorkRef, setRuntimeCount: setRuntimeWorkCount,
+    setRunning: setRunningThreadIds, setThreads, parse: threadSummariesFromResult,
+  });
+  const { reset: resetThreadList, initial: initialThreads } = threadList;
+  const sidebarListsRef = useRef<HTMLDivElement>(null);
   const [turnIdsByThread, setTurnIdsByThread] = useState<Map<string, string>>(() => new Map());
   const [composerDoc, setComposerDoc] = useState<ComposerDocument>({text:"",mentions:[]});
   const composer = composerDoc.text;
@@ -272,13 +281,13 @@ export default function App() {
   const steeringRequestRef = useRef(false);
   const cancelSendRef = useRef(false);
   const pendingMessageRef = useRef<{threadId:string;clientMessageId:string} | undefined>(undefined);
+  const pendingDraftIds = useRef(new Set<string>());
   const [sendStage, setSendStage] = useMessageState("");
   const [uncertainSubmissions, setUncertainSubmissions] = useState<Map<string, {id:string;threadId:string}>>(() => new Map());
   const uncertainSubmission = threadId ? uncertainSubmissions.get(threadId) : undefined;
   const attachments = useAttachments(sending || configApplying || Boolean(uncertainSubmission), mode === "central-gateway");
   const turnId = threadId ? turnIdsByThread.get(threadId) : undefined;
   const turnRunning = Boolean(threadId && runningThreadIds.has(threadId));
-  const goalControl=useGoalControl({client:appClientRef.current,threadId,scope:projectScope,online:appState==="online",disabled:sending||Boolean(threadBusy)||deviceState!=="online"||Boolean(uncertainSubmission),planMode:collaboration==="plan",enabled:mode==="central-gateway"&&platformCapabilities.goals===true});
   const approval = approvals.find((item) => !item.threadId || item.threadId === threadId);
   const hasRunningExecution = executions.some((execution) => execution.status === "running");
 
@@ -371,7 +380,7 @@ export default function App() {
 
   useEffect(() => { if (desktopRuntime) void loadRuntimeConfig(); }, [loadRuntimeConfig]);
 
-  const syncRuntimeHistory = useCallback((id: string, result: unknown) => {
+  const syncRuntimeHistory = useCallback((id: string, result: unknown, preserveLiveTurn = false) => {
     const restoredPermission = asRecord(result)?.permissionMode;
     setPermissionModes(current=>({...current,[id]:isPermissionMode(restoredPermission)?restoredPermission:"ask"}));
     const restoredMode = asRecord(result)?.collaborationMode;
@@ -379,22 +388,40 @@ export default function App() {
     const thread = asRecord(asRecord(result)?.thread);
     if (!thread) return;
     const turns = Array.isArray(thread.turns) ? thread.turns : [];
-    for (const turn of turns) timingStoreRef.current?.observe(id, turn, "history");
-    refreshTimings();
-    const activeTurn = turns.find(turn => ["inProgress", "in_progress"].includes(String(asRecord(turn)?.status)));
-    const active = asRecord(thread.status)?.type === "active" || Boolean(activeTurn);
-    if (active) runtimeWorkRef.current.add(`turn:${id}`); else runtimeWorkRef.current.delete(`turn:${id}`);
-    updateThreadRunning(id, active);
-    const restoredTurnId = asRecord(activeTurn)?.id;
-    updateThreadTurnId(id, typeof restoredTurnId === "string" ? restoredTurnId : undefined);
+    if (!preserveLiveTurn) {
+      for (const turn of turns) timingStoreRef.current?.observe(id, turn, "history");
+      refreshTimings();
+      const activeTurn = turns.find(turn => ["inProgress", "in_progress"].includes(String(asRecord(turn)?.status)));
+      const active = asRecord(thread.status)?.type === "active" || Boolean(activeTurn);
+      if (active) runtimeWorkRef.current.add(`turn:${id}`); else runtimeWorkRef.current.delete(`turn:${id}`);
+      updateThreadRunning(id, active);
+      const restoredTurnId = asRecord(activeTurn)?.id;
+      updateThreadTurnId(id, typeof restoredTurnId === "string" ? restoredTurnId : undefined);
+    }
     const rows = messagesFromThreadRead(result);
-    const pendingSteer = rows.find(row => row.delivery === "unknown");
-    if (pendingSteer) updateUncertainSubmission(id, {id:pendingSteer.id,threadId:id});
+    const pending = pendingSubmissionId(result) ?? rows.find(row => row.delivery === "unknown")?.id;
+    if (pending) updateUncertainSubmission(id, {id:pending,threadId:id});
     for (const row of rows) for (const output of row.outputs ?? []) {
       if (output.status === "saving") runtimeWorkRef.current.add(`output:${output.id}`); else runtimeWorkRef.current.delete(`output:${output.id}`);
     }
     setRuntimeWorkCount(runtimeWorkRef.current.size);
   }, [updateThreadRunning, updateThreadTurnId, updateUncertainSubmission, refreshTimings]);
+
+  const markUnarchived = useCallback((id: string) => {
+    archivedThreadIdsRef.current.delete(id);
+    restoredThreadIdsRef.current.add(id);
+    setArchivedThreads(current => current.filter(thread => thread.id !== id));
+    setThreads(current => current.map(thread => thread.id === id ? { ...thread, archived: false } : thread));
+  }, []);
+  const markSessionReady = useCallback(() => { setEngineState("ready"); setAppError(""); }, []);
+  const { scope: recoveryScope, status: recoveryStatus, setStatus: setRecoveryStatus, restoreSession, recoverBackground, retry: retryRecovery } = useThreadRecovery({
+    selected: threadIdRef, adapter: codexiaRef, cache: threadMessageCacheRef,
+    syncHistory: syncRuntimeHistory, updateMessages: updateThreadMessages, onUnarchive: markUnarchived,
+    onReady: markSessionReady, appState, deviceState,
+  });
+  const recovery = recoveryStatus?.threadId === threadId ? recoveryStatus : undefined;
+  const executionBlocked = Boolean(recovery) || (mode === "central-gateway" && deviceState !== "online");
+  const goalControl=useGoalControl({client:appClientRef.current,threadId,scope:projectScope,online:appState==="online",disabled:sending||Boolean(threadBusy)||executionBlocked||Boolean(uncertainSubmission),planMode:collaboration==="plan",enabled:mode==="central-gateway"&&platformCapabilities.goals===true});
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 959px)");
@@ -575,10 +602,13 @@ export default function App() {
   }, []);
 
   const refreshModels = useCallback(async (codexia: CodexiaGatewayAdapter) => {
+    const epoch = recoveryScope.connection;
+    const current = () => codexiaRef.current === codexia && recoveryScope.connection === epoch;
     setModelsLoading(true);
     setModelsError("");
     try {
       const modelResponse = await codexia.modelList({ limit: 100, includeHidden: false });
+      if (!current()) return;
       const availableModels = modelsFromResult(modelResponse.result);
       setModels(availableModels);
       const defaultModel = availableModels.find((model) => model.isDefault) ?? availableModels[0];
@@ -586,12 +616,13 @@ export default function App() {
       if (!appEffortRef.current.trim() && defaultModel?.defaultReasoningEffort) setAppEffort(defaultModel.defaultReasoningEffort);
       if (!appServiceTierRef.current.trim() && defaultModel?.defaultServiceTier) setAppServiceTier(defaultModel.defaultServiceTier);
     } catch (error) {
+      if (!current()) return;
       setModels([]);
       setModelsError(errorMessage(error));
     } finally {
-      setModelsLoading(false);
+      if (current()) setModelsLoading(false);
     }
-  }, []);
+  }, [recoveryScope]);
 
   const handleAppServerMessage = useCallback(
     (event: GatewayUiEvent) => {
@@ -600,10 +631,18 @@ export default function App() {
       setExecutions(current => reduceExecutions(current, event));
       if (event.kind === "capabilities") { setPlatformCapabilities(event.capabilities); setEngineState("ready"); return; }
       if (event.kind === "runtime-unavailable") {
-        setEngineState("unavailable");
+        recoveryScope.disconnect();
+        setApprovals([]);
+        setModelsLoading(false);
+        const recoverable = asRecord(message.params)?.recoverable === true;
+        setEngineState(recoverable ? "unknown" : "unavailable");
+        if (threadIdRef.current) setRecoveryStatus({
+          threadId: threadIdRef.current, state: recoverable ? "worker" : "failed",
+          notice: recoverable ? uiMessage("运行环境已变化，请恢复对话并核对未完成的任务。") : event.uiError ?? event.error,
+        });
         setAppError(event.uiError ?? event.error);
         timingStoreRef.current?.uncertain(); refreshTimings();
-        reconnectThreadIdsRef.current = new Set(runningThreadIdsRef.current);
+        for (const id of runningThreadIdsRef.current) reconnectThreadIdsRef.current.add(id);
         for (const key of runtimeWorkRef.current) if (key.startsWith("turn:")) runtimeWorkRef.current.delete(key);
         setRuntimeWorkCount(runtimeWorkRef.current.size);
         setRunningThreadIds(new Set()); setTurnIdsByThread(new Map());
@@ -619,6 +658,7 @@ export default function App() {
       const eventTurnId = typeof eventTurn?.id === "string" ? eventTurn.id : typeof params?.turnId === "string" ? params.turnId
         : timingThreadId ? timingStoreRef.current?.forThread(timingThreadId).find(row => row.status === "running")?.turnId : undefined;
       const terminalEvent = message.method === "turn/completed" || message.method === "turn/failed" || message.method === "turn/cancelled";
+      if (timingThreadId && (message.method === "turn/started" || terminalEvent || message.method === "error")) recoveryScope.observeTurn(timingThreadId);
       const activityItem = asRecord(params?.item);
       if (eventThreadId && eventTurnId && (message.method === "turn/started" || message.method === "item/agentMessage/delta" || (message.method === "item/completed" && activityItem?.type === "agentMessage"))) sidebarOrder.activity(eventThreadId, `turn:${eventTurnId}`);
       if (timingThreadId && eventTurnId && (message.method === "turn/started" || terminalEvent)) {
@@ -684,6 +724,11 @@ export default function App() {
 
       if (event.kind === "device") {
         setDeviceState(event.state);
+        if (event.state === "offline" && threadIdRef.current) {
+          const id = threadIdRef.current;
+          setRecoveryStatus(value => value?.threadId === id && value.state !== "worker" ? value
+            : {threadId: id, state: "offline", notice: threadRecoveryMessage("AGENT_OFFLINE")});
+        }
         if (event.deviceId) setDeviceId(event.deviceId);
         return;
       }
@@ -722,6 +767,10 @@ export default function App() {
         })); return;
       }
       if (event.kind === "connection" && event.state === "offline") {
+        recoveryScope.disconnect();
+        setModelsLoading(false);
+        setApprovals([]);
+        setRecoveryStatus(undefined);
         timingStoreRef.current?.uncertain();
         refreshTimings();
         setAppState(event.retryable===false?"error":"offline");
@@ -731,7 +780,7 @@ export default function App() {
           setMessages(current=>[...current,{id:crypto.randomUUID(),role:"system",content:formatMessage(error),uiMessage:error}]);
         }
         setDeviceState("offline");
-        reconnectThreadIdsRef.current = new Set(runningThreadIdsRef.current);
+        for (const id of runningThreadIdsRef.current) reconnectThreadIdsRef.current.add(id);
         runtimeWorkRef.current.clear();
         setRuntimeWorkCount(0);
         setRunningThreadIds(new Set());
@@ -746,9 +795,8 @@ export default function App() {
         return;
       }
       if (event.kind === "connection" && event.state === "online") {
-        // The default test principal gives the gateway durable-for-process
-        // ownership across reconnects. Preserve the selected Thread so the
-        // user can continue it, but never retry an interrupted write/turn.
+        // Preserve the selected Thread and its draft. Restoring a session
+        // may read history and reattach subscriptions, never replay a write.
         setAppState("online");
         // gateway.ready/device.status already reported this connection's
         // device state; initialization completion must not overwrite it.
@@ -756,21 +804,13 @@ export default function App() {
         setMessages((current) => [...current, { id: crypto.randomUUID(), role: "system", content: activeThreadId ? t("中央连接已恢复，正在恢复当前 Thread；中断中的写操作不会自动重试。") : t("中央连接已恢复，请创建或恢复 Thread 后继续。"), uiMessage: activeThreadId ? uiMessage("中央连接已恢复，正在恢复当前 Thread；中断中的写操作不会自动重试。") : uiMessage("中央连接已恢复，请创建或恢复 Thread 后继续。") }]);
         const codexia = codexiaRef.current;
         if (codexia) void refreshModels(codexia);
-        const reconnectThreadIds = [...reconnectThreadIdsRef.current].filter((id) => id !== activeThreadId);
-        reconnectThreadIdsRef.current.clear();
-        for (const reconnectThreadId of reconnectThreadIds) {
-          void codexia?.threadRead(reconnectThreadId).then((history) => {
-            syncRuntimeHistory(reconnectThreadId, history.result);
-            threadMessageCacheRef.current.set(reconnectThreadId, messagesFromThreadRead(history.result));
-            if (reconnectThreadId === threadIdRef.current) setMessages(messagesFromThreadRead(history.result));
-          }).catch(() => updateThreadRunning(reconnectThreadId, false));
-        }
-        if (activeThreadId) {
-          void codexia?.threadRead(activeThreadId).then((history) => {
-            syncRuntimeHistory(activeThreadId, history.result);
-            setMessages([{ id: crypto.randomUUID(), role: "system", content: t("已恢复 Thread {{p0}} 历史", { p0: activeThreadId }), uiMessage: uiMessage("已恢复 Thread {{p0}} 历史", { p0: activeThreadId }) }, ...messagesFromThreadRead(history.result)]);
-          }).catch((error) => {
-            setAppError(errorMessage(error));
+        if (codexia) {
+          const epoch = recoveryScope.connection;
+          const restored = activeThreadId ? restoreSession(codexia, activeThreadId, "reconnect") : Promise.resolve();
+          void restored.then(() => {
+            if (codexiaRef.current !== codexia || recoveryScope.connection !== epoch) return;
+            for (const id of reconnectThreadIdsRef.current) if (id !== activeThreadId) void recoverBackground(codexia, id);
+            reconnectThreadIdsRef.current.clear();
           });
         }
         return;
@@ -837,10 +877,13 @@ export default function App() {
         ]);
       }
     },
-    [appendAssistantDelta, handleDynamicToolCall, refreshModels, syncRuntimeHistory, updateThreadMessages, updateThreadRunning, updateThreadTurnId, refreshTimings],
+    [appendAssistantDelta, handleDynamicToolCall, refreshModels, recoveryScope, restoreSession, recoverBackground, updateThreadMessages, updateThreadRunning, updateThreadTurnId, refreshTimings],
   );
 
   const disconnectAppServer = useCallback(() => {
+    recoveryScope.disconnect();
+    setRecoveryStatus(undefined);
+    setModelsLoading(false);
     timingStoreRef.current?.uncertain();
     refreshTimings();
     connectionGenerationRef.current += 1;
@@ -858,6 +901,7 @@ export default function App() {
     setTurnIdsByThread(new Map());
     setApprovals([]);
     setUncertainSubmissions(new Map());
+    pendingDraftIds.current.clear();
     setApprovalResponse('{"decision":"accept"}');
     reconnectThreadIdsRef.current.clear();
     runtimeWorkRef.current.clear();
@@ -865,8 +909,7 @@ export default function App() {
     setRunningThreadIds(new Set());
     setExecutions([]);
     setThreadBusy(undefined);
-    threadsLoadingRef.current = false;
-    setThreadsLoading(false);
+    resetThreadList();
     archivedThreadsLoadingRef.current = false;
     setArchivedThreadsLoading(false);
     setArchiveComplete(false);
@@ -875,37 +918,7 @@ export default function App() {
     setDeviceState("offline");
     setThreads([]);
     setArchivedThreads([]);
-  }, []);
-
-  const refreshThreads = useCallback(async () => {
-    const codexia = codexiaRef.current;
-    if (!codexia || appState !== "online" || threadsLoadingRef.current) return;
-    threadsLoadingRef.current = true;
-    setThreadsLoading(true);
-    try {
-      const response = await codexia.threadListAll({ limit: 100, sortKey: "updated_at" });
-      const summaries = threadSummariesFromResult(response.result).filter((thread) => !thread.archived && !archivedThreadIdsRef.current.has(thread.id) || restoredThreadIdsRef.current.has(thread.id));
-      setThreads(summaries);
-      for (const thread of summaries) {
-        if (thread.active === true) runtimeWorkRef.current.add(`turn:${thread.id}`);
-        else if (thread.active === false) runtimeWorkRef.current.delete(`turn:${thread.id}`);
-      }
-      setRuntimeWorkCount(runtimeWorkRef.current.size);
-      setRunningThreadIds((current) => {
-        const next = new Set(current);
-        for (const thread of summaries) {
-          if (thread.active === true) next.add(thread.id);
-          else if (thread.active === false) next.delete(thread.id);
-        }
-        return next;
-      });
-    } catch (error) {
-      setAppError(errorMessage(error));
-    } finally {
-      threadsLoadingRef.current = false;
-      setThreadsLoading(false);
-    }
-  }, [appState]);
+  }, [resetThreadList]);
 
   const refreshArchivedThreads = useCallback(async () => {
     const codexia = codexiaRef.current;
@@ -932,10 +945,6 @@ export default function App() {
       }
     }
   }, [appState]);
-
-  useEffect(() => {
-    if (appState === "online") void refreshThreads();
-  }, [appState, refreshThreads]);
 
   useEffect(() => {
     if (appState === "online" && activePage === "settings" && settingsSection === "conversations") {
@@ -994,6 +1003,8 @@ export default function App() {
       setArchivedThreads((current) => [{ ...thread, archived: true }, ...current.filter((item) => item.id !== thread.id)]);
       if (thread.id === threadIdRef.current) {
         persistCurrentDraft();
+        recoveryScope.deselect();
+        setRecoveryStatus(undefined);
         setThreadId(undefined);
         threadIdRef.current = undefined;
         updateThreadTurnId(thread.id, undefined);
@@ -1101,36 +1112,29 @@ export default function App() {
       await codexia.initialize();
       if (connectionGenerationRef.current !== generation) return;
 
+      const epoch = recoveryScope.connection;
       await refreshModels(codexia);
-      if (connectionGenerationRef.current !== generation) return;
+      if (connectionGenerationRef.current !== generation || epoch !== recoveryScope.connection) return;
 
-      const listed = await codexia.threadListAll({ limit: 100, sortKey: "updated_at" });
-      if (connectionGenerationRef.current !== generation) return;
-      const summaries = threadSummariesFromResult(listed.result).filter((thread) => !thread.archived && !archivedThreadIdsRef.current.has(thread.id) || restoredThreadIdsRef.current.has(thread.id));
-      setRunningThreadIds(new Set(summaries.filter((thread) => thread.active === true).map((thread) => thread.id)));
-      for (const thread of summaries) if (thread.active === true) runtimeWorkRef.current.add(`turn:${thread.id}`);
-      setRuntimeWorkCount(runtimeWorkRef.current.size);
-      let nextThreadId: string | undefined;
-      let restoredMessages: ChatMessage[] = [];
-
-      if (summaries.length > 0) {
-        nextThreadId = summaries.find(thread => thread.id === preferredThreadId)?.id ?? summaries[0].id;
-        const recovery = await recoverInitialThread(codexia, nextThreadId, () => connectionGenerationRef.current === generation);
-        if (recovery.state === "superseded") return;
-        if (recovery.state === "unavailable") {
-          setAppError(recovery.notice);
-          nextThreadId = undefined;
-        } else {
-          syncRuntimeHistory(nextThreadId, recovery.history.result);
-          restoredMessages = messagesFromThreadRead(recovery.history.result);
-        }
-      }
-
+      const summaries = await initialThreads(codexia, preferredThreadId);
+      if (connectionGenerationRef.current !== generation || epoch !== recoveryScope.connection) return;
+      const nextThreadId = summaries.find(thread => thread.id === preferredThreadId)?.id ?? summaries[0]?.id;
       setThreadId(nextThreadId);
       threadIdRef.current = nextThreadId;
-      setAppState("online");
-      setMessages(nextThreadId ? restoredMessages : []);
+      setMessages([]);
       setThreads(summaries);
+      if (nextThreadId) {
+        const issue = await restoreSession(codexia, nextThreadId, "initial");
+        if (connectionGenerationRef.current !== generation || epoch !== recoveryScope.connection) return;
+        if (issue?.state === "unavailable" && threadIdRef.current === nextThreadId) {
+          setAppError(issue.notice);
+          setRecoveryStatus(undefined);
+          threadIdRef.current = undefined;
+          setThreadId(undefined);
+          setMessages([]);
+        }
+      }
+      setAppState("online");
       return true;
     } catch (error) {
       client.close();
@@ -1145,7 +1149,7 @@ export default function App() {
     } finally {
       if (connectionGenerationRef.current === generation) connectionInFlightRef.current = false;
     }
-  }, [appUrl, disconnectAppServer, handleAppServerMessage, mode, refreshModels, syncRuntimeHistory]);
+  }, [appUrl, disconnectAppServer, handleAppServerMessage, initialThreads, mode, refreshModels, restoreSession, recoveryScope]);
 
   const configBusy = sending || uncertainSubmissions.size > 0 || approvals.length > 0 || attachments.adding || Boolean(threadBusy) || runtimeWorkCount > 0 || messages.some(message => message.outputs?.some(output => output.status === "saving"));
   const updateEnabled = desktopRuntime && mode === "central-gateway" && configReady && !configApplying && !configLoading;
@@ -1237,10 +1241,14 @@ export default function App() {
 
   const sendSteering = useCallback(async () => {
     const codexia = codexiaRef.current;
+    if (executionBlocked) return;
     if (engineState === "unavailable" || !codexia || !threadId || (!composer.trim() && !attachments.drafts.length) || sendGuard.current || uncertainSubmission || appState !== "online") return;
     if (mode !== "central-gateway") { setAppError(uiMessage("运行中追加需要中央网关连接")); return; }
     if (!turnId) { setAppError(uiMessage("当前轮次尚未确认，请等待启动完成或重新选择对话")); return; }
     const target = threadId;
+    const epoch = recoveryScope.connection;
+    const current = () => epoch === recoveryScope.connection && codexiaRef.current === codexia && threadIdRef.current === target;
+    let submitted = false;
     const selectedSkills = new Map<string, {id:string;revision:number}>();
     for (const mention of composerDoc.mentions) {
       const skill = skillService.rows.find(row => row.id === mention.id);
@@ -1261,12 +1269,21 @@ export default function App() {
       if (threadIdRef.current === target) { setComposer(""); attachments.setDrafts([]); }
       updateUncertainSubmission(target, undefined);
     };
+    const unknown = () => {
+      if (codexiaRef.current !== codexia) return;
+      pendingDraftIds.current.add(clientMessageId);
+      delivery("unknown");
+      updateUncertainSubmission(target, {id:clientMessageId,threadId:target});
+    };
     try {
       const refs = await attachments.prepare(deviceId);
       const identity = refs.length ? await localAttachment<{deviceKey:string}>("attachment/identity") : undefined;
       if (cancelSendRef.current) throw new UiError("已取消附件准备，草稿已保留");
+      if (!current()) throw new UiError("连接已变化，消息尚未发出，草稿已保留。");
       updateThreadMessages(target, rows => rows.map(row => row.id === clientMessageId ? {...row,attachments:refs.map(ref=>({...ref,deviceId,state:"referenced" as const}))} : row));
+      submitted = true;
       const reply = await codexia.turnSteer({threadId:target,expectedTurnId:turnId,clientMessageId,input:[{type:"text",text}],attachments:refs,...(identity?{deviceKey:identity.deviceKey}:{}),...(selectedSkills.size?{skills:[...selectedSkills.values()]}:{})});
+      if (!current()) return unknown();
       const result = asRecord(reply.result);
       const submission = asRecord(result?.submission);
       // Reflect confirmed attachment reads without waiting for a history refresh.
@@ -1277,22 +1294,27 @@ export default function App() {
       // turn/steer emits no new turn/started. Existing lifecycle events remain authoritative.
       accepted();
     } catch (error) {
+      if (codexiaRef.current !== codexia) return;
+      if (submitted && !current()) return unknown();
       setAppError(errorMessage(error));
+      if (!submitted) { delivery("failed"); return; }
+      const issue = recoveryIssue(target, error);
+      if (issue) setRecoveryStatus(issue);
       try {
-        const history = await codexia.threadRead(target);
-        syncRuntimeHistory(target, history.result);
-        const status = asRecord((await appClientRef.current?.request("message/status", {threadId:target,clientMessageId}))?.result);
+        const status = asRecord((await codexia.transport.request("message/status", {threadId:target,clientMessageId})).result);
+        if (!current()) return unknown();
         if (status?.status === "sent") { accepted(); setAppError(""); }
-        else if (status?.status === "failed" || status?.status === "absent") { delivery("failed"); updateUncertainSubmission(target, undefined); }
-        else { delivery("unknown"); updateUncertainSubmission(target, {id:clientMessageId,threadId:target}); }
+        else if (confirmedNotSubmitted(status?.status, error)) { delivery("failed"); updateUncertainSubmission(target, undefined); }
+        else unknown();
+        if (!issue) await restoreSession(codexia, target, "retry");
       } catch {
-        delivery("unknown"); updateUncertainSubmission(target, {id:clientMessageId,threadId:target});
+        unknown();
       }
     } finally { sendGuard.current = false; steeringRequestRef.current = false; setSending(false); setSendingAttachments(false); setSendStage(""); }
-  }, [threadId,turnId,composerDoc,composer,uncertainSubmission,appState,engineState,mode,attachments,deviceId,deviceState,skillService.rows,updateThreadMessages,updateUncertainSubmission,syncRuntimeHistory]);
+  }, [threadId,turnId,composerDoc,composer,uncertainSubmission,appState,engineState,mode,attachments,deviceId,deviceState,skillService.rows,updateThreadMessages,updateUncertainSubmission,restoreSession,recoveryScope,executionBlocked]);
 
   const sendTurn = useCallback(async (approvedPlan = false) => {
-    if (configApplyingRef.current || permissionSaving) return;
+    if (configApplyingRef.current || permissionSaving || executionBlocked) return;
     if (turnRunning) { if (!threadBusy && !attachments.adding) await sendSteering(); return; }
     const text = approvedPlan ? [t("请按上述计划开始实施。"),composer].filter(Boolean).join("\n\n") : composer;
     const selectedCollaboration = approvedPlan ? "default" : collaboration;
@@ -1312,6 +1334,13 @@ export default function App() {
     const clientMessageId = crypto.randomUUID();
     let submitted = false;
     let targetThreadId = threadId;
+    const epoch = recoveryScope.connection;
+    const current = () => epoch === recoveryScope.connection && codexiaRef.current === codexia && threadIdRef.current === targetThreadId;
+    const unknown = (id: string) => {
+      if (codexiaRef.current !== codexia) return;
+      pendingDraftIds.current.add(clientMessageId);
+      updateUncertainSubmission(id, {id:clientMessageId,threadId:id});
+    };
     const creatingThread = !targetThreadId;
     if (targetThreadId) updateThreadRunning(targetThreadId, true);
     if (creatingThread) setThreadBusy("__new__:create");
@@ -1319,6 +1348,7 @@ export default function App() {
       const refs = await attachments.prepare(deviceId);
       const identity = refs.length ? await localAttachment<{deviceKey:string}>("attachment/identity") : undefined;
       if (cancelSendRef.current) throw new UiError("已取消附件准备，草稿已保留");
+      if (!current()) throw new UiError("连接已变化，消息尚未发出，草稿已保留。");
       if (!targetThreadId) {
         const project = draftProject ? projectService.projects.find(p => p.id === draftProject.id) : undefined;
         if (draftProject && (!project || !platformCapabilities.projects)) throw new UiError("项目暂不可用，请刷新项目列表或重新选择项目；草稿已保留");
@@ -1329,6 +1359,7 @@ export default function App() {
           ...(appServiceTier.trim() ? { serviceTier: appServiceTier.trim() } : {}),
           ...(mode !== "central-gateway" && appCwd.trim() ? { cwd: appCwd.trim() } : {}),
         });
+        if (!current()) throw new UiError("连接已变化，消息尚未发出，草稿已保留。");
         targetThreadId = threadIdFromResult(response.result);
         if (!targetThreadId) throw new UiError("thread/start 返回中没有 thread.id");
         setThreadId(targetThreadId); threadIdRef.current = targetThreadId;
@@ -1337,6 +1368,7 @@ export default function App() {
         updateThreadRunning(targetThreadId, true);
       }
       if (cancelSendRef.current) throw new UiError("已取消附件准备，草稿已保留");
+      if (!current()) throw new UiError("连接已变化，消息尚未发出，草稿已保留。");
       updateThreadMessages(targetThreadId, current => [...current,{id:clientMessageId,role:"user",content:text,attachments:refs.map(ref=>({...ref,deviceId,state:"referenced" as const})),createdAt:new Date().toISOString()}]);
       setSendStage(refs.some(ref=>ref.kind==="image")?uiMessage("正在通过 Agent 准备图片"):uiMessage("正在提交中央网关"));
       submitted = true;
@@ -1350,6 +1382,7 @@ export default function App() {
         ...(appEffort.trim() ? {effort:appEffort.trim()} : {}),
         ...(appServiceTier.trim() ? {serviceTierForTurn:appServiceTier.trim()} : {}),
       });
+      if (!current()) return unknown(targetThreadId);
       const result = asRecord(response.result);
       const turn = asRecord(result?.turn);
       setCollaborationModes(current=>({...current,[targetThreadId!]:selectedCollaboration}));
@@ -1366,51 +1399,73 @@ export default function App() {
       setComposer(""); attachments.setDrafts([]);
       if (typeof turn?.id === "string") updateThreadTurnId(targetThreadId, turn.id);
     } catch (error) {
+      if (codexiaRef.current !== codexia) return;
+      if (!current() && submitted && targetThreadId) return unknown(targetThreadId);
       if (targetThreadId) updateThreadTurnId(targetThreadId, undefined);
       if (targetThreadId) updateThreadMessages(targetThreadId, current=>current.filter(item=>item.id!==clientMessageId));
       setAppError(errorMessage(error));
       if (!submitted && targetThreadId) updateThreadRunning(targetThreadId, false);
       if (submitted && targetThreadId && mode === "central-gateway") {
+        const issue = recoveryIssue(targetThreadId, error);
+        if (issue) setRecoveryStatus(issue);
         try {
-          const status = asRecord((await appClientRef.current?.request("message/status",{threadId:targetThreadId,clientMessageId}))?.result);
+          const status = asRecord((await codexia.transport.request("message/status",{threadId:targetThreadId,clientMessageId})).result);
+          if (!current()) return unknown(targetThreadId);
           if (status?.status === "sent") {
             threadDraftsRef.current.set(targetThreadId, { text: "", attachments: [] });
             setComposer(""); attachments.setDrafts([]);
-            const history=await codexia.threadRead(targetThreadId);syncRuntimeHistory(targetThreadId,history.result);setMessages(messagesFromThreadRead(history.result));setAppError("");
-          } else if (status?.status !== "failed" && status?.status !== "absent") updateUncertainSubmission(targetThreadId, {id:clientMessageId,threadId:targetThreadId});
+            await restoreSession(codexia, targetThreadId, "retry");
+          } else if (!confirmedNotSubmitted(status?.status, error)) unknown(targetThreadId);
           else { runtimeWorkRef.current.delete(`turn:${targetThreadId}`); setRuntimeWorkCount(runtimeWorkRef.current.size); updateThreadRunning(targetThreadId, false); }
-        } catch { updateUncertainSubmission(targetThreadId, {id:clientMessageId,threadId:targetThreadId}); }
+        } catch { unknown(targetThreadId); }
       } else if (submitted && targetThreadId) updateThreadRunning(targetThreadId, false);
     } finally {
       sendGuard.current=false;pendingMessageRef.current=undefined;setSending(false);setSendingAttachments(false);setSendStage("");
       if (creatingThread) setThreadBusy(undefined);
     }
-  }, [permissionSaving,permission,platformCapabilities.deviceApproval,collaboration,models,platformCapabilities.planMode,draftProject,projectService.projects,platformCapabilities.projects,appCwd,appEffort,appModel,appServiceTier,appState,engineState,composerDoc,composer,skillService.rows,threadBusy,threadId,turnRunning,attachments,deviceId,deviceState,mode,uncertainSubmission,updateThreadMessages,updateThreadRunning,updateThreadTurnId,updateUncertainSubmission,sendSteering]);
+  }, [executionBlocked,recoveryScope,restoreSession,permissionSaving,permission,platformCapabilities.deviceApproval,collaboration,models,platformCapabilities.planMode,draftProject,projectService.projects,platformCapabilities.projects,appCwd,appEffort,appModel,appServiceTier,appState,engineState,composerDoc,composer,skillService.rows,threadBusy,threadId,turnRunning,attachments,deviceId,deviceState,mode,uncertainSubmission,updateThreadMessages,updateThreadRunning,updateThreadTurnId,updateUncertainSubmission,sendSteering]);
 
   const reconcileSubmission = async () => {
-    if (!uncertainSubmission || !codexiaRef.current) return;
+    const client = codexiaRef.current;
+    if (!uncertainSubmission || !client || sendGuard.current || recovery?.state === "restoring") return;
+    const {id, threadId: target} = uncertainSubmission;
+    const epoch = recoveryScope.connection;
+    const current = () => client === codexiaRef.current && epoch === recoveryScope.connection && target === threadIdRef.current;
+    sendGuard.current = true;
     setSending(true);
     try {
-      const history=await codexiaRef.current.threadRead(uncertainSubmission.threadId);
-      syncRuntimeHistory(uncertainSubmission.threadId, history.result);
-      const status=asRecord((await appClientRef.current?.request("message/status",{threadId:uncertainSubmission.threadId,clientMessageId:uncertainSubmission.id}))?.result);
-      if (status?.status === "sent") {threadDraftsRef.current.set(uncertainSubmission.threadId,{text:"",attachments:[]});setComposer("");attachments.setDrafts([]);setMessages(messagesFromThreadRead(history.result));updateUncertainSubmission(uncertainSubmission.threadId, undefined);setAppError("");}
-      else if (status?.status === "failed" || status?.status === "absent") {
-        updateThreadMessages(uncertainSubmission.threadId, rows => rows.map(row => row.id === uncertainSubmission.id ? {...row,delivery:"failed"} : row));
-        if (!composer.trim()) {
-          const failed = messagesFromThreadRead(history.result).find(row => row.id === uncertainSubmission.id);
-          if (failed) setComposer(failed.content);
-        }
-        updateUncertainSubmission(uncertainSubmission.threadId, undefined);setAppError(uiMessage("该消息尚未提交，可以重试发送"));
+      // Query the durable receipt first. Missing history or an absent receipt
+      // cannot turn a disconnected submission into permission to replay.
+      const status = asRecord((await client.transport.request("message/status", {threadId:target, clientMessageId:id})).result);
+      if (!current()) return;
+      if (status?.status !== "sent" && !confirmedNotSubmitted(status?.status)) {
+        setAppError(uiMessage("提交结果仍未确认，请稍后再次核对历史；草稿已保留"));
+        return;
       }
-      else setAppError(uiMessage("提交结果仍未确认，请稍后再次核对历史；草稿已保留"));
-    } catch(e) {setAppError(errorMessage(e));} finally {setSending(false);}
+      updateUncertainSubmission(target, undefined);
+      if (status?.status === "sent" && pendingDraftIds.current.has(id)) {
+        threadDraftsRef.current.set(target, {text:"", attachments:[]});
+        setComposer("");
+        attachments.setDrafts([]);
+      }
+      pendingDraftIds.current.delete(id);
+      if (status?.status === "failed" && !composer.trim() && typeof status.content === "string") setComposer(status.content);
+      await restoreSession(client, target, "retry");
+      if (current() && status?.status === "failed") setAppError(uiMessage("该消息尚未提交，可以重试发送"));
+    } catch (error) {
+      if (current()) setAppError(errorMessage(error));
+    } finally {
+      setSending(false);
+      sendGuard.current = false;
+    }
   };
 
   const startNewConversation = useCallback((project?: ClientProject, initialSkill?: Skill, initialPrompt = "") => {
     setPermissionModes(current=>({...current,__new__:"auto"}));
     if (appState !== "online" || threadBusy || sendGuard.current) return;
     persistCurrentDraft();
+    recoveryScope.deselect();
+    setRecoveryStatus(undefined);
     setAppError("");
     setThreadId(undefined);
     threadIdRef.current = undefined;
@@ -1430,41 +1485,14 @@ export default function App() {
     const codexia = codexiaRef.current;
     if (!codexia || appState !== "online" || threadBusy || sendGuard.current || nextThreadId === threadIdRef.current) return;
     persistCurrentDraft();
-    setThreadBusy(`${nextThreadId}:resume`);
     setAppError("");
-    let autoUnarchived = false;
-    try {
-      if (!runningThreadIdsRef.current.has(nextThreadId)) {
-        try {
-          await codexia.threadResume(nextThreadId);
-        } catch (error) {
-          if (!isArchivedThreadError(error)) throw error;
-          // Older gateways may still return an archived Thread in the regular
-          // list. Repair that stale entry on first selection, then retry once.
-          await codexia.threadUnarchive(nextThreadId);
-          archivedThreadIdsRef.current.delete(nextThreadId);
-          restoredThreadIdsRef.current.add(nextThreadId);
-          setArchivedThreads((current) => current.filter((thread) => thread.id !== nextThreadId));
-          setThreads((current) => current.map((thread) => thread.id === nextThreadId ? { ...thread, archived: false } : thread));
-          autoUnarchived = true;
-          await codexia.threadResume(nextThreadId);
-        }
-      }
-      const history = await codexia.threadRead(nextThreadId);
-      syncRuntimeHistory(nextThreadId, history.result);
-      setThreadId(nextThreadId);
-      threadIdRef.current = nextThreadId;
-      restoreThreadDraft(nextThreadId);
-      setBackgroundNotices((current) => current.filter((notice) => notice.threadId !== nextThreadId));
-      const restored = [{ id: crypto.randomUUID(), role: "system" as const, content: autoUnarchived ? t("检测到归档 Thread，已自动恢复 {{p0}}", { p0: nextThreadId }) : t("已恢复 Thread {{p0}}", { p0: nextThreadId }), uiMessage: autoUnarchived ? uiMessage("检测到归档 Thread，已自动恢复 {{p0}}", { p0: nextThreadId }) : uiMessage("已恢复 Thread {{p0}}", { p0: nextThreadId }) }, ...messagesFromThreadRead(history.result)];
-      threadMessageCacheRef.current.set(nextThreadId, restored);
-      setMessages(restored);
-    } catch (error) {
-      setAppError(threadRecoveryMessage(error));
-    } finally {
-      setThreadBusy(undefined);
-    }
-  }, [appState, persistCurrentDraft, restoreThreadDraft, syncRuntimeHistory, threadBusy]);
+    setThreadId(nextThreadId);
+    threadIdRef.current = nextThreadId;
+    restoreThreadDraft(nextThreadId);
+    setBackgroundNotices(current => current.filter(notice => notice.threadId !== nextThreadId));
+    setMessages(threadMessageCacheRef.current.get(nextThreadId) ?? []);
+    await restoreSession(codexia, nextThreadId, "manual");
+  }, [appState, persistCurrentDraft, restoreThreadDraft, restoreSession, threadBusy]);
 
   const interruptTurn = useCallback(async () => {
     const codexia = codexiaRef.current;
@@ -1503,7 +1531,8 @@ export default function App() {
 
   const visibleThreads = sidebarOrder.rows;
   const threadIdCopy = useThreadIdCopy();
-  const recentThreads = visibleThreads.filter(t => sidebarOrder.group(t) === null);
+  const threadQuery = threadList.query.trim().toLowerCase();
+  const recentThreads = visibleThreads.filter(row => threadQuery ? matchesThread(row, threadQuery) : sidebarOrder.group(row) === null);
   const currentProject = threadId ? threads.find(t => t.id === threadId)?.clientProject : projectService.projects.find(p => p.id === draftProject?.id) ?? draftProject;
   const renderThread = (thread: ThreadSummary) => {
                   const busy = threadBusy?.startsWith(`${thread.id}:`);
@@ -1543,14 +1572,14 @@ export default function App() {
     if(threadIdRef.current)return threadIdRef.current;
     const client=codexiaRef.current;
     if(!client||appState!=="online"||threadBusy)throw new UiError("请先连接中央网关");
-    const generation=connectionGenerationRef.current;
+    const generation=recoveryScope.connection;
     setThreadBusy("__new__:goal");
     try {
       const project=draftProject?projectService.projects.find(p=>p.id===draftProject.id):undefined;
       if(draftProject&&!project)throw new UiError("项目暂不可用，请刷新项目列表或重新选择项目；草稿已保留");
       const response=await client.threadStart({...(platformCapabilities.deviceApproval?{permissionMode:permission}:{}),...(project?{projectId:project.id,projectRevision:project.revision}:{}),...(appModel?{model:appModel}:{}),...(appServiceTier?{serviceTier:appServiceTier}:{})});
       const id=threadIdFromResult(response.result);
-      if(!id||generation!==connectionGenerationRef.current)throw new Error(t("目标对话创建结果待核对"));
+      if(!id||generation!==recoveryScope.connection)throw new Error(t("目标对话创建结果待核对"));
       setThreadId(id);threadIdRef.current=id;
       setPermissionModes(current=>({...current,[id]:platformCapabilities.deviceApproval?permission:"ask"}));
       setCollaborationModes(current=>({...current,[id]:collaboration}));
@@ -1560,23 +1589,23 @@ export default function App() {
   };
 
   const selectPermission = async (next: PermissionMode) => {
-    if (permissionSaving || turnRunning || sending || threadBusy || !platformCapabilities.deviceApproval) return;
-    const target = threadId, client = appClientRef.current, generation = connectionGenerationRef.current;
+    if (executionBlocked || permissionSaving || turnRunning || sending || threadBusy || !platformCapabilities.deviceApproval) return;
+    const target = threadId, client = appClientRef.current, generation = recoveryScope.connection;
     if (!target) {setPermissionModes(current=>({...current,__new__:next}));return;}
     setPermissionSaving(true);
     try {
       await client!.request("thread/permissions/set",{threadId:target,permissionMode:next});
-      if(connectionGenerationRef.current!==generation || appClientRef.current!==client)return;
+      if(recoveryScope.connection!==generation || appClientRef.current!==client)return;
       setPermissionModes(current=>({...current,[target]:next}));
     } catch(error) {setAppError(errorMessage(error));}
     finally {setPermissionSaving(false);}
   };
 
   const sendComposer = async () => {
-    if(permissionSaving)return;
+    if(executionBlocked || permissionSaving)return;
     if(!goalDraft){await sendTurn();return;}
     if(sendGuard.current||sending||threadBusy||turnRunning||configApplying||uncertainSubmission||appState!=="online"||deviceState!=="online"||!platformCapabilities.goals||collaboration==="plan")return;
-    const objective=composer.trim(),client=appClientRef.current,generation=connectionGenerationRef.current;
+    const objective=composer.trim(),client=appClientRef.current,generation=recoveryScope.connection;
     if(!objective||!client)return;
     if(attachments.drafts.length||composerDoc.mentions.length){setAppError(t("目标仅支持文字，请先移除附件或技能标记；草稿已保留。"));return;}
     if(Array.from(objective).length>4000){setAppError(t("目标不能超过 4000 个字符；草稿已保留。"));return;}
@@ -1585,16 +1614,18 @@ export default function App() {
     let target:string|undefined;
     try {
       target=await createGoalThread();
+      if (generation !== recoveryScope.connection) return;
       // Reconcile the authoritative state before retrying an interrupted submission.
       const existing=readGoal(((await client.request("thread/goal/get",{threadId:target})).result as {goal:unknown}).goal);
+      if (generation !== recoveryScope.connection) return;
       if(existing&&existing.objective!==objective)throw Error(t("已有目标，请先清除后再设置新目标。"));
       if(!existing)await client.request("thread/goal/set",{threadId:target,objective,status:"active",tokenBudget:null});
-      if(generation!==connectionGenerationRef.current)return;
+      if(generation!==recoveryScope.connection)return;
       threadDraftsRef.current.delete(draftKey);
       threadDraftsRef.current.set(target,{text:"",mentions:[],attachments:[],goalMode:false});
       if(threadIdRef.current===target){setComposerDoc({text:"",mentions:[]});setGoalDraft(false);setComposerPopover(null);requestAnimationFrame(()=>composerInputRef.current?.focus());}
     } catch(error) {
-      if(generation===connectionGenerationRef.current)setAppError(errorMessage(error));
+      if(generation===recoveryScope.connection)setAppError(errorMessage(error));
     } finally {sendGuard.current=false;setSending(false);}
   };
 
@@ -1656,23 +1687,41 @@ export default function App() {
               </button>
             </nav>
 
-            <div className={`sidebar-lists${threadDrag.drag ? " thread-dragging" : ""}`} {...threadDrag.handlers}>
+            {mode !== "fake-central" && <label className="thread-search">
+              <UiIcon name="search" />
+              <input type="search" aria-label={t("搜索对话")} placeholder={t("搜索标题、摘要或对话 ID")} value={threadList.query}
+                onChange={event => { threadList.search(event.target.value); sidebarListsRef.current?.scrollTo(0, 0); }}
+                onKeyDown={event => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && threadQuery && threadList.hasMore) {
+                    event.preventDefault(); void threadList.refresh("search");
+                  }
+                }} />
+            </label>}
+            <div ref={sidebarListsRef} className={`sidebar-lists${threadDrag.drag ? " thread-dragging" : ""}`} {...(threadQuery ? {} : threadDrag.handlers)}>
             {sidebarOrder.error && <p role="alert" className="project-list-notice">{sidebarOrder.error}</p>}
-            {mode === "central-gateway" && <ProjectSidebar key={projectScope} scope={projectScope} projects={projectService.projects} threads={visibleThreads} activeProjectId={threadId ? sidebarOrder.group(threads.find(t => t.id === threadId) ?? {id:threadId}) ?? undefined : currentProject?.id}
+            {!threadQuery && mode === "central-gateway" && <ProjectSidebar key={projectScope} scope={projectScope} projects={projectService.projects} threads={visibleThreads} partial={threadList.hasMore} activeProjectId={threadId ? sidebarOrder.group(threads.find(t => t.id === threadId) ?? {id:threadId}) ?? undefined : currentProject?.id}
               disabled={sending || Boolean(threadBusy)} loading={projectService.loading} error={projectService.error}
               unavailable={appState !== "online" ? t("连接后管理本机项目") : !platformCapabilities.projects ? t("中央服务需更新后启用项目") : ""}
               refresh={projectService.refresh} save={projectService.save} remove={projectService.remove}
               newThread={p => {startNewConversation(p);setSidebarOpen(false);}} renderThread={renderThread} groupFor={sidebarOrder.group} dropGroup={threadDrag.drag?.target && !threadDrag.drag.target.anchor ? threadDrag.drag.target.group : undefined} dragging={!!threadDrag.drag} />}
             <section data-thread-group="" className={`conversation-list-section${threadDrag.drag?.target?.group === null && !threadDrag.drag.target.anchor ? " thread-drop-group" : ""}`}>
               <div className="conversation-list-heading">
-                <div><span>{t("最近")}</span>{runningThreadIds.size > 0 && <small>{runningThreadIds.size}{t(" 个进行中")}</small>}</div>
-                <button className="text-icon-button" title={t("刷新")} aria-label={t("刷新对话")} disabled={appState !== "online" || threadsLoading} onClick={() => void refreshThreads()}>{threadsLoading ? <span className="icon-loading">…</span> : <UiIcon name="refresh" />}</button>
+                <div><span>{threadQuery ? t("对话搜索结果") : t("最近")}</span>{runningThreadIds.size > 0 && !threadQuery && <small>{runningThreadIds.size}{t(" 个进行中")}</small>}</div>
+                <button className="text-icon-button" title={t("刷新")} aria-label={t("刷新对话")} disabled={appState !== "online" || threadList.loading} onClick={() => void threadList.refresh()}>{threadList.loading ? <span className="icon-loading">…</span> : <UiIcon name="refresh" />}</button>
               </div>
-              <div className="conversation-list">
+              {threadQuery && threadList.hasMore && <button className="thread-page-action" disabled={appState !== "online" || (threadList.loading && !threadList.searching)}
+                onClick={() => threadList.searching ? threadList.stop() : void threadList.refresh("search")}>{threadList.searching ? t("停止搜索") : t("搜索全部对话")}</button>}
+              <div className="conversation-list" aria-busy={threadList.loading}>
                 {recentThreads.length === 0 ? (
-                  <div className="sidebar-empty">{appState === "online" ? t("还没有对话") : t("连接后显示对话")}</div>
+                  <div className="sidebar-empty">{appState !== "online" ? t("连接后显示对话") : threadList.loading ? t("正在加载对话…")
+                    : threadQuery ? (threadList.hasMore ? t("已加载的对话中没有匹配项") : t("没有匹配的对话")) : t("还没有对话")}</div>
                 ) : recentThreads.map(renderThread)}
               </div>
+              {threadList.error && <div className="project-list-notice" role="alert">{threadList.error}
+                <button className="button-quiet" disabled={appState !== "online" || threadList.loading} onClick={() => void threadList.refresh()}>{t("刷新")}</button>
+              </div>}
+              {!threadQuery && threadList.hasMore && <button className="thread-page-action" disabled={appState !== "online" || threadList.loading}
+                onClick={() => void threadList.refresh("more")}>{threadList.loading ? t("正在加载对话…") : t("加载更多对话")}</button>}
             </section>
             </div>
 
@@ -1747,7 +1796,7 @@ export default function App() {
                   const reply=await appClientRef.current.request("output/retry",{threadId:output.threadId,outputId:output.id});
                   const result=asRecord(reply.result);
                   if(asRecord(result?.output))setMessages(current=>current.map(item=>item.id===`output-${output.id}`?{...item,outputs:[result!.output as OutputArtifact]}:item));
-                }}/>{platformCapabilities.planMode&&collaboration==="plan"&&message.id===messages.filter(m=>m.kind==="plan"&&m.itemStatus==="completed").at(-1)?.id&&<button className="implement-plan-button" type="button" disabled={turnRunning||sending||!!threadBusy||appState!=="online"||deviceState!=="online"||!!uncertainSubmission} onClick={()=>void sendTurn(true)}>{t("开始实施")}</button>}</Fragment>} />)}
+                }}/>{platformCapabilities.planMode&&collaboration==="plan"&&message.id===messages.filter(m=>m.kind==="plan"&&m.itemStatus==="completed").at(-1)?.id&&<button className="implement-plan-button" type="button" disabled={turnRunning||sending||!!threadBusy||appState!=="online"||executionBlocked||!!uncertainSubmission} onClick={()=>void sendTurn(true)}>{t("开始实施")}</button>}</Fragment>} />)}
               </div>
 
               {showLatest && messages.length > 0 && <button className="jump-to-latest" type="button" aria-label={t("回到最新")} title={t("回到最新")} onClick={() => {
@@ -1788,7 +1837,21 @@ export default function App() {
                   <div className="composer-body">
                     {mode === "central-gateway" && attachments.controls}
                     {sending && sendingAttachments && <p className="attachment-notice" role="status">{sendStage || t("正在核对提交结果…")}{sendStage && sendStage !== t("正在追加要求…") && sendStage !== t("正在提交中央模型") && <button type="button" onClick={()=>{cancelSendRef.current=true;if(pendingMessageRef.current)void appClientRef.current?.request("message/cancel",pendingMessageRef.current).catch(e=>setAppError(errorMessage(e)));}}>{t("取消准备")}</button>}</p>}
-                    {uncertainSubmission && <div className="attachment-error-text">{t("提交结果未知，草稿已保留。")}<button type="button" disabled={sending||appState!=="online"} onClick={()=>void reconcileSubmission()}>{t("核对历史")}</button></div>}
+                    {recovery && <div className="attachment-notice" role="status" data-recovery={recovery.state}>
+                      {formatMessage(recovery.notice)}
+                      {recovery.state !== "restoring" && <button type="button" disabled={sending || !!threadBusy || appState !== "online"} onClick={retryRecovery}>{t("重试恢复")}</button>}
+                      {recovery.state === "empty" && !uncertainSubmission && <button type="button" disabled={sending || !!threadBusy || appState !== "online"} onClick={() => {
+                        startNewConversation(currentProject);
+                        // Do not overwrite a separate unsent new-chat draft.
+                        newDraftSlotRef.current = `__recovered__:${crypto.randomUUID()}`;
+                        setComposerDoc(composerDoc);
+                        attachments.setDrafts(attachments.drafts);
+                        setGoalDraft(goalDraft);
+                        setPermissionModes(value => ({...value, __new__: permission}));
+                        setCollaborationModes(value => ({...value, __new__: collaboration}));
+                      }}>{t("保留草稿另开对话")}</button>}
+                    </div>}
+                    {uncertainSubmission && <div className="attachment-error-text">{t("提交结果未知，草稿已保留。")}<button type="button" disabled={sending||recovery?.state==="restoring"||appState!=="online"} onClick={()=>void reconcileSubmission()}>{t("核对历史")}</button></div>}
                   <div className="composer-input-wrap"><SkillComposer key={`${projectScope}:${threadId ?? newDraftKey()}`} editorRef={composerInputRef} value={composerDoc} onChange={setComposerDoc}
                     scope={`${projectScope}:${threadId ?? newDraftKey()}`} service={skillService} skillsDisabled={goalDraft || mode !== "central-gateway"}
                     onPaste={attachments.paste} onSend={() => { if (mode !== "fake-central") void sendComposer(); }} manage={() => openSettings("skills")}
@@ -1796,10 +1859,10 @@ export default function App() {
                   </div>
                   <div className="composer-footer">
                     {mode === "central-gateway" && <ComposerActions control={goalControl} planMode={collaboration==="plan"} goalDraft={goalDraft} selectGoal={setGoalDraft} enabled={platformCapabilities.goals===true}
-                      planSupported={platformCapabilities.planMode===true} planLocked={turnRunning||sending||!!threadBusy||appState!=="online"||!!uncertainSubmission} selectPlan={plan=>{setGoalDraft(false);selectCollaboration(plan?"plan":"default");}} focusComposer={()=>composerInputRef.current?.focus({preventScroll:true})}
+                      planSupported={platformCapabilities.planMode===true} planLocked={!!recovery||turnRunning||sending||!!threadBusy||appState!=="online"||!!uncertainSubmission} selectPlan={plan=>{setGoalDraft(false);selectCollaboration(plan?"plan":"default");}} focusComposer={()=>composerInputRef.current?.focus({preventScroll:true})}
                       pickFiles={attachments.pickFiles} pickerDisabled={attachments.pickerDisabled||goalDraft} popover={composerPopover} showPopover={showComposerPopover}/>}
                     {mode === "central-gateway" && <PermissionPicker value={platformCapabilities.deviceApproval?permission:"ask"} supported={platformCapabilities.deviceApproval===true}
-                      disabled={turnRunning||sending||!!threadBusy||appState!=="online"||!!uncertainSubmission||goalControl.goal?.status==="active"} saving={permissionSaving} onChange={selectPermission}/>}
+                      disabled={executionBlocked||turnRunning||sending||!!threadBusy||appState!=="online"||!!uncertainSubmission||goalControl.goal?.status==="active"} saving={permissionSaving} onChange={selectPermission}/>}
                     <details ref={modelPickerRef} className="model-picker" onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }} onToggle={(event) => { if (!event.currentTarget.open) setOpenModelSubmenu(null); else setComposerPopover(null); }}>
                       <summary aria-label={[t("切换模型、推理强度和速度"), speedIndicatorLabel].filter(Boolean).join(". ")}>{acceleratedSpeed && <span className="model-picker-fast" title={speedIndicatorLabel} aria-hidden="true"><UiIcon name="bolt" /></span>}<span className="model-picker-name">{modelLabel}</span><span className="model-picker-meta">{appEffort || selectedModel?.defaultReasoningEffort || t("自动")}</span><span className="model-picker-chevron" aria-hidden="true"><UiIcon name="chevronDown" /></span></summary>
                       <div className="model-picker-popover">
@@ -1825,7 +1888,7 @@ export default function App() {
                       ) : turnRunning||goalControl.goal?.status==="active" ? (
                         <button className="send-button send-button-stop" type="button" aria-label={t("停止当前任务")} title={t("停止当前任务")} aria-busy={sending} disabled={appState !== "online"} onClick={() => void interruptTurn()}>{sending ? <span className="spinner" aria-hidden="true" /> : <PauseIcon />}</button>
                       ) : (
-                        <button className="send-button" type="submit" aria-label={t("发送")} title={t("发送")} disabled={engineState === "unavailable" || sending || permissionSaving || attachments.adding || Boolean(uncertainSubmission) || appState !== "online" || Boolean(threadBusy) || (goalDraft&&(deviceState!=="online"||goalControl.loading||collaboration==="plan")) || !composer.trim() && !attachments.drafts.length}><SendIcon /></button>
+                        <button className="send-button" type="submit" aria-label={t("发送")} title={t("发送")} disabled={executionBlocked || engineState === "unavailable" || sending || permissionSaving || attachments.adding || Boolean(uncertainSubmission) || appState !== "online" || Boolean(threadBusy) || (goalDraft&&(deviceState!=="online"||goalControl.loading||collaboration==="plan")) || !composer.trim() && !attachments.drafts.length}><SendIcon /></button>
                       )}
                     </div>
                   </div>
@@ -2086,11 +2149,6 @@ function threadDateFromValue(value: unknown): string | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
   const milliseconds = value < 1_000_000_000_000 ? value * 1_000 : value;
   return new Date(milliseconds).toISOString();
-}
-
-function isArchivedThreadError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /(?:is archived|codex\s+unarchive|thread\s+is\s+archived)/i.test(message);
 }
 
 function isMissingRolloutError(error: unknown): boolean {

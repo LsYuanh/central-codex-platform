@@ -53,7 +53,7 @@ export function messagesFromThreadRead(result: unknown): RestoredChatMessage[] {
       if (item?.type === "reasoning") continue;
       const raw = extractItemText(item);
       const role = roleFromItem(item);
-      const submission = role === "user" ? submissions.find(s => raw.includes(`[platform-message:${s.clientMessageId}]`))
+      const submission = role === "user" ? groupSubmissions.find(s => raw.includes(`[platform-message:${s.clientMessageId}]`))
         ?? (userItems.length === 1 && groupSubmissions.length === 1 && !raw.includes("[platform-message:") ? groupSubmissions[0] : undefined) : undefined;
       if (submission && shownSubmissions.has(submission.clientMessageId)) continue;
       if (submission) shownSubmissions.add(submission.clientMessageId);
@@ -65,8 +65,10 @@ export function messagesFromThreadRead(result: unknown): RestoredChatMessage[] {
       restored.push({id:`output-${output.id}`,role:"assistant",content:"",outputs:[output],createdAt:group.createdAt,turnId:group.turnId});shownOutputs.add(output.id);
     }
   }
-  for (const submission of submissions.filter(s => s.kind === "steer" && !shownSubmissions.has(s.clientMessageId))) {
-    restored.push({id:submission.clientMessageId,role:"user",content:submission.content,turnId:submission.turnId,delivery:submission.status === "sent" ? "sent" : submission.status === "failed" ? "failed" : "unknown"});
+  // A message without a receipt can be absent from the native snapshot.
+  // Preserve its id and actual state, even when it started an ordinary turn.
+  for (const submission of submissions.filter(s => (s.kind === "steer" || ["preparing","submitting","unknown"].includes(s.status)) && !shownSubmissions.has(s.clientMessageId))) {
+    restored.push({id:submission.clientMessageId,role:"user",content:submission.content,turnId:submission.turnId,attachments:submission.attachments,delivery:submission.status === "sent" ? "sent" : submission.status === "failed" ? "failed" : "unknown"});
   }
   for(const output of outputs.filter(value=>!shownOutputs.has(value.id)))restored.push({id:`output-${output.id}`,role:"assistant",content:"",outputs:[output],turnId:output.turnId});
   return restored;

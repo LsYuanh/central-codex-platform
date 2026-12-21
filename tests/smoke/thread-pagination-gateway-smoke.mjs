@@ -134,6 +134,10 @@ try {
   }
   await catalog([], { field: "threads" });
   assert.deepEqual((await gather(request, query)).wire.map(t => t.id), mixed.filter((_, i) => i % 2 === 0).map(t => t.id));
+  assert.equal((await gather(request, { ...query, searchTerm: "no-match" })).wire.length, 0, "filtered query cannot reinsert unrelated cached summaries");
+  await catalog([mixed[0]]);
+  const nativeThenEmpty = await gather(request, { ...query, limit: 100 });
+  assert.deepEqual(nativeThenEmpty.pages.map(page => page.length), [1, 3], "gateway-only summaries require a separate page");
   await catalog(mixed);
   const first = await request("conversation.list", query);
   const page = { ...query, cursor: first.nextCursor };
@@ -144,6 +148,15 @@ try {
   }
   await request("conversation.list", page);
   await assert.rejects(request("conversation.list", page), /THREAD_LIST_CURSOR/);
+  for (const operation of ["archive", "unarchive"]) {
+    const { nextCursor } = await request("conversation.list", query);
+    await otherClient("conversation." + operation, {threadId:mixed[0].id});
+    await assert.rejects(request("conversation.list", { ...query, cursor:nextCursor }), /THREAD_LIST_CURSOR/);
+    for (const archived of [true, false]) {
+      const { wire } = await gather(request, { ...query, archived });
+      assert.equal(wire.some(t => t.id === mixed[0].id), archived === (operation === "archive"));
+    }
+  }
   for (const [operation, target] of [["rename", mixed[2]], ["delete", mixed[7]]]) {
     const { nextCursor } = await request("conversation.list", query);
     await request("conversation." + operation, {threadId:target.id, ...(operation === "rename" ? {name:"已更名"} : {})});
