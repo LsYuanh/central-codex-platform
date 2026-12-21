@@ -23,7 +23,7 @@ const series=names=>names.forEach(name=>smoke(name));
 const batch=names=>steps.push(['--test','--test-concurrency=2',...names.map(name=>'tests/smoke/'+name+'.mjs')]);
 await access(resolve(root,'services/central-gateway/dist/index.js'));
 if(suite==='core'){
-  batch(['runtime-capabilities.test','runtime-trial.test','turn-reconciliation-smoke','gateway-storage-smoke',
+  batch(['runtime-capabilities.test','runtime-trial.test','turn-reconciliation-smoke','gateway-storage-smoke','restore-worker-snapshot.test',
     'agent-orchestration-smoke','v1-steering','v1-fair-admission','v1-question-recovery',
     'v1-history-action-smoke','v1-schedule-smoke','v1-memory','v1-model-selection',
     'v1-model-grant','v1-attachment-media']);

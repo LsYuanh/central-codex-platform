@@ -47,8 +47,10 @@ const upstream = http.createServer(async (request, response) => {
       }, 30);
       return;
     }
-    if (body.mode === 'hold') {
-      pending.add(response); response.once('close', () => pending.delete(response)); return;
+    if (body.mode === 'hold' || body.mode === 'midstream-error') {
+      // Let the test release the error only after the consumer saw the HTTP 200.
+      pending.add(response); response.once('close', () => pending.delete(response));
+      return;
     }
     if (body.mode === 'buffered-end') {
       // The provider finishes while the downstream deliberately does not read.
@@ -264,6 +266,24 @@ try {
   await until(() => pending.size === 0 && audit.slice(auditStart).some(event => event.errorCode === 'MODEL_PROVIDER_SSE_ERROR_EVENT'));
   assert.equal((await request(alice)).status, 200);
   pass('An observed provider error after the terminal remains failure and releases concurrency');
+
+  auditStart = audit.length;
+  const interrupted = await stream(alice, 'midstream-error');
+  await bounded(interrupted.first);
+  assert.equal(interrupted.response.statusCode, 200);
+  assert.match(interrupted.receivedText(), /response\.created/);
+  assert.equal(pending.size, 1);
+  const [provider] = pending;
+  provider.end('event: error\ndata: {"type":"error","message":"private-provider-detail"}\n\n');
+  assert.notEqual(await bounded(interrupted.closed), 'end');
+  await until(() => pending.size === 0 && audit.slice(auditStart).some(e =>
+    e.status === 'failed' && e.errorCode === 'MODEL_PROVIDER_SSE_ERROR_EVENT'));
+  assert(!interrupted.receivedText().includes('private-provider-detail'));
+  assert(!interrupted.receivedText().includes('response.completed'));
+  assert(!JSON.stringify(audit).includes('private-provider-detail'));
+  assert.equal((await request(alice)).status, 200);
+  assert.equal(received.filter(r => r.body.mode === 'midstream-error').length, 1);
+  pass('Provider error after the first frame aborts the stream, keeps diagnostics private and releases capacity without replay');
 
   const text = JSON.stringify(audit);
   for (const secret of [...Object.values(secrets), ...leases.map(value => value.token)]) assert(!text.includes(secret));

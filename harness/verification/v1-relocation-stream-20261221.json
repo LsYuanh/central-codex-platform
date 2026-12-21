@@ -1,0 +1,95 @@
+{
+  "date": "2026-12-21",
+  "follows": "v1-two-host-4aff9e6-20261221.json",
+  "gatewayPackage": "macos-arm64-node24-qa1-d41ea13ddcb364ff",
+  "appServer": "0.177.4",
+  "relocation": {
+    "scope": "Mac arm64 isolated service, original pairing, same version, new absolute data directory",
+    "oldFailure": {
+      "symptom": "Thread visible, expected answer not recovered within 24 seconds",
+      "oldPaths": [
+        "gateway-state.json summary.path",
+        "state_5.sqlite threads.rollout_path",
+        "state_5.sqlite threads.cwd"
+      ],
+      "workerLog": "rollout / Operation not permitted",
+      "offlineRecovery": {
+        "workers": 2,
+        "rollouts": 3,
+        "summaries": 3
+      }
+    },
+    "newLiveTrial": {
+      "completedTurnsInOneThread": [
+        1,
+        2,
+        3
+      ],
+      "stages": [
+        "prior to move",
+        "resumed from new location",
+        "resumed after cold restart"
+      ],
+      "priorReplyVerifiedTwice": true,
+      "initialLogPrefixPreserved": true,
+      "indexAndSummaryAtExpectedLocations": true,
+      "filePreviewEachStage": true,
+      "temporaryPairingRevoked": true,
+      "localRemoved": true,
+      "isolatedListenerClosed": true
+    },
+    "sourceComparison": {
+      "afterRestoreAlone": "all bytes equal",
+      "afterSeparateReadOnlySQLiteInspection": "only state_5.sqlite-shm differed; database, WAL and rollouts matched"
+    }
+  },
+  "diagnosis": {
+    "scope": "production QA user, one model admission in each schedule window; no production replay",
+    "timesRelativeToDueMs": [
+      {
+        "due": "2026-12-21T07:01:00Z",
+        "dispatch": 828,
+        "modelAdmission": 1329,
+        "brokerError": 3188,
+        "code": "MODEL_PROVIDER_SSE_ERROR_EVENT",
+        "failed": 3760
+      },
+      {
+        "due": "2026-12-21T07:03:00Z",
+        "dispatch": 1036,
+        "modelAdmission": 1391,
+        "succeeded": 10978
+      }
+    ],
+    "providerReason": "unknown; raw provider diagnostic was not retained",
+    "syntheticMidStream": {
+      "httpStatus": 200,
+      "firstFrame": "response.created",
+      "errorEventSuppressed": true,
+      "incompleteResponse": true,
+      "automaticReplays": 0,
+      "nextRequestSucceeded": true
+    }
+  },
+  "windows": {
+    "coreSteps": 13,
+    "coreNodeTests": 115,
+    "storageAndRelocationTestsWithinCore": 14,
+    "modelPipeLeaseChecks": 20,
+    "credentialBrokerChecks": 24,
+    "transportTests": 3
+  },
+  "production": {
+    "restarted": false,
+    "changed": false,
+    "model": "ready",
+    "devices": 1,
+    "clients": 1,
+    "activeTurns": 0
+  },
+  "notCovered": [
+    "production directory switch",
+    "different OS or runtime schema",
+    "memory and endurance"
+  ]
+}
