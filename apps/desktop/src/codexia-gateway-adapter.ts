@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { t, UiError } from "./i18n.ts";
+import { ThreadPages } from "./thread-pages.ts";
 
 
 import type { AppServerMessage, JsonRpcId } from "./app-server-client";
@@ -42,7 +43,7 @@ export class CodexiaGatewayAdapter {
   }
 
   public async threadListAll(params:Record<string,unknown>={}):Promise<AppServerMessage>{
-    return this.allPages("thread/list",params);
+    return new ThreadPages(this, params).all();
   }
 
   public async threadStart(params: Record<string, unknown>): Promise<AppServerMessage> {
@@ -66,17 +67,17 @@ export class CodexiaGatewayAdapter {
     return this.transport.request("thread/name/set", { threadId, name });
   }
 
-  public async threadArchive(threadId: string): Promise<AppServerMessage> {
-    return this.transport.request("thread/archive", { threadId });
+  public async threadArchive(threadId: string, agentImpact?: string[]): Promise<AppServerMessage> {
+    return this.transport.request("thread/archive", { threadId, ...(agentImpact ? { agentImpact } : {}) });
   }
 
-  public async threadUnarchive(threadId: string): Promise<AppServerMessage> {
-    return this.transport.request("thread/unarchive", { threadId });
+  public async threadUnarchive(threadId: string, agentImpact?: string[]): Promise<AppServerMessage> {
+    return this.transport.request("thread/unarchive", { threadId, ...(agentImpact ? { agentImpact } : {}) });
   }
 
-  public async threadDelete(threadId: string): Promise<AppServerMessage> {
+  public async threadDelete(threadId: string, agentImpact?: string[]): Promise<AppServerMessage> {
     try {
-      return await this.transport.request("thread/delete", { threadId });
+      return await this.transport.request("thread/delete", { threadId, ...(agentImpact ? { agentImpact } : {}) });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/\bREMOTE_WORKSPACE_UNSUPPORTED: thread\/delete(?:["\s}]|$)/.test(message)) {

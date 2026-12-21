@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -14,8 +14,31 @@ export interface WorkerBridge {
   /** Resolves only after owned process cleanup is verified; rejection means cleanup is unknown. */
   readonly closed?:Promise<void>;
 }
-type ActiveTurn = {id?:string; pendingStart?:boolean; completedBeforeResponse:Set<string>};
-type Worker = {userId:string; bridge?:WorkerBridge; starting?:Promise<WorkerBridge>; cancelStart?:()=>void; startTimer?:NodeJS.Timeout; stopping:boolean; exitConfirmed?:boolean; calls:number; queued:number; touched:number; turns:Map<string,ActiveTurn>; goals:Set<string>; pendingGoals:Set<string>};
+/** Gateway-generated identifiers. Never take them from incoming request parameters. */
+export type DispatchStamp = {workerEpoch:string; reservationId:string};
+type BeforeDispatch = (stamp:DispatchStamp)=>void;
+type ActiveTurn = {
+  id?:string;
+  reservationId:string;
+  pendingStart:boolean;
+  tracked:boolean;
+  dispatched?:boolean;
+  unacknowledged?:boolean;
+  goalTurns?:Set<string>;
+  startedBeforeResponse:Set<string>;
+  completedBeforeResponse:Set<string>;
+};
+type Worker = {userId:string; epoch:string; bridge?:WorkerBridge; starting?:Promise<WorkerBridge>; cancelStart?:()=>void; startTimer?:NodeJS.Timeout; stopping:boolean; exitConfirmed?:boolean; calls:number; queued:number; touched:number; turns:Map<string,ActiveTurn>; previousTurn:Map<string,string>; goals:Set<string>; pendingGoals:Set<string>};
+function reserve(pendingStart=false,tracked=false):ActiveTurn {
+  return {reservationId:randomUUID(),pendingStart,tracked,startedBeforeResponse:new Set(),completedBeforeResponse:new Set()};
+}
+function terminal(status:unknown):boolean {
+  return status==="completed"||status==="failed"||status==="interrupted";
+}
+/** Only a definite rejection allows a dispatch to be treated as not received. */
+export function rejectedBeforeAcceptance(error:unknown):boolean {
+  return error instanceof Error && /^(App Server request failed:|WINDOWS_WORKER_RPC_FAILED$|MODEL_|REMOTE_HARNESS_(NOT_READY|UNAVAILABLE):)/.test(error.message);
+}
 type Options = {
   root:string; perUser:boolean; maxWorkers:number; perUserTurns:number; totalTurns:number; maxRequests:number; idleMs:number; cooldownMs:number;
   create:(userId:string|undefined, paths:{home:string; directory:string}|undefined)=>WorkerBridge|Promise<WorkerBridge>;
@@ -48,6 +71,8 @@ export class WorkerManager {
     const key=this.key(userId),existing=this.workers.get(key);
     if(existing&&!existing.stopping&&(!this.options.perUser||existing.starting||existing.bridge?.alive)){existing.touched=Date.now();return existing;}
     // Do not overlap a terminated process with its replacement until exit is observed.
+    // The single shared bridge never restarts in place, even after a confirmed exit.
+    if(!this.options.perUser&&existing?.exitConfirmed)throw Error("REMOTE_HARNESS_NOT_READY: restart the isolated gateway");
     if(existing)throw Error("WORKER_STOPPING: retry after the previous process exits");
     if((this.retryAfter.get(key)??0)>Date.now())throw Error("WORKER_RESTART_BACKOFF: retry shortly; previous operation was not replayed");
     if(this.workers.size>=this.options.maxWorkers){this.reap();if(this.workers.size>=this.options.maxWorkers)throw Error("WORKER_CAPACITY: all worker slots are occupied; retry later");}
@@ -65,7 +90,7 @@ export class WorkerManager {
     const starting=new Promise<WorkerBridge>((resolve,reject)=>{resolveStart=resolve;rejectStart=reject;});
     // Eager legacy construction or a cancelled startup may have no waiter yet.
     void starting.catch(()=>{});
-    const worker:Worker={userId:key,starting,stopping:false,calls:0,queued:0,touched:Date.now(),turns:new Map(),goals:new Set(),pendingGoals:new Set(),
+    const worker:Worker={userId:key,epoch:randomUUID(),starting,stopping:false,calls:0,queued:0,touched:Date.now(),turns:new Map(),previousTurn:new Map(),goals:new Set(),pendingGoals:new Set(),
       cancelStart:()=>rejectStart(Error("WORKER_STOPPING: startup cancelled; operation was not sent"))};
     // Reserve before invoking an async factory: both capacity and same-user
     // single-flight admission include workers whose bridge does not exist yet.
@@ -119,7 +144,11 @@ export class WorkerManager {
     }
     return worker;
   }
-  forUser(userId:string){return {request:(method:string,params:unknown,guard?:()=>void)=>this.request(userId,method,params,guard)};}
+  forUser(userId:string){return {request:(method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=!!beforeDispatch)=>this.request(userId,method,params,guard,beforeDispatch,tracked)};}
+  currentEpoch(userId:string):string|undefined {
+    const worker=this.workers.get(this.key(userId));
+    return worker&&!worker.stopping&&(worker.starting||worker.bridge?.alive)?worker.epoch:undefined;
+  }
   private async waitForCapacity(guard?:()=>void) {
     guard?.();
     if(this.closed||this.updateQuiesced)throw Error("WORKER_MANAGER_UNAVAILABLE: queued operation was not sent");
@@ -130,7 +159,7 @@ export class WorkerManager {
       this.capacityWaiters.add(finish);
     });
   }
-  private async request(userId:string,method:string,params:unknown,guard?:()=>void):Promise<unknown>{
+  private async request(userId:string,method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=false):Promise<unknown>{
     if(this.updateQuiesced)throw Error('CENTRAL_UPDATING: reconnect after the central runtime update');
     guard?.();
     while(!this.workers.has(this.key(userId))&&this.workers.size>=this.options.maxWorkers){
@@ -158,12 +187,12 @@ export class WorkerManager {
       await this.waitForCapacity(queuedGuard);
     }
     if((method==="turn/start"||activatingGoal)&&tid){
-      if(method==="turn/start"||!w.turns.has(tid)){reserved={pendingStart:method==="turn/start",completedBeforeResponse:new Set()};w.turns.set(tid,reserved);}
+      if(method==="turn/start"||!w.turns.has(tid)){reserved=reserve(method==="turn/start",tracked);w.turns.set(tid,reserved);}
       if(activatingGoal){w.goals.add(tid);w.pendingGoals.add(tid);}
     }
-    queuedGuard();
     w.calls++;
     } finally {w.queued--;this.changed();}
+    let dispatched=false;
     try{
       const bridge=w.bridge??await w.starting!;
       const assertCurrent=()=>{guard?.();if(this.closed||w.stopping||this.workers.get(this.key(userId))!==w)throw Error("WORKER_STOPPING: operation was not sent");};
@@ -171,33 +200,89 @@ export class WorkerManager {
       // Fresh/restarted processes can initialize for read/recovery requests. Never replay the failed request.
       if(this.options.perUser&&method!=="initialize"&&!bridge.enforcedRuntimeReady)await bridge.request("initialize",{clientInfo:{name:"yuan-worker-manager",version:"1"},capabilities:{experimentalApi:true}});
       assertCurrent();
+      // Pin a read to the reservation that existed when it was sent. A late read cannot
+      // settle a different reservation created while the server was preparing its reply.
+      const readReservation=tid&&["thread/read","thread/resume"].includes(method)?w.turns.get(tid):undefined;
+      if(beforeDispatch)beforeDispatch({workerEpoch:w.epoch,reservationId:reserved?.reservationId??randomUUID()});
+      if(reserved)reserved.dispatched=true;
+      dispatched=true;
       const result=await bridge.request(method,params);
       if(activatingGoal&&tid&&record(result)&&record(result.goal)&&result.goal.status!=="active"){
         w.pendingGoals.delete(tid);w.goals.delete(tid);
         if(!w.turns.get(tid)?.id&&!w.turns.get(tid)?.pendingStart)w.turns.delete(tid);
       }
-      if(reserved&&tid&&w.turns.get(tid)===reserved&&record(result)&&record(result.turn)&&typeof result.turn.id==="string"){
-        reserved.pendingStart=false;
-        reserved.id=result.turn.id;
-        if(reserved.completedBeforeResponse.has(reserved.id)){if(w.goals.has(tid))delete reserved.id;else w.turns.delete(tid);}
-        reserved.completedBeforeResponse.clear();
+      if(method==="turn/start"&&reserved&&tid&&w.turns.get(tid)===reserved) {
+        if(record(result)&&record(result.turn)&&typeof result.turn.id==="string"&&result.turn.id){
+          this.identifyTurn(w,tid,reserved,result.turn.id,result.turn.status);
+        }else reserved.unacknowledged=true;
       }
-      const active=tid?w.turns.get(tid):undefined;
-      if(tid&&["thread/read","thread/resume"].includes(method)&&active?.id&&record(result)&&record(result.thread)&&Array.isArray(result.thread.turns)){
-        const turn=result.thread.turns.find(t=>record(t)&&t.id===active.id);
-        if(record(turn)&&["completed","failed","interrupted"].includes(String(turn.status))){if(w.goals.has(tid))delete active.id;else w.turns.delete(tid);}
+      if(tid&&readReservation&&w.turns.get(tid)===readReservation&&record(result)&&record(result.thread)&&result.thread.id===tid&&Array.isArray(result.thread.turns)){
+        this.confirmHistory(w,tid,readReservation,result.thread.turns);
       }
       return result;
     }catch(error){
-      // A timeout may have started work. Retain its slot until terminal event or worker exit.
-      if(tid&&!/timeout|unknown/i.test(String(error))){
+      // A failed preflight is safe to release, even when its own error mentions a timeout.
+      // Once dispatched a broken pipe or lost response is not a rejection.
+      if(tid&&(!dispatched||rejectedBeforeAcceptance(error))){
         if(activatingGoal)w.pendingGoals.delete(tid);
         if(newGoalReservation)w.goals.delete(tid);
-        if(reserved&&w.turns.get(tid)===reserved){reserved.pendingStart=false;if(!w.goals.has(tid))w.turns.delete(tid);}
+        if(reserved&&w.turns.get(tid)===reserved&&!reserved.id){reserved.pendingStart=false;if(!w.goals.has(tid))w.turns.delete(tid);}
+      }else if(reserved?.pendingStart){
+        reserved.unacknowledged=true;
       }
       throw error;
     }finally{w.calls--;w.touched=Date.now();this.changed();}
   }
+  /** Called only for a uniquely matched, persisted user input in native history.
+   * A receipt may outlive its Worker or arrive after a newer submission has started. */
+  reconcileTurn(userId:string,threadId:string,stamp:DispatchStamp,turnId:string,status:unknown):boolean {
+    const worker=this.workers.get(this.key(userId)),active=worker?.turns.get(threadId);
+    if(!worker||worker.stopping||worker.epoch!==stamp.workerEpoch||!active?.tracked||
+      active.reservationId!==stamp.reservationId||!active.dispatched||!turnId||active.id&&active.id!==turnId)return false;
+    this.identifyTurn(worker,threadId,active,turnId,status);
+    this.changed();
+    return true;
+  }
+
+  private confirmHistory(w:Worker,tid:string,active:ActiveTurn,turns:unknown[]) {
+    if(active.id){
+      const matches=turns.filter(t=>record(t)&&t.id===active.id);
+      const match=matches[0];
+      if(matches.length===1&&record(match)&&terminal(match.status))this.finishTurn(w,tid,active,active.id);
+      return;
+    }
+    // Legacy starts have no durable message key. Require both ordered events for the same
+    // ID and exactly one new, terminal turn after our last confirmed head. Never infer a
+    // submission from the most recent completion alone, or for a tracked submission.
+    if(active.tracked||!active.unacknowledged||active.startedBeforeResponse.size!==1||w.goals.has(tid))return;
+    const previous=w.previousTurn.get(tid);
+    const turn=turns.at(-1),prior=turns.at(-2);
+    if(previous ? !record(prior)||prior.id!==previous : turns.length!==1)return;
+    if(!record(turn)||typeof turn.id!=="string"||turn.id===previous||!terminal(turn.status)||
+      !active.startedBeforeResponse.has(turn.id)||!active.completedBeforeResponse.has(turn.id)||
+      turns.some((item,index)=>index!==turns.length-1&&(!record(item)||item.id===turn.id||!terminal(item.status))))return;
+    this.finishTurn(w,tid,active,turn.id);
+  }
+
+  private identifyTurn(w:Worker,tid:string,active:ActiveTurn,id:string,status:unknown){
+    if(active.id&&active.id!==id)return;
+    active.pendingStart=false;
+    active.id=id;
+    if(active.completedBeforeResponse.has(id)||terminal(status))this.finishTurn(w,tid,active,id);
+    active.startedBeforeResponse.clear();
+    active.completedBeforeResponse.clear();
+  }
+
+  private finishTurn(w:Worker,tid:string,active:ActiveTurn,id:string) {
+    w.previousTurn.set(tid,id);
+    // Keep a new goal turn that already started while the previous start response was in flight.
+    let successor:string|undefined;
+    for(const candidate of active.goalTurns??[])if(candidate!==id&&!active.completedBeforeResponse.has(candidate))successor=candidate;
+    // A pause ends automatic continuation, not an already-running successor.
+    if(w.goals.has(tid)||successor)w.turns.set(tid,{...reserve(),id:successor});
+    else w.turns.delete(tid);
+  }
+
   notification(userId:string|undefined,bridge:WorkerBridge,message:WorkerMessage){
     const key=this.key(userId??"legacy"),w=this.workers.get(key);
     if(!w||w.bridge!==bridge)return;
@@ -214,22 +299,32 @@ export class WorkerManager {
         // admission until its ordered active event (or non-active RPC result).
         if(!w.pendingGoals.has(tid)){w.goals.delete(tid);if(!w.turns.get(tid)?.id&&!w.turns.get(tid)?.pendingStart)w.turns.delete(tid);}
       }
-      if(message.method==="turn/started"&&record(p.turn)&&typeof p.turn.id==="string"&&w.goals.has(tid)){
-        w.turns.set(tid,{id:p.turn.id,completedBeforeResponse:new Set()});
+      if(message.method==="turn/started"&&record(p.turn)&&typeof p.turn.id==="string"&&p.turn.id){
+        const active=w.turns.get(tid),id=p.turn.id;
+        if(active?.pendingStart&&active.dispatched){
+          if(!active.completedBeforeResponse.has(id)&&id!==w.previousTurn.get(tid)){
+            active.startedBeforeResponse.add(id);
+            if(w.goals.has(tid))(active.goalTurns??=new Set()).add(id);
+          }
+        }else if(w.goals.has(tid)&&active&&!active.id&&id!==w.previousTurn.get(tid)){
+          active.id=id;
+        }
       }
     }
     if(message.method==="turn/completed"&&typeof p.threadId==="string"&&record(p.turn)&&typeof p.turn.id==="string"){
       const active=w.turns.get(p.threadId);
-      if(active?.id===p.turn.id){if(w.goals.has(p.threadId))delete active.id;else w.turns.delete(p.threadId);}
-      else if(active&&!active.id){
+      if(active?.id===p.turn.id)this.finishTurn(w,p.threadId,active,p.turn.id);
+      else if(active?.pendingStart&&active.dispatched){
         // A previous Turn can finish late while a new start still awaits its ID.
         // Retain the reservation until the start response identifies a matching completion.
         active.completedBeforeResponse.add(p.turn.id);
+        active.goalTurns?.delete(p.turn.id);
         if(active.completedBeforeResponse.size>256)active.completedBeforeResponse.delete(active.completedBeforeResponse.values().next().value!);
       }
     }
     if(message.method==="gateway/runtimeUnavailable"){
-      w.turns.clear();w.goals.clear();w.pendingGoals.clear();this.options.event("worker.exit",key,"failed","RUNTIME_UNAVAILABLE");
+      // A disconnect does not prove process exit. Keep the occupied slot until exited().
+      w.stopping=true;this.options.event("worker.exit",key,"failed","RUNTIME_UNAVAILABLE");
     }
     w.touched=Date.now();
     this.changed();
@@ -239,6 +334,7 @@ export class WorkerManager {
     const worker=this.workers.get(key);
     if(worker?.bridge!==bridge)return;
     worker.exitConfirmed=true;
+    worker.turns.clear();worker.goals.clear();worker.pendingGoals.clear();worker.previousTurn.clear();
     if(this.options.perUser){this.workers.delete(key);this.retryAfter.set(key,Date.now()+this.options.cooldownMs);}
     this.changed();
   }

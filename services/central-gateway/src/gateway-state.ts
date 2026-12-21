@@ -3,7 +3,31 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, un
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 
-export type GatewayState = { version: 1; users: Record<string, Array<{id:string; summary:Record<string,unknown>}>> };
+export type ThreadEntry = { id: string; summary: Record<string, unknown>; [key: string]: unknown };
+export type GatewayState = { version: 1; users: Record<string, ThreadEntry[]>; [key: string]: unknown };
+
+/** Project metadata and ownership only. Never migrate auth or skills through this store. */
+export interface GatewayStore {
+  read(): GatewayState;
+  replace(state: GatewayState): void;
+  putThread(userId: string, entry: ThreadEntry): void;
+  close(): void;
+}
+
+export class JsonGatewayStore implements GatewayStore {
+  constructor(private readonly path: string) {}
+  read() { return readGatewayState(this.path); }
+  replace(state: GatewayState) { writeGatewayState(this.path, state); }
+  putThread(userId: string, entry: ThreadEntry) {
+    const state = this.read();
+    const existing = Object.hasOwn(state.users, userId)
+      ? state.users[userId]?.findIndex(row => row.id === entry.id) : undefined;
+    if (existing === undefined || existing < 0) throw Error("GATEWAY_THREAD_NOT_OWNED");
+    state.users[userId]![existing] = entry;
+    this.replace(state);
+  }
+  close() { /* File descriptors are closed on every atomic replacement. */ }
+}
 const record = (value: unknown): value is Record<string,unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Preserve v1 metadata. Malformed ownership/submission data must never become an empty database. */
@@ -14,6 +38,10 @@ export function readGatewayState(path: string): GatewayState {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {version:1,users:{}};
     throw new Error(`GATEWAY_STATE_UNREADABLE: ${String(error)}`);
   }
+  return parseGatewayState(raw);
+}
+
+export function parseGatewayState(raw: string): GatewayState {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!record(parsed) || parsed.version !== 1 || !record(parsed.users)) throw new Error("unsupported state version or users");

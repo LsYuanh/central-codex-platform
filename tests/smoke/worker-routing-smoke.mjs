@@ -29,6 +29,7 @@ const auth=new PlatformAuth(authFile);
 const users=[await auth.createUser('alice',password,'admin'),await auth.createUser('bob',password)];auth.close();
 const fixtureCode=String.raw`
 const fs=require('node:fs'),rl=require('node:readline');let responses=[],next=0,reads=0,lastTools=[],deletes=[];
+const receiptHistory=new Map();let receiptCalls=0;
 fs.writeFileSync('pid',String(process.pid));
 const out=messages=>process.stdout.write(messages.map(m=>JSON.stringify(m)+'\n').join(''));
 rl.createInterface({input:process.stdin}).on('line',line=>{
@@ -37,13 +38,28 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  let result={};
  if(q.method==='initialize')result={userAgent:'routing-protocol-fixture yuan-zhou-remote-workspace/1'+(q.params.clientInfo?.name==='legacy-runtime'?'':' yuan-zhou-conversation-read/1')+(process.env.TEST_DEVICE_REVIEW==='1'?' yuan-zhou-device-approval/1':''),requiredHumanApproval:q.params.capabilities?.requiredHumanApproval};
  if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes,catalogParams:q.params};
+ if(q.method==='model/list'&&q.params.fixture==='receipt-count')result={receiptCalls};
+ if(q.method==='model/list'&&q.params.fixture==='confirm-receipt'){
+   receiptHistory.get(q.params.threadId).at(-1).items[0].type='userMessage';
+ }
  if(q.method==='thread/delete'){
    deletes.push(q.params.threadId);
    if(fs.existsSync('deny-delete')){out([{id:q.id,error:{code:-32602,message:'REMOTE_WORKSPACE_UNSUPPORTED: thread/delete'}}]);return;}
  }
  if(q.method==='thread/start'){lastTools=(q.params.dynamicTools??[]).map(t=>t.name);result={thread:{id:'routing-'+process.pid+'-'+ ++next}};}
  if(q.method==='turn/start')result={turn:{id:'update-race',status:'inProgress'}};
+ if(q.method==='turn/start'&&q.params.input?.[0]?.text?.startsWith('receipt-test-')){
+   const {threadId,input}=q.params,id='receipt-'+(++receiptCalls);
+   const turns=receiptHistory.get(threadId)||[];
+   const turn={id,status:'completed',items:[{type:input[0].text==='receipt-test-echo'?'agentMessage':'userMessage',content:input}]};
+   turns.push(turn);receiptHistory.set(threadId,turns);
+   out([{method:'turn/started',params:{threadId,turn:{id,status:'inProgress'}}},
+     {method:'turn/completed',params:{threadId,turn}}]);
+   // Drop only the Turn ID from the reply so the gateway must use its history recovery path.
+   result={};
+ }
  if(q.method==='thread/read'||q.method==='thread/resume'){reads++;result={thread:{id:q.params.threadId,turns:[{id:'history-turn',status:'completed',items:[{id:'history-user',type:'userMessage',content:[{type:'text',text:'SAME_USER_HISTORY'}]}]}]}};}
+ if(q.method==='thread/read'&&receiptHistory.has(q.params.threadId))result={thread:{id:q.params.threadId,turns:receiptHistory.get(q.params.threadId)}};
  out([{id:q.id,result}]);
 });
 setInterval(()=>{if(!fs.existsSync('inbox.json'))return;const batch=JSON.parse(fs.readFileSync('inbox.json','utf8'));fs.unlinkSync('inbox.json');out(batch);},20);
@@ -121,6 +137,29 @@ try{
  const catalog=await a.request('model.list',{...catalogOptions,modelProvider:'other-provider'});
  assert.deepEqual(catalog.catalogParams,catalogOptions);
  pass('model.list keeps the Worker provider and forwards pagination');
+ if(!testDeviceReview){
+   const tid=(await a.request('conversation.create')).thread.id;
+   const payload={threadId:tid,clientMessageId:randomUUID(),model:'model-a',input:[{type:'text',text:'receipt-test-first'}]};
+   const submit=p=>a.request('conversation.turn.create',p);
+   const status=p=>a.request('conversation.message.status',{threadId:tid,clientMessageId:p.clientMessageId});
+   await assert.rejects(submit(payload),/turn.id/);
+   await until(async()=>(await status(payload)).status==='sent','recover without a second send');
+   assert.equal((await submit(payload)).turn.id,'receipt-1');
+   assert(!('internalSubmission' in await status(payload)));
+   await assert.rejects(submit({...payload,model:'model-b'}),/SUBMISSION_CONFLICT/);
+   const echo={...payload,clientMessageId:randomUUID(),input:[{type:'text',text:'receipt-test-echo'}]};
+   await assert.rejects(submit(echo),/turn.id/);
+   const uncertain=await a.request('conversation.read',{threadId:tid,includeTurns:true});
+   assert.equal(uncertain.attachmentSubmissions.at(-1).status,'unknown');
+   assert(!JSON.stringify(uncertain).includes('internalSubmission'));
+   await assert.rejects(submit(echo),/尚未确认/);
+   await assert.rejects(submit({...echo,clientMessageId:randomUUID()}),/待确认/);
+   await a.request('model.list',{fixture:'confirm-receipt',threadId:tid});
+   await a.request('conversation.read',{threadId:tid,includeTurns:true});
+   assert.equal((await status(echo)).turnId,'receipt-2');
+   assert.equal((await a.request('model.list',{fixture:'receipt-count'})).receiptCalls,2);
+   pass('missing start IDs recovered exactly once from native user items; echoed markers cannot release a tracked submission');
+ }
  const threadId=(await a.request('conversation.create')).thread.id;
  await assert.rejects(a.request('conversation.turn.create',{threadId,responsesapiClientMetadataPatch:{fixture:'unexpected'}}),/REMOTE_POLICY_OVERRIDE/);
  const otherDevice=await device(la),other=await client(la,otherDevice);await init(other);

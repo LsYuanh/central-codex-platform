@@ -24,7 +24,7 @@ const ca=await readFile(cert);
 const auth=new PlatformAuth(authFile);
 const users=[await auth.createUser('alice',password,'admin'),await auth.createUser('bob',password)];auth.close();
 const fixtureCode=String.raw`
-const fs=require('node:fs'),rl=require('node:readline');let responses=[],next=0,reads=0,lastTools=[],deletes=[],calls=[],goals={},turns={};const loaded=new Set();
+const fs=require('node:fs'),rl=require('node:readline');let responses=[],next=0,reads=0,lastTools=[],deletes=[],calls=[],goals={},turns={},paging='plain';const loaded=new Set(),missing=new Set();
 const out=messages=>process.stdout.write(messages.map(m=>JSON.stringify(m)+'\n').join(''));
 const emit=(method,params)=>out([{method,params}]);
 rl.createInterface({input:process.stdin}).on('line',line=>{
@@ -32,8 +32,12 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  if(q.method==='initialize')result={userAgent:'control-fixture yuan-zhou-remote-workspace/1 yuan-zhou-plan-goal/1'};
  if(q.method==='model/list')result={pid:process.pid,responses,reads,lastTools,deletes,calls};
  if(q.method==='model/list'&&q.params.fixture==='unload')loaded.clear();
+ if(q.method==='model/list'&&q.params.paging)paging=q.params.paging;
+ if(q.method==='model/list'&&q.params.missing){missing.add(q.params.missing);loaded.delete(q.params.missing);}
  if(q.method==='thread/start'){result={thread:{id:'control-'+process.pid+'-'+ ++next}};loaded.add(result.thread.id);}
- if(q.method==='thread/loaded/list')result={data:[...loaded],nextCursor:null};
+ if(q.method==='thread/loaded/list')result=paging==='loop'||(paging==='pages'&&!q.params.cursor)?{data:[],nextCursor:'next'}:{data:[...loaded],nextCursor:null};
+ if(['thread/resume','thread/read'].includes(q.method)&&missing.has(q.params.threadId)){out([{id:q.id,error:{message:'no rollout found for thread id '+q.params.threadId}}]);return;}
+ if(q.method==='turn/start'&&!loaded.has(q.params.threadId)){out([{id:q.id,error:{message:'thread not found: '+q.params.threadId}}]);return;}
  if(q.method==='thread/resume')loaded.add(q.params.threadId);
  if(q.method==='thread/read'||q.method==='thread/resume')result={thread:{id:q.params.threadId,turns:turns[q.params.threadId]?[turns[q.params.threadId]]:[]}};
  if(q.method==='thread/goal/get')result={goal:goals[q.params.threadId]??null};
@@ -142,6 +146,39 @@ try {
  assert.match(String(await activation),/GOAL_CANCELLED/);
  await until(async()=> (await a.request('conversation.goal.get',{threadId:tid})).goal.status==='paused','activation-stop race');
  pass('stop racing activation cannot restart unattended work');
+ // A read exposes history without loading the runtime. Automatic recovery must
+ // restore only an evicted thread and must never retry a delivered turn.
+ const existing=(await a.request('conversation.create')).thread.id;
+ const counts=async method=>(await a.request('model.list')).calls.filter(c=>c===method).length;
+ await a.request('model.list',{fixture:'unload',paging:'pages'});
+ await a.request('conversation.read',{threadId:existing,includeTurns:true});
+ const startCount=await counts('turn/start'),resumeCount=await counts('thread/resume');
+ await a.request('conversation.turn.create',{threadId:existing,clientMessageId:randomUUID(),input:[{type:'text',text:'after eviction'}]});
+ assert.equal(await counts('turn/start'),startCount+1);
+ assert.equal(await counts('thread/resume'),resumeCount+1);
+ await a.request('conversation.resume',{threadId:existing});
+ assert.equal(await counts('thread/resume'),resumeCount+1,'already-loaded thread on a later page must stay live');
+ await a.request('model.list',{fixture:'unload'});
+ await Promise.all([a.request('conversation.resume',{threadId:existing}),a.request('conversation.resume',{threadId:existing})]);
+ assert.equal(await counts('thread/resume'),resumeCount+2,'concurrent cold starts coalesce');
+ await a.request('model.list',{fixture:'unload'});
+ await a.request('conversation.turn.create',{threadId:existing,input:[{type:'text',text:'legacy'}]});
+ assert.equal(await counts('thread/resume'),resumeCount+3,'older desktop path also rechecks the running Worker');
+ await a.request('model.list',{paging:'loop'});
+ await assert.rejects(a.request('conversation.resume',{threadId:existing}),/THREAD_STATE_UNKNOWN/);
+ assert.equal(await counts('thread/resume'),resumeCount+3);
+ await a.request('model.list',{paging:'plain'});
+ pass('R3: history-only reconnect, warm pagination, concurrent cold recovery and legacy dispatch');
+ const empty=(await a.request('conversation.create')).thread.id;
+ await a.request('model.list',{missing:empty});
+ await a.request('model.list',{missing:existing});
+ const startsBefore=await counts('turn/start'),createsBefore=await counts('thread/start');
+ await assert.rejects(a.request('conversation.resume',{threadId:empty}),/THREAD_EMPTY_HISTORY/);
+ await assert.rejects(a.request('conversation.resume',{threadId:existing}),/THREAD_HISTORY_UNAVAILABLE/);
+ await assert.rejects(a.request('conversation.turn.create',{threadId:existing,clientMessageId:randomUUID(),input:[{type:'text',text:'unavailable'}]}),/THREAD_HISTORY_UNAVAILABLE/);
+ assert.equal(await counts('turn/start'),startsBefore);
+ assert.equal(await counts('thread/start'),createsBefore);
+ pass('R3: empty chat versus missing persisted history, no replacement or replay');
  await writeFile(join(root,'result.json'),JSON.stringify({ok:true,checks,source:'authenticated gateway, protocol App Server and Agent fixtures'},null,2));
  console.log(JSON.stringify({ok:true,checks:checks.length,root}));
 }catch(error){console.error(JSON.stringify({root,error:String(error),gatewayLog:log.slice(-2000)}));throw error;}

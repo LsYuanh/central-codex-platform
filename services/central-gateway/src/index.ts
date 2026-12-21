@@ -22,10 +22,14 @@ import { parseAttachments, prepareAttachments } from "./attachments.js";
 import { OutputBroker } from "./outputs.js";
 import { steerOrStart } from "./steering.js";
 import { WORKSPACE_TOOLS, REMOTE_WORKSPACE_POLICY, assertBinding, validateRemotePayload, executionStatus, explainRuntimeError, type RemoteWorkspaceBinding } from "./remote-workspace.js";
-import { readGatewayState, writeGatewayState, type GatewayState } from "./gateway-state.js";
+import { JsonGatewayStore } from "./gateway-state.js";
+import { StateCatalog } from "./state-catalog.js";
+import { ThreadListPager } from "./thread-list.js";
 import { PlatformAuth, type Principal, type DeviceAuthMode } from "./platform-auth.js";
 import { DeviceCertificates } from "./device-certificates.js";
-import { WorkerManager, workerLimit, type WorkerBridge } from "./worker-manager.js";
+import { isDeepStrictEqual } from "node:util";
+import { WorkerManager, workerLimit, rejectedBeforeAcceptance, type WorkerBridge, type DispatchStamp } from "./worker-manager.js";
+import { matchedSubmissions, publicSubmission, recordDispatch, requestDigest, submissionMarker, SubmissionDeadline, type TrackedSubmission } from "./submission-recovery.js";
 import { AuditJournal } from "./audit-journal.js";
 import { WorkerIsolation } from "./worker-isolation.js";
 import { WindowsWorkerBridge } from "./windows-worker-bridge.js";
@@ -40,6 +44,7 @@ import {CREATOR_ID} from './builtin-creator.js';
 import { CONVERSATION_READ_MARKER, CONVERSATION_READ_TOOL, readConversation } from "./conversation-reader.js";
 import { DEVICE_APPROVAL_MARKER, DEVICE_APPROVAL_NAMESPACE, DeviceReviewTickets, needsDeviceApproval, permissionMode, type ReviewCompletion } from "./device-approvals.js";
 import { TASK_CONTROL_MARKER, collaborationMode, goalParams, planToolAllowed } from "./task-control.js";
+import { ThreadRecoveryCoordinator, knownEmptyThread, missingThreadHistory } from "./thread-recovery.js";
 
 const nativeService=await readNativeServiceHost();
 
@@ -457,11 +462,11 @@ const pendingSyntheticApprovals = new Map<string, PendingSyntheticApproval>();
 const deviceReviewTickets = new DeviceReviewTickets();
 const deviceApprovalUsers = new Set<string>();
 const pendingDeviceApprovals = new Map<string, {clientId:string; threadId:string; turnId?:string; finish:(error?:string)=>void}>();
-// Durable-for-process ownership fence: reconnects using the same userId retain
-// their Thread ownership, while a different user cannot enumerate or mutate it.
-const ownedThreadIdsByUser = new Map<string, Set<string>>();
-const threadOwnerById = new Map<string, string>();
-const threadSummaryById = new Map<string, JsonObject>();
+// Live data stays on v1 JSON until a separately authorized, verified cutover.
+const stateCatalog = new StateCatalog(new JsonGatewayStore(stateFile));
+const { ownedThreadIdsByUser, threadOwnerById, threadSummaryById, extensions: stateExtensions } = stateCatalog;
+const threadPages = new ThreadListPager(stateCatalog, sanitizeThreadMetadata, persistState);
+let projects = stateCatalog.projects;
 const agents = new Map<string, AgentSession>();
 // Observations from this gateway lifetime only; persisted registration is not
 // proof that a Local Agent is connected. Bound the history independently.
@@ -476,50 +481,9 @@ const auditEvents: AuditEvent[] = [];
 let lastAppClientId: string | undefined;
 let sequence = 0;
 const controlsEnabled = process.env.TEST_GATEWAY_ENABLE_CONTROLS === "1" && !process.env.PLATFORM_AUTH_FILE;
-let stateExtensions: JsonObject = {};
-let projects = new ProjectCatalog();
-const stateEntryExtensions = new Map<string, JsonObject>();
-
-function loadState(): void {
-    const parsed = readGatewayState(stateFile);
-    const {version:_version,users:_users,...extensions} = parsed;
-    stateExtensions = extensions;
-    projects = new ProjectCatalog(stateExtensions.projects ?? []);
-    for (const [userId, entries] of Object.entries(parsed.users)) {
-      if (!Array.isArray(entries)) continue;
-      const owned = new Set<string>();
-      for (const entry of entries) {
-        if (!isRecord(entry) || typeof entry.id !== "string" || !isRecord(entry.summary)) continue;
-        if (entry.summary.clientProject !== undefined) {
-          const snapshot = entry.summary.clientProject;
-          projectInput(snapshot);
-          if (!isRecord(snapshot) || typeof snapshot.id !== "string" || !snapshot.id || !Number.isSafeInteger(snapshot.revision) || Number(snapshot.revision) < 1) throw Error("PROJECT_SNAPSHOT_CORRUPT");
-        }
-        owned.add(entry.id);
-        const {id:_id,summary:_summary,...entryExtensions} = entry;
-        stateEntryExtensions.set(entry.id,entryExtensions);
-        threadOwnerById.set(entry.id, userId);
-        threadSummaryById.set(entry.id, entry.summary);
-        if(Array.isArray(entry.summary.outputs)) for(const output of entry.summary.outputs) {
-          if(isRecord(output)&&output.status==="saving"){output.status="failed";output.error="保存过程中网关重启，请重试并核对本机文件";}
-          if(isRecord(output)&&output.status==="generating"){output.status="generationFailed";output.error="生成过程中网关重启，结果尚未确认；恢复对话后核对图片";}
-        }
-        for (const submission of submissionsFor(entry.id)) {
-          if (submission.status === "preparing") { submission.status = "failed"; submission.error = "网关重启，图片尚未提交，可重试"; }
-          if (submission.status === "submitting") submission.status = "unknown";
-        }
-      }
-      ownedThreadIdsByUser.set(userId, owned);
-    }
-}
-
 function persistState(): void {
-  const users = Object.create(null) as GatewayState["users"];
-  for (const [userId, ids] of ownedThreadIdsByUser) {
-    users[userId] = [...ids].map((id) => ({ ...stateEntryExtensions.get(id), id, summary: threadSummaryById.get(id) ?? { id } }));
-  }
   try {
-    writeGatewayState(stateFile, {...stateExtensions,projects:projects.snapshot(),version:1,users});
+    stateCatalog.save(projects);
   } catch (error) {
     console.warn(`[gateway-state] failed to persist ${stateFile}: ${error instanceof Error ? error.message : String(error)}`);
     // Do not acknowledge further inference/writes when ownership or the submission fence is not durable.
@@ -528,7 +492,6 @@ function persistState(): void {
   }
 }
 
-loadState();
 const deviceAuthMode=process.env.PLATFORM_DEVICE_AUTH_MODE??"device-token-v1";
 if(!["device-token-v1","legacy-mtls-v1"].includes(deviceAuthMode))throw Error("AUTH_MODE_UNSUPPORTED");
 const auth = process.env.PLATFORM_AUTH_FILE ? new PlatformAuth(resolve(process.env.PLATFORM_AUTH_FILE),undefined,undefined,deviceAuthMode as DeviceAuthMode) : undefined;
@@ -565,16 +528,91 @@ const imageStateClients = new WeakSet<WebSocket>();
 const conversationReadUsers = new Set<string>();
 const taskControlUsers = new Set<string>();
 const taskControlBusy = new Set<string>();
+const threadRecovery = new ThreadRecoveryCoordinator();
 
-async function pauseThreadGoal(userId: string, threadId: string, origin: "user" | "automatic" = "automatic"): Promise<void> {
+async function pauseThreadGoal(userId: string, threadId: string, origin: "user" | "automatic" = "automatic", check?: () => void): Promise<void> {
   if (!taskControlUsers.has(userId)) return;
   const bridge = workers.forUser(userId);
   let result:unknown;
-  try { result = await bridge.request("thread/goal/get", {threadId}); }
+  try { result = await bridge.request("thread/goal/get", {threadId}, check); }
   catch (error) { if(isMissingRolloutError(error)||/thread not found:/i.test(String(error)))return; throw error; }
   if (isRecord(result) && isRecord(result.goal) && result.goal.status === "active") {
-    await bridge.request("thread/goal/set", {threadId, status:"paused", origin});
+    await bridge.request("thread/goal/set", {threadId, status:"paused", origin}, check);
   }
+}
+
+/** Inspect and, only when absent, restore the exact session in this Worker.
+ * Reading the persisted history alone never re-establishes a live session. */
+async function recoverThreadSession(client: ConnectedClient, threadId: string, check: () => void) {
+  const { userId, deviceId } = client;
+  const bridge = workers.forUser(userId);
+  return threadRecovery.ensure({
+    userId, threadId, currentEpoch: () => workers.currentEpoch(userId), check,
+    loadedPage: (cursor, guard) => bridge.request("thread/loaded/list", cursor ? {cursor} : {}, guard),
+    resume: async guard => {
+      if (workers.hasGoal(userId,threadId) || workers.activeTurnId(userId,threadId)) {
+        throw Error("THREAD_STATE_UNKNOWN: 运行中的任务仍待核对，无法重新加载会话");
+      }
+      // Pause persisted Goals before native resume so a history refresh cannot launch work.
+      await pauseThreadGoal(userId,threadId,"automatic",guard);
+      guard();
+      const binding = await ensureRemoteBinding(client,threadId);
+      const project = threadSummaryById.get(threadId)?.clientProject as ClientProject | undefined;
+      const context = await sendAgentRequest(deviceId, "workspace/context", project ? {path:project.folders[0]} : {}, {binding,timeoutMs:15_000});
+      guard();
+      if (!context.ok) throw Error(`${project ? "PROJECT_DIRECTORY_UNAVAILABLE" : context.errorCode}: ${context.error ?? "客户端工作区不可用"}`);
+      if (skillUsers.has(userId)) skills.project(userId,skillDirectory(userId));
+      const instructions = clientDeviceInstructions(deviceId) + (skillUsers.has(userId) ? SKILL_INSTRUCTIONS : "") + projectInstructions(project)
+        + `\nClient project context (source: Local Agent; project rules apply within their stated paths):\n${JSON.stringify(context.result)}`;
+      try { return await bridge.request("thread/resume", {threadId,developerInstructions:instructions}, guard); }
+      catch (error) {
+        if (isMissingRolloutError(error) || /thread not found:/i.test(String(error))) {
+          throw missingThreadHistory(knownEmptyThread(threadSummaryById.get(threadId)));
+        }
+        throw error;
+      }
+    },
+  });
+}
+
+function sessionGuard(client: ConnectedClient, threadId: string) {
+  const agent = agents.get(client.deviceId);
+  return () => {
+    if (client.socket.readyState !== WebSocket.OPEN || !agent?.ready || agent.socket.readyState !== WebSocket.OPEN
+      || agents.get(client.deviceId) !== agent || (auth && (!auth.valid(client.principal!) || !auth.valid(agent.principal!)))) {
+      throw Error("SUBMISSION_CANCELLED: 设备或连接已变化，请恢复原设备");
+    }
+    assertOwnedThread(client, {threadId});
+    const summary = threadSummaryById.get(threadId);
+    if ((summary?.deviceId && summary.deviceId !== client.deviceId) || (summary?.deviceKey && summary.deviceKey !== agent.hello?.agent.deviceKey)) {
+      throw Error("SUBMISSION_CANCELLED: 原对话所属设备已变化");
+    }
+  };
+}
+
+async function prepareThreadForDispatch(client: ConnectedClient, threadId: string, check: () => void): Promise<() => void> {
+  const guard = sessionGuard(client,threadId);
+  const verify = () => { check(); guard(); };
+  verify();
+  // All pinned runtimes advertising native Goals also support thread/loaded/list.
+  // Earlier protocol fixtures do not advertise or implement that method.
+  const epoch = taskControlUsers.has(client.userId)
+    ? (await recoverThreadSession(client,threadId,verify)).epoch
+    : workers.currentEpoch(client.userId);
+  verify();
+  return () => {
+    guard();
+    if (epoch && workers.currentEpoch(client.userId) !== epoch) throw Error("SUBMISSION_CANCELLED: 运行环境已切换，请恢复对话");
+  };
+}
+
+/** Old messages and Goals bypass the idempotent submission journal. Clear
+ * the empty-history proof only at dispatch, after all admission waits. */
+function markThreadSubmitted(threadId: string): void {
+  const summary = threadSummaryById.get(threadId);
+  if (summary?.awaitingFirstTurn !== true) return;
+  delete summary.awaitingFirstTurn;
+  persistState();
 }
 
 async function interruptThread(userId:string,threadId:string):Promise<void> {
@@ -704,6 +742,7 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
     void outputs.image(notification.threadId, typeof notification.turnId === "string" ? notification.turnId : undefined, notification.item);
   }
   if (message.method === "turn/completed" && typeof notification.threadId === "string" && isRecord(notification.turn)) {
+    recheckUncertainSubmission(notification.threadId);
     if(typeof notification.turn.id === "string") {
       const key=`${notification.threadId}:${notification.turn.id}`;
       turnSkillLoads.delete(key);
@@ -1011,7 +1050,7 @@ function handleWorkerMessage(workerUserId:string|undefined, bridge:WorkerBridge,
             }
           }
           persistState();
-          send(client.socket, {type:"event", eventType:"attachment.state", name:"attachment/state", data:{threadId, submissions:submissionsFor(threadId)}, sequence:++sequence});
+          send(client.socket, {type:"event", eventType:"attachment.state", name:"attachment/state", data:{threadId, submissions:submissionsFor(threadId).map(publicSubmission)}, sequence:++sequence});
         }
         const contentItems: JsonObject[] = [{ type: "inputText", text: JSON.stringify(result) }];
         if (result.ok && ["file/read_document", "file/read_text"].includes(agentMethod) && isRecord(result.result) && isRecord(result.result.image)) {
@@ -1391,6 +1430,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       const summary = isRecord(result) && isRecord(result.thread) ? sanitizeThreadMetadata(result.thread) as JsonObject : {id};
       // Deliberately use the old v1 summary shape; resume must add its binding.
       threadSummaryById.set(id, {...summary,deviceId:client.deviceId,deviceKey:binding.deviceKey});
+      threadPages.invalidate(client.userId);
       persistState();
       send(client.socket,{type:"response",requestId:message.requestId,ok:true,data:{...(sanitizeThreadMetadata(result) as JsonObject),legacyHistoryFixture:{tools:legacyNames,metadataVersion:1,remoteWorkspacePresent:false}}});
     } catch(error) { send(client.socket,{type:"response",requestId:message.requestId,ok:false,error:String(error)}); }
@@ -1416,7 +1456,7 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       assertOwnedThread(client, payload);
       const entry = submissionsFor(String(payload.threadId)).find((s) => s.clientMessageId === payload.clientMessageId);
       if (message.operation === "conversation.message.cancel" && entry?.status === "preparing") { entry.status = "failed"; entry.error = "用户取消附件准备"; persistState(); }
-      send(client.socket, {type:"response", requestId:message.requestId, ok:true, data:entry ?? {status:"absent"}});
+      send(client.socket, {type:"response", requestId:message.requestId, ok:true, data:entry ? publicSubmission(entry) : {status:"absent"}});
     } catch(error) { send(client.socket, {type:"response", requestId:message.requestId, ok:false, error:String(error)}); }
     return;
   }
@@ -1458,25 +1498,15 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       try {
         const cancellation = turnCancelVersions.get(tid) ?? 0;
         const activating = action === "set" && payload.status !== "paused";
+        let checkWorker: (() => void) | undefined;
         const checkActivation = () => {
           if (client.socket.readyState !== WebSocket.OPEN || agents.get(client.deviceId)?.socket.readyState !== WebSocket.OPEN || (turnCancelVersions.get(tid) ?? 0) !== cancellation) throw Error("GOAL_CANCELLED: 连接已断开或任务已停止，请刷新后继续");
+          checkWorker?.();
         };
         if (activating) {
-          const binding = await ensureRemoteBinding(client,tid);
+          await ensureRemoteBinding(client,tid);
           if (threadSummaryById.get(tid)?.collaborationMode === "plan") throw Error("GOAL_PLAN_ONLY: 请先开始实施计划，再启动目标");
-          const loaded = await bridge.request("thread/loaded/list", {});
-          if (!isRecord(loaded) || !Array.isArray(loaded.data) || loaded.nextCursor) throw Error("GOAL_THREAD_STATE_UNKNOWN: 请刷新对话后重试");
-          if (!loaded.data.includes(tid)) {
-            // Idle Worker eviction must not turn Resume Goal into a stored but inert goal.
-            // Pause persisted state before loading to prevent unadmitted native continuation.
-            await pauseThreadGoal(client.userId,tid);
-            const project = threadSummaryById.get(tid)?.clientProject as ClientProject | undefined;
-            const context = await sendAgentRequest(client.deviceId,"workspace/context",project?{path:project.folders[0]}:{},{binding});
-            if (!context.ok) throw Error(`GOAL_CONTEXT_UNAVAILABLE: ${context.error ?? "客户端工作区不可用"}`);
-            if (skillUsers.has(client.userId)) skills.project(client.userId,skillDirectory(client.userId));
-            checkActivation();
-            await bridge.request("thread/resume",{threadId:tid,developerInstructions:clientDeviceInstructions(client.deviceId)+(skillUsers.has(client.userId)?SKILL_INSTRUCTIONS:"")+projectInstructions(project)+`\nClient project context (source: Local Agent; project rules apply within their stated paths):\n${JSON.stringify(context.result)}`});
-          }
+          checkWorker = await prepareThreadForDispatch(client,tid,checkActivation);
           payload.status ??= "active";
           checkActivation();
         }
@@ -1487,7 +1517,8 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
           await interruptThread(client.userId,tid);
         }
         // Cancellation must also reach admission waits, before a queued goal is sent upstream.
-        const result = await bridge.request(`thread/goal/${action}`, payload, activating ? checkActivation : undefined);
+        const result = await bridge.request(`thread/goal/${action}`, payload, activating ? checkActivation : undefined,
+          activating ? () => markThreadSubmitted(tid) : undefined, false);
         if (activating) {
           try { checkActivation(); }
           catch (error) {
@@ -1541,8 +1572,10 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       const directory = await sendAgentRequest(client.deviceId,"workspace/list",{path:threadProject.folders[0]},{binding:await ensureRemoteBinding(client),timeoutMs:15_000});
       if (!directory.ok) throw Error(`PROJECT_DIRECTORY_UNAVAILABLE: ${directory.error ?? "项目目录不可用"}`);
     }
-    if (skillUsers.has(client.userId) && ["conversation.create", "conversation.resume"].includes(message.operation)) skills.project(client.userId, skillDirectory(client.userId));
-    const context = ["conversation.create", "conversation.resume"].includes(message.operation)
+    const managedResume = message.operation === "conversation.resume" && taskControlUsers.has(client.userId);
+    const needsContext = message.operation === "conversation.create" || (message.operation === "conversation.resume" && !managedResume);
+    if (skillUsers.has(client.userId) && needsContext) skills.project(client.userId, skillDirectory(client.userId));
+    const context = needsContext
       ? await sendAgentRequest(client.deviceId, "workspace/context", threadProject ? {path:threadProject.folders[0]} : {}, { binding: await ensureRemoteBinding(client, typeof message.payload?.threadId === "string" ? message.payload.threadId : undefined) })
       : undefined;
     if (context && !context.ok) throw new Error(`${threadProject ? "PROJECT_DIRECTORY_UNAVAILABLE" : context.errorCode}: ${context.error}`);
@@ -1580,12 +1613,31 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
     let metadataOnlyMutation = false;
     let result: unknown;
     try {
-      // A recovered goal must not start itself before device/quota admission.
-      // Pause stored state before loading the thread; live admitted goals keep running.
-      if(message.operation === "conversation.resume" && !workers.hasGoal(client.userId,String(message.payload?.threadId))) await pauseThreadGoal(client.userId,String(message.payload?.threadId));
-      result = agentMethod
-        ? await sendAgentRequest(client.deviceId, agentMethod, validateDeviceParams(message.payload ?? {}), {binding: await ensureRemoteBinding(client)})
-        : await bridge.request(method as string, appPayload);
+      if (managedResume) {
+        const tid = String(message.payload?.threadId);
+        const check = sessionGuard(client,tid);
+        const recovery = await recoverThreadSession(client,tid,check);
+        result = recovery.resumed ?? await bridge.request("thread/read",{threadId:tid,includeTurns:true},() => {
+          check();
+          if (workers.currentEpoch(client.userId) !== recovery.epoch) throw Error("WORKER_STOPPING: 运行环境已切换");
+        });
+      } else if (message.operation === "conversation.turn.create") {
+        // Legacy messages have no idempotency key. Never replay or jump over pending submissions.
+        const tid = String(message.payload?.threadId);
+        const version = turnCancelVersions.get(tid) ?? 0;
+        const check = () => {
+          if ((turnCancelVersions.get(tid) ?? 0) !== version) throw Error("SUBMISSION_CANCELLED: 任务已取消");
+          if (submissionsFor(tid).some(e => ["preparing","submitting","unknown"].includes(e.status))) throw Error("THREAD_BUSY: 请先核对该对话的待确认消息");
+        };
+        const checkWorker = await prepareThreadForDispatch(client,tid,check);
+        result = await bridge.request("turn/start", appPayload, () => { check(); checkWorker(); }, () => markThreadSubmitted(tid), false);
+      } else {
+      result = message.operation === "conversation.list"
+        ? await threadPages.list(client, message.payload ?? {}, params => bridge.request("thread/list", params))
+        : agentMethod
+          ? await sendAgentRequest(client.deviceId, agentMethod, validateDeviceParams(message.payload ?? {}), {binding: await ensureRemoteBinding(client)})
+          : await bridge.request(method as string, appPayload);
+      }
     } catch (error) {
       // Older/archived sessions may no longer have a live rollout in the
       // central App Server. Archive state is platform metadata, so an absent
@@ -1593,24 +1645,21 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
       if (["conversation.archive", "conversation.unarchive", "conversation.delete"].includes(message.operation) && isMissingRolloutError(error)) {
         metadataOnlyMutation = true;
         result = { thread: { id: message.payload?.threadId } };
-      } else if (message.operation === "conversation.read" && /list_turns is not supported yet/.test(String(error)) && !submissionsFor(String(message.payload?.threadId)).some(s=>s.status==="sent")) {
+      } else if ((message.operation === "conversation.read" || managedResume) && /list_turns is not supported yet/.test(String(error)) && knownEmptyThread(threadSummaryById.get(String(message.payload?.threadId)))) {
         result = {thread:{id:message.payload?.threadId,turns:[]}};
+      } else if (["conversation.read","conversation.resume"].includes(message.operation) && (isMissingRolloutError(error) || /thread not found:/i.test(String(error)))) {
+        const empty = knownEmptyThread(threadSummaryById.get(String(message.payload?.threadId)));
+        // A warm, never-submitted chat may have no rollout to read. A cold
+        // resume already raised THREAD_EMPTY_HISTORY and cannot arrive here.
+        if ((managedResume || message.operation === "conversation.read") && empty) result = {thread:{id:message.payload?.threadId,turns:[]},historyAvailability:"empty"};
+        else throw missingThreadHistory(empty);
       } else {
         throw error;
       }
     }
     if (["conversation.read","conversation.resume"].includes(message.operation)) await outputs.collect(String(message.payload?.threadId),result);
-    if (message.operation === "conversation.list") rememberListedThreads(client.userId, result);
     let visibleResult = ["conversation.create", "conversation.resume", "conversation.read", "conversation.list"].includes(message.operation)
-      ? sanitizeThreadMetadata(message.operation === "conversation.list"
-        ? filterOwnedThreads(
-            result,
-            ownedThreadIdsByUser.get(client.userId) ?? new Set(),
-            client.userId,
-            message.payload?.archived === true,
-          )
-        : result)
-      : result;
+      ? sanitizeThreadMetadata(result) : result;
     if (message.operation === "session.initialize" && isRecord(visibleResult)) {
       if(typeof visibleResult.userAgent === "string" && visibleResult.userAgent.includes(DEVICE_APPROVAL_MARKER)) deviceApprovalUsers.add(client.userId); else deviceApprovalUsers.delete(client.userId);
       if(typeof visibleResult.userAgent === "string" && visibleResult.userAgent.includes(TASK_CONTROL_MARKER)) taskControlUsers.add(client.userId); else taskControlUsers.delete(client.userId);
@@ -1629,15 +1678,16 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
         threadOwnerById.set(createdId, client.userId);
         const createdRecord = isRecord(result) && isRecord(result.thread) ? sanitizeThreadMetadata(result.thread) as JsonObject : undefined;
         const binding = await ensureRemoteBinding(client);
-        threadSummaryById.set(createdId, { ...(createdRecord ?? { id: createdId }), deviceId: client.deviceId, deviceKey: binding.deviceKey, remoteWorkspace: binding, skillCreator:true, permissionMode:deviceApprovalUsers.has(client.userId)?permissionMode(_permissionMode ?? "auto"):"ask", conversationRead:conversationReadUsers.has(client.userId), ...(threadProject ? {clientProject:threadProject} : {}) });
+        threadSummaryById.set(createdId, { ...(createdRecord ?? { id: createdId }), awaitingFirstTurn:true, deviceId: client.deviceId, deviceKey: binding.deviceKey, remoteWorkspace: binding, skillCreator:true, permissionMode:deviceApprovalUsers.has(client.userId)?permissionMode(_permissionMode ?? "auto"):"ask", conversationRead:conversationReadUsers.has(client.userId), ...(threadProject ? {clientProject:threadProject} : {}) });
         if (isRecord(visibleResult) && isRecord(visibleResult.thread) && threadProject) visibleResult.thread = {...visibleResult.thread,clientProject:threadProject};
+        threadPages.invalidate(client.userId);
         persistState();
       }
     }
     if (["conversation.read", "conversation.resume"].includes(message.operation) && isRecord(visibleResult)) {
       const tid = String(message.payload?.threadId);
-      reconcileSubmissions(tid, visibleResult);
-      visibleResult = { ...visibleResult, permissionMode:threadSummaryById.get(tid)?.permissionMode ?? "ask", collaborationMode:threadSummaryById.get(tid)?.collaborationMode ?? "default", ...(isRecord(visibleResult.thread) ? {thread:{...visibleResult.thread,clientProject:threadSummaryById.get(tid)?.clientProject}} : {}), attachmentSubmissions: submissionsFor(tid), outputs:outputs.list(tid) };
+      reconcileSubmissions(tid, result);
+      visibleResult = { ...visibleResult, permissionMode:threadSummaryById.get(tid)?.permissionMode ?? "ask", collaborationMode:threadSummaryById.get(tid)?.collaborationMode ?? "default", ...(isRecord(visibleResult.thread) ? {thread:{...visibleResult.thread,clientProject:threadSummaryById.get(tid)?.clientProject}} : {}), attachmentSubmissions: submissionsFor(tid).map(publicSubmission), outputs:outputs.list(tid) };
     }
     if (["conversation.rename", "conversation.archive", "conversation.unarchive"].includes(message.operation)) {
       const changedId = typeof message.payload?.threadId === "string" ? message.payload.threadId : undefined;
@@ -1655,15 +1705,15 @@ async function handleGatewayMessageInner(client: ConnectedClient, message: Gatew
           delete next.archivedAt;
         }
         threadSummaryById.set(changedId, next);
+        threadPages.invalidate(client.userId);
         persistState();
       }
     }
     if (message.operation === "conversation.delete") {
       const deletedId = typeof message.payload?.threadId === "string" ? message.payload.threadId : undefined;
       if (deletedId) {
-        ownedThreadIdsByUser.get(client.userId)?.delete(deletedId);
-        threadOwnerById.delete(deletedId);
-        threadSummaryById.delete(deletedId);
+        stateCatalog.forget(deletedId);
+        threadPages.invalidate(client.userId);
         persistState();
       }
     }
@@ -1707,26 +1757,46 @@ function operationMethod(operation: GatewayRequest["operation"]): string | undef
   return methods[operation];
 }
 
-function submissionsFor(threadId: string): AttachmentSubmission[] {
+function submissionsFor(threadId: string): TrackedSubmission[] {
   const summary = threadSummaryById.get(threadId);
   if (!summary) return [];
   if (!Array.isArray(summary.attachmentSubmissions)) summary.attachmentSubmissions = [];
-  return summary.attachmentSubmissions as AttachmentSubmission[];
+  return summary.attachmentSubmissions as TrackedSubmission[];
 }
 
-function reconcileSubmissions(threadId: string, result: JsonObject): void {
-  const thread = isRecord(result.thread) ? result.thread : result;
-  if (!Array.isArray(thread.turns)) return;
-  for (const turn of thread.turns) {
-    if (!isRecord(turn) || typeof turn.id !== "string" || !Array.isArray(turn.items)) continue;
-    for (const entry of submissionsFor(threadId)) {
-      if (entry.status === "sent") continue;
-      if (turn.items.some((item) => JSON.stringify(item).includes(`[platform-message:${entry.clientMessageId}]`))) {
-        entry.turnId = turn.id; entry.status = "sent"; delete entry.error;
-      }
-    }
+function reconcileSubmissions(threadId: string, result: unknown): void {
+  const owner=threadOwnerById.get(threadId);
+  if(!owner)return;
+  const matches=matchedSubmissions(threadId,submissionsFor(threadId),result);
+  if(!matches.length)return;
+  for(const {entry,turnId} of matches){
+    entry.turnId=turnId;entry.status="sent";delete entry.error;
   }
+  // The submission fence must be durable before a later request can take the slot.
   persistState();
+  for(const {attempt,turnId,status} of matches){
+    if(attempt.method==="turn/start")workers.reconcileTurn(owner,threadId,attempt,turnId,status);
+  }
+}
+
+const recheckingSubmissions=new Set<string>();
+/** An uncertain acknowledgement or a later terminal event warrants a read, never a resend.
+ * Keep manual history refresh available if the native store is not up to date yet. */
+function recheckUncertainSubmission(threadId:string):void {
+  const owner=threadOwnerById.get(threadId);
+  if(!owner)return;
+  const entry=submissionsFor(threadId).find(candidate=>candidate.status==="unknown");
+  const attempt=entry?.internalSubmission?.attempt;
+  if(!entry||!attempt||workers.currentEpoch(owner)!==attempt.workerEpoch||recheckingSubmissions.has(attempt.reservationId))return;
+  const guard=()=>{
+    if(workers.currentEpoch(owner)!==attempt.workerEpoch||threadOwnerById.get(threadId)!==owner||entry.status!=="unknown"||entry.internalSubmission?.attempt!==attempt)
+      throw Error("SUBMISSION_CHECK_SUPERSEDED");
+  };
+  recheckingSubmissions.add(attempt.reservationId);
+  void workers.forUser(owner).request("thread/read",{threadId,includeTurns:true},guard)
+    .then(result=>{guard();reconcileSubmissions(threadId,result);})
+    .catch(()=>{/* A read failure gives no evidence that a submitted operation failed. */})
+    .finally(()=>recheckingSubmissions.delete(attempt.reservationId));
 }
 
 function skillDirectory(userId:string){return resolve(workerRoot,skillScope(userId),'runtime');}
@@ -1822,13 +1892,15 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
   const selectedSkills = payload.skills;
   if (selectedSkills !== undefined && (!Array.isArray(selectedSkills) || selectedSkills.some(v => !isRecord(v) || typeof v.id !== "string" || !Number.isSafeInteger(v.revision)))) throw Error("SKILL_SELECTION_INVALID");
   const content = payload.input.map((v: {text:string}) => v.text).join("");
-  if (existing && JSON.stringify((existing as unknown as JsonObject).skills ?? []) !== JSON.stringify(selectedSkills ?? [])) throw Error("SKILL_SUBMISSION_CONFLICT");
-  if (existing && JSON.stringify((existing as unknown as JsonObject).collaborationMode ?? null) !== JSON.stringify(payload.collaborationMode ?? null)) throw Error("COLLABORATION_SUBMISSION_CONFLICT");
+  const fingerprint=requestDigest(payload,refs,steering);
+  if (existing && !isDeepStrictEqual((existing as unknown as JsonObject).skills ?? [],selectedSkills ?? [])) throw Error("SKILL_SUBMISSION_CONFLICT");
+  if (existing && !isDeepStrictEqual((existing as unknown as JsonObject).collaborationMode ?? null,payload.collaborationMode ?? null)) throw Error("COLLABORATION_SUBMISSION_CONFLICT");
   if (existing && existing.content !== content) throw new Error("消息 ID 对应的正文不一致");
+  if (existing?.internalSubmission && existing.internalSubmission.requestDigest!==fingerprint) throw Error("SUBMISSION_CONFLICT: 消息 ID 对应的附件、技能或模型配置不一致");
   if (steering && !refs.length && !content.trim()) throw new Error("消息内容不能为空");
   if (steering && (typeof payload.expectedTurnId !== "string" || !payload.expectedTurnId.trim())) throw new Error("缺少当前 Turn ID，请刷新对话后重试");
   if (steering && Object.keys(payload).some(key => !["threadId", "expectedTurnId", "input", "clientMessageId", "attachments", "skills", "deviceKey"].includes(key))) throw new Error("追加要求不能修改模型或运行配置");
-  if (existing?.status === "sent") return {turn:{id:existing.turnId}, turnId:existing.turnId, ...(steering ? {started:existing.turnId !== existing.expectedTurnId} : {}), submission:existing};
+  if (existing?.status === "sent") return {turn:{id:existing.turnId}, turnId:existing.turnId, ...(steering ? {started:existing.turnId !== existing.expectedTurnId} : {}), submission:publicSubmission(existing)};
   if (existing && existing.status !== "failed") throw new Error("提交结果尚未确认，请先核对历史，勿重复发送");
   if (entries.some((entry) => ["preparing", "submitting", "unknown"].includes(entry.status))) throw new Error("该 Thread 仍有提交待确认，请先核对历史");
   if (refs.length && !agents.get(client.deviceId)?.hello?.agent.capabilities.includes("attachments/v1")) throw new Error("Local Agent 离线或需要升级附件能力");
@@ -1837,13 +1909,24 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
   if (summary.deviceKey && summary.deviceKey !== deviceKey) throw new Error("Thread 来源设备身份不一致");
   if (deviceKey) summary.deviceKey = deviceKey;
   summary.deviceId = client.deviceId;
-  const entry: AttachmentSubmission = {clientMessageId:id, kind:steering ? "steer" : "start", ...(steering ? {expectedTurnId:payload.expectedTurnId as string} : {}), content, attachments:[], status:"preparing"};
+  const entry: TrackedSubmission = {clientMessageId:id, kind:steering ? "steer" : "start", ...(steering ? {expectedTurnId:payload.expectedTurnId as string} : {}), content, attachments:[], status:"preparing",internalSubmission:{requestDigest:fingerprint}};
   if (selectedSkills !== undefined) Object.assign(entry, {skills:selectedSkills});
   if (payload.collaborationMode !== undefined) Object.assign(entry, {collaborationMode:payload.collaborationMode});
   const cancelVersion = turnCancelVersions.get(threadId) ?? 0;
   if (existing) entries.splice(entries.indexOf(existing),1,entry); else entries.push(entry);
   persistState();
   const progress = (stage: string) => send(client.socket, {type:"event", eventType:"attachment.progress", name:"attachment/progress", data:{threadId, clientMessageId:id, stage}, sequence:++sequence});
+  const deadline=new SubmissionDeadline();
+  let dispatched=false;
+  const fail=(error:unknown)=>{
+    if(entry.status==="sent"||!submissionsFor(threadId).includes(entry))return;
+    entry.status=dispatched&&!rejectedBeforeAcceptance(error)?"unknown":"failed";
+    const current=threadSummaryById.get(threadId);
+    if(entry.status==="failed"&&selectedMode&&current?.collaborationMode===selectedMode)current.collaborationMode=previousMode;
+    entry.error=error instanceof Error?error.message:String(error);
+    persistState();
+    if(entry.status==="unknown")recheckUncertainSubmission(threadId);
+  };
   try {
     const binding = refs.length ? await ensureRemoteBinding(client,threadId) : undefined;
     const prepared = await prepareAttachments(refs, client.deviceId, (method, params) => sendAgentRequest(client.deviceId, method, params,{binding}), () => (turnCancelVersions.get(threadId)??0)===cancelVersion && client.socket.readyState === WebSocket.OPEN && entry.status === "preparing" && agents.get(client.deviceId)?.hello?.agent.deviceKey === deviceKey, progress);
@@ -1862,59 +1945,76 @@ async function submitAttachmentTurn(client: ConnectedClient, payload: JsonObject
       const check=()=>{if(entry.status!=="preparing"||client.socket.readyState!==WebSocket.OPEN||(turnCancelVersions.get(threadId)??0)!==cancelVersion)throw Error("CANCELLED: 技能准备已取消");};
       for(const row of selected){check();progress(`正在准备技能 ${row.name}`);const loaded=await prepareSkill(client,row,threadId,check);skillTurn.loads.set(row.name,Promise.resolve(loaded));const {instructions:_body,...resources}=loaded;skillInput.push({type:"skill",name:row.name,path:skills.nativePath(skillDirectory(client.userId),row)},{type:"text",text:`Selected skill resources: ${JSON.stringify(resources)}`});}
     } else if(Array.isArray(selectedSkills)&&selectedSkills.length) throw Error("SKILL_RUNTIME_UPGRADE_REQUIRED");
-    const checkSubmission = () => { if ((turnCancelVersions.get(threadId) ?? 0) !== cancelVersion || client.socket.readyState !== WebSocket.OPEN || agents.get(client.deviceId)?.hello?.agent.deviceKey !== deviceKey) throw new Error("SUBMISSION_CANCELLED: 当前任务已停止或连接变化，消息未发送"); };
+    let checkWorker:(()=>void)|undefined;
+    const checkSubmission = () => {
+      deadline.check();
+      if(entry.status==="failed"||!submissionsFor(threadId).includes(entry)||(turnCancelVersions.get(threadId)??0)!==cancelVersion||client.socket.readyState!==WebSocket.OPEN||agents.get(client.deviceId)?.hello?.agent.deviceKey!==deviceKey)
+        throw new Error("SUBMISSION_CANCELLED: 当前任务已停止或连接变化，消息未发送");
+      checkWorker?.();
+    };
+    checkWorker=await prepareThreadForDispatch(client,threadId,checkSubmission);
     checkSubmission();
-    if (selectedMode) {
-      if (selectedMode === "plan") await pauseThreadGoal(client.userId,threadId);
-      checkSubmission();
-      summary.collaborationMode = selectedMode;
-    }
-    entry.status = "submitting";
-    persistState();
-    progress("正在提交中央模型");
+    if (selectedMode==="plan")await pauseThreadGoal(client.userId,threadId);
+    checkSubmission();
+    progress("正在等待中央模型执行");
+    deadline.arm(false);
     // Platform fields are consumed here. Client paths never become localImage.path.
     const { attachments: _attachments, clientMessageId: _id, deviceKey: _deviceKey, skills:_skills, permissionMode:_permissionMode, ...upstream } = payload;
-    const input = [...payload.input, ...skillInput, {type:"text",text:`[platform-message:${id}]`}, ...prepared.input];
-    if(!steering&&skillUsers.has(client.userId))pendingSkillTurns.set(threadId,skillTurn);
+    const input = [...payload.input, ...skillInput, submissionMarker(id), ...prepared.input];
+    const dispatch=(method:string,params:JsonObject):Promise<unknown>=>{
+      checkSubmission();
+      if(method==="thread/read"){
+        // steerOrStart only reads after the native side explicitly rejected the steer.
+        // Any fallback is a new dispatch, with its own reservation and acknowledgement.
+        dispatched=false;
+        entry.status="preparing";
+        delete entry.internalSubmission!.attempt;
+        persistState();
+        deadline.arm(false);
+        return bridge.request(method,params,checkSubmission);
+      }
+      if(method!=="turn/start"&&method!=="turn/steer")throw Error("SUBMISSION_METHOD_INVALID");
+      const beforeDispatch=(stamp:DispatchStamp)=>{
+        checkSubmission();
+        const current=threadSummaryById.get(threadId)!;
+        const previous=entry.expectedTurnId??entries.findLast(other=>other.status==="sent"&&other.turnId)?.turnId;
+        recordDispatch(entry,stamp,method,params.input as unknown[],previous);
+        delete current.awaitingFirstTurn;
+        if(selectedMode)current.collaborationMode=selectedMode;
+        persistState();
+        if(method==="turn/start"&&skillUsers.has(client.userId))pendingSkillTurns.set(threadId,skillTurn);
+        progress("正在提交中央模型");
+        deadline.arm(true);
+        dispatched=true;
+      };
+      return bridge.request(method,params,checkSubmission,beforeDispatch);
+    };
     const upstreamTask = steering
-      ? steerOrStart((method, params) => {
-          if(method==="turn/start"&&skillUsers.has(client.userId))pendingSkillTurns.set(threadId,skillTurn);
-          return bridge.request(method, params, checkSubmission);
-        }, {threadId, expectedTurnId:payload.expectedTurnId as string, input}, () => (turnCancelVersions.get(threadId) ?? 0) !== cancelVersion)
+      ? steerOrStart(dispatch, {threadId, expectedTurnId:payload.expectedTurnId as string, input}, () => (turnCancelVersions.get(threadId) ?? 0) !== cancelVersion)
         .then(result => ({turn:{id:result.turnId}, turnId:result.turnId, started:result.started}))
-      : bridge.request("turn/start", {...upstream, input:[...input, {type:"text",text:`Platform file output support: native image generation is ${imageUsers.has(client.userId)?'available through image_gen.imagegen; only inline conversation references are accepted':'unavailable for this runtime/account'}; existing saved artifacts remain supported. Verify real client paths with device_list_outputs before claiming save success. If that tool is absent in this older thread, call device_exec with program='codexia.files' and args=['list_outputs','{}']. The same broker operation supports paths, write_text, publish and copy with a JSON parameters string. Never use a native image-generation savedPath (central path) as a client path.`}]}, checkSubmission);
+      : dispatch("turn/start", {...upstream, input:[...input, {type:"text",text:`Platform file output support: native image generation is ${imageUsers.has(client.userId)?'available through image_gen.imagegen; only inline conversation references are accepted':'unavailable for this runtime/account'}; existing saved artifacts remain supported. Verify real client paths with device_list_outputs before claiming save success. If that tool is absent in this older thread, call device_exec with program='codexia.files' and args=['list_outputs','{}']. The same broker operation supports paths, write_text, publish and copy with a JSON parameters string. Never use a native image-generation savedPath (central path) as a client path.`}]});
     const task = upstreamTask.then((result) => {
       const turn = isRecord(result) && isRecord(result.turn) ? result.turn : undefined;
-      if (typeof turn?.id !== "string") throw new Error("App Server 未返回 turn.id，需核对历史");
+      if (typeof turn?.id !== "string"||!turn.id) throw new Error("App Server 未返回 turn.id，需核对历史");
+      if(entry.turnId&&entry.turnId!==turn.id)throw Error("SUBMISSION_TURN_MISMATCH: 回执与历史不一致，请核对");
       if(skillUsers.has(client.userId)&&!stoppedNativeTurns.has(`${threadId}:${turn.id}`)){
         const current=turnSkillLoads.get(`${threadId}:${turn.id}`);
         if(steering&&current){for(const [name,row] of skillTurn.catalog)current.catalog.set(name,row);for(const [name,loaded] of skillTurn.loads)current.loads.set(name,loaded);}
         else turnSkillLoads.set(`${threadId}:${turn.id}`,skillTurn);
       }
       entry.status="sent"; entry.turnId=turn.id; delete entry.error; persistState();
-      return {...(isRecord(result)?result:{}),submission:entry};
+      return {...(isRecord(result)?result:{}),submission:publicSubmission(entry)};
     }).catch((error: unknown) => {
       // A definitive rejection may arrive after the UI's submission deadline.
       // Persist it so status reconciliation can unlock the retained draft.
-      if (entry.status !== "sent" && error instanceof Error && /^(App Server request failed:|SUBMISSION_CANCELLED:|WORKER_STOPPING:)/.test(error.message)) {
-        if (selectedMode && summary.collaborationMode === selectedMode) summary.collaborationMode = previousMode;
-        entry.status = "failed";
-        entry.error = error.message;
-        persistState();
-      }
+      if(entry.status==="unknown"&&rejectedBeforeAcceptance(error))fail(error);
       throw error;
     }).finally(()=>{if(pendingSkillTurns.get(threadId)===skillTurn)pendingSkillTurns.delete(threadId);});
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([task,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Turn 提交超时，结果未知，请核对历史")),50_000);})]);
-    } finally {if(timer) clearTimeout(timer);}
+    return await Promise.race([task,deadline.expired]);
   } catch (error) {
-    const explicitRejection = error instanceof Error && /^(SUBMISSION_CANCELLED:|App Server request failed:|MODEL_|TURN_LIMIT:|THREAD_BUSY:|WORKER_(CAPACITY|REQUEST_LIMIT|RESTART_BACKOFF|STOPPING):)/.test(error.message);
-    if (entry.status !== "sent") entry.status = entry.status === "submitting" && !explicitRejection ? "unknown" : "failed";
-    if (entry.status === "failed" && selectedMode && summary.collaborationMode === selectedMode) summary.collaborationMode = previousMode;
-    entry.error = error instanceof Error ? error.message : String(error);
-    persistState(); throw error;
-  }
+    fail(error);
+    throw error;
+  } finally {deadline.close();}
 }
 
 function deviceOperationMethod(operation: GatewayRequest["operation"]): AgentRpcMethod | undefined {
@@ -2232,37 +2332,6 @@ function assertOwnedThread(client: ConnectedClient, payload: JsonObject): void {
   }
 }
 
-function filterOwnedThreads(result: unknown, ownedThreadIds: Set<string>, userId: string, archivedOnly = false): unknown {
-  if (!isRecord(result)) return result;
-  const known = [...threadSummaryById.entries()]
-    .filter(([id]) => ownedThreadIds.has(id) && threadOwnerById.get(id) === userId)
-    .map(([, summary]) => summary);
-  const filter = (value: unknown): unknown[] => {
-    const visible = (Array.isArray(value)
-      ? value.filter((item) => isRecord(item) && typeof item.id === "string" && ownedThreadIds.has(item.id))
-      : []).map((item) => {
-        const current = isRecord(item) && typeof item.id === "string" ? threadSummaryById.get(item.id) : undefined;
-        const merged = { ...(current ?? {}), ...(isRecord(item) ? item : {}) };
-        // Archive state is owned by the gateway mutation path. App Server list
-        // responses do not consistently echo these fields, so a refresh must
-        // not silently resurrect a locally archived conversation.
-        if (current && Object.hasOwn(current, "isArchived")) merged.isArchived = current.isArchived;
-        if (current && Object.hasOwn(current, "archivedAt")) merged.archivedAt = current.archivedAt;
-        if (current?.clientProject) merged.clientProject = current.clientProject;
-        return merged;
-      });
-    const visibleIds = new Set(visible.map((item) => isRecord(item) && typeof item.id === "string" ? item.id : ""));
-    return [...visible, ...known.filter((item) => typeof item.id === "string" && !visibleIds.has(item.id))]
-      .filter((item) => {
-        const archived = item.isArchived === true || typeof item.archivedAt === "string";
-        return archivedOnly ? archived : !archived;
-      });
-  };
-  if (Array.isArray(result.data)) return { ...result, data: filter(result.data) };
-  if (Array.isArray(result.threads)) return { ...result, threads: filter(result.threads) };
-  return result;
-}
-
 /** Never expose the central worker's filesystem metadata as a client workspace. */
 function sanitizeThreadMetadata(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sanitizeThreadMetadata);
@@ -2271,7 +2340,7 @@ function sanitizeThreadMetadata(value: unknown): unknown {
   if(value.type==="imageGeneration") return {type:"imageGeneration",id:value.id,status:value.status,failure:value.failure};
   const sanitized: JsonObject = {};
   for (const [key, nested] of Object.entries(value)) {
-    if (["cwd", "workingDirectory", "workspaceRoot", "workspacePath", "clientProject", "environments", "runtimeWorkspaceRoots"].includes(key)) continue;
+    if (["cwd", "workingDirectory", "workspaceRoot", "workspacePath", "clientProject", "environments", "runtimeWorkspaceRoots", "internalSubmission"].includes(key)) continue;
     if (["url", "image_url", "imageUrl"].includes(key) && typeof nested === "string" && nested.startsWith("data:image/")) continue;
     sanitized[key] = ["message", "error"].includes(key) && typeof nested === "string" ? explainRuntimeError(nested) : sanitizeThreadMetadata(nested);
   }
@@ -2289,23 +2358,6 @@ function sanitizeThreadMetadata(value: unknown): unknown {
     }
   }
   return sanitized;
-}
-
-function rememberListedThreads(userId: string, result: unknown): void {
-  if (!isRecord(result)) return;
-  const values = Array.isArray(result.data) ? result.data : Array.isArray(result.threads) ? result.threads : [];
-  let changed = false;
-  for (const value of values) {
-    if (!isRecord(value) || typeof value.id !== "string") continue;
-    if (threadOwnerById.get(value.id) !== userId) continue;
-    const current = threadSummaryById.get(value.id) ?? {};
-    const next = { ...current, ...(sanitizeThreadMetadata(value) as JsonObject) };
-    if (Object.hasOwn(current, "isArchived")) next.isArchived = current.isArchived;
-    if (Object.hasOwn(current, "archivedAt")) next.archivedAt = current.archivedAt;
-    threadSummaryById.set(value.id, next);
-    changed = true;
-  }
-  if (changed) persistState();
 }
 
 function isMissingRolloutError(error: unknown): boolean {
