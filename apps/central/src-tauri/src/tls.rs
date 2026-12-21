@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 //! Native-only TLS material validation. No network connections or OS trust changes.
 
-// Synthetic public test material generated locally for these tests. These private
-// keys never protected a real account or deployment. The explicitly ignored
-// lifecycle QA may bind a synthetic loopback-only server with this material.
+// Fixed public fixtures are only for tests pinned to AT. A loopback service
+// needs its own short-lived certificate and must use the real clock.
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod certificate_tests {
     use super::*;
@@ -16,9 +15,55 @@ mod certificate_tests {
         }
         temp
     }
+    fn fresh_service_bundle() -> Bundle {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose,
+        };
+        use time::{Duration, OffsetDateTime};
+        let now = OffsetDateTime::now_utc();
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name
+            .push(DnType::CommonName, "YuanZhou isolated fixture CA");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca.not_before = now - Duration::minutes(5);
+        ca.not_after = now + Duration::days(3);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+        let issuer = Issuer::new(ca, ca_key);
+        let host = "central-test.invalid";
+        let mut leaf = CertificateParams::new(vec![host.into(), "127.0.0.1".into()]).unwrap();
+        leaf.distinguished_name.push(DnType::CommonName, host);
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf.not_before = now - Duration::minutes(5);
+        leaf.not_after = now + Duration::days(2);
+        let key = KeyPair::generate().unwrap();
+        Bundle {
+            schema_version: 1,
+            chain_pem: leaf.signed_by(&key, &issuer).unwrap().pem(),
+            key_pem: key.serialize_pem(),
+            ca_pem,
+        }
+    }
+
+    #[test]
+    fn service_fixture_uses_real_time_and_an_isolated_issuer() {
+        let first = fresh_service_bundle();
+        let second = fresh_service_bundle();
+        assert!(checked(&first, URL, now()).is_ok());
+        assert!(checked(&first, "wss://127.0.0.1:14523/ws", now()).is_ok());
+        assert!(checked(&first, "wss://other.invalid:14523/ws", now()).is_err());
+        assert!(checked(&first, URL, now() + 3 * 86_400_000).is_err());
+        assert_ne!(first.ca_pem, second.ca_pem);
+        assert_ne!(first.chain_pem, second.chain_pem);
+    }
+
+    #[cfg(windows)]
     pub(crate) fn store_service_fixture(app_data: &Path) -> String {
         let root = crate::config::resource_root(app_data, true).unwrap();
-        let bytes = Zeroizing::new(serde_json::to_vec(&bundle()).unwrap());
+        let bytes = Zeroizing::new(serde_json::to_vec(&fresh_service_bundle()).unwrap());
         platform_security::central_secret_store::create(&root, NAMESPACE, &bytes).unwrap()
     }
     const CA: &str = "-----BEGIN CERTIFICATE-----\nMIIBtTCCAVugAwIBAgIUJ6HbdMSWegM0epZSBEbvFgNfHPwwCgYIKoZIzj0EAwIw\nKDEmMCQGA1UEAwwdQ2VudHJhbCBUTFMgU3ludGhldGljIFVuaXQgQ0EwHhcNMjYw\nOTEwMDYyMzA1WhcNMjYxMDEwMDYyMzA1WjAoMSYwJAYDVQQDDB1DZW50cmFsIFRM\nUyBTeW50aGV0aWMgVW5pdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABELQ\ncNrzjwv8ZrzFPN8OCbaIS4jCWsaeRJ7kC8x44Px29uFTompNtlGpVrWwcRk4zX8t\nhj9564Oz7mzJ1sfK/G2jYzBhMB0GA1UdDgQWBBQRAd159yPPAx6NFuE9L/QMwx82\n8DAfBgNVHSMEGDAWgBQRAd159yPPAx6NFuE9L/QMwx828DAPBgNVHRMBAf8EBTAD\nAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDAgNIADBFAiEAwziJvMaEnGgp\n4EF48T2bazjm8f5xtD5jnjRfY50Np3kCIG7lzaYScMNh4BdOy8MUApzhBUUFyCpJ\nCREm1WKzlXsX\n-----END CERTIFICATE-----\n";
@@ -231,6 +276,14 @@ mod certificate_tests {
             std::path::PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA is required"));
         assert!(appdata.is_absolute(), "APPDATA must be absolute");
         let root = appdata.join(PROFILE);
+        // Only reuse this exact QA profile. Never replace a pre-existing certificate.
+        let marker = root.join("resource-qa-fingerprint");
+        let fingerprint = |bundle: &Bundle| {
+            let mut hash = Sha256::new();
+            hash.update(bundle.ca_pem.as_bytes());
+            hash.update(bundle.chain_pem.as_bytes());
+            format!("{:x}", hash.finalize())
+        };
         assert_eq!(root.parent(), Some(appdata.as_path()));
         assert_eq!(root.file_name().and_then(|s| s.to_str()), Some(PROFILE));
         let data_directory = root.join("central-data").to_string_lossy().into_owned();
@@ -255,17 +308,18 @@ mod certificate_tests {
                 "Existing QA profile differs; refusing to alter it"
             );
             let stored = load_bundle(&root, &saved.tls.certificate_id).unwrap();
-            assert!(
-                stored.schema_version == 1
-                    && stored.chain_pem == SERVER
-                    && stored.key_pem == KEY
-                    && stored.ca_pem == CA,
+            assert_eq!(
+                fs::read_to_string(&marker)
+                    .expect("Missing QA marker, refusing to alter this profile"),
+                fingerprint(&stored),
                 "Existing QA certificate differs; refusing to alter it"
             );
             inspect_stored(&root, &saved).unwrap();
             return;
         }
-        let fixture = bundle();
+        use std::io::Write;
+        assert!(!marker.try_exists().unwrap(), "Unexpected QA marker");
+        let fixture = fresh_service_bundle();
         verify(&fixture, CLIENT_URL, "synthetic-qa", None, now()).unwrap();
         let bytes = Zeroizing::new(serde_json::to_vec(&fixture).unwrap());
         let resource_root = config::resource_root(&root, true).unwrap();
@@ -273,6 +327,10 @@ mod certificate_tests {
             .unwrap();
         let stored = load_bundle(&root, &id).unwrap();
         verify(&stored, CLIENT_URL, &id, None, now()).unwrap();
+        fs::File::create_new(&marker)
+            .unwrap()
+            .write_all(fingerprint(&stored).as_bytes())
+            .unwrap();
         config::save(
             &root,
             "prepare-resource-ui-qa-20260910".into(),
