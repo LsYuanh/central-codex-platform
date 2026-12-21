@@ -29,7 +29,15 @@ type ActiveTurn = {
   startedBeforeResponse:Set<string>;
   completedBeforeResponse:Set<string>;
 };
-type Worker = {userId:string; epoch:string; bridge?:WorkerBridge; starting?:Promise<WorkerBridge>; cancelStart?:()=>void; startTimer?:NodeJS.Timeout; stopping:boolean; exitConfirmed?:boolean; calls:number; queued:number; touched:number; turns:Map<string,ActiveTurn>; previousTurn:Map<string,string>; goals:Set<string>; pendingGoals:Set<string>};
+type Worker = {
+  userId:string; epoch:string; bridge?:WorkerBridge; starting?:Promise<WorkerBridge>; cancelStart?:()=>void;
+  startTimer?:NodeJS.Timeout; stopping:boolean; exitConfirmed?:boolean; recycling?:boolean; protectedUntil?:number;
+  requests:FairAdmission; calls:number; queued:number; touched:number; turns:Map<string,ActiveTurn>;
+  previousTurn:Map<string,string>; goals:Set<string>; pendingGoals:Set<string>;
+};
+// Allow ordinary bursts to finish, and let a newly rotated process serve
+// the follow-up RPCs of initialization/recovery before another handoff.
+const HANDOFF_GRACE_MS=750;
 function reserve(pendingStart=false,tracked=false):ActiveTurn {
   return {reservationId:randomUUID(),pendingStart,tracked,startedBeforeResponse:new Set(),completedBeforeResponse:new Set()};
 }
@@ -60,6 +68,7 @@ export class WorkerManager {
   private readonly capacityWaiters=new Set<()=>void>();
   private readonly workerAdmissions=new FairAdmission();
   private readonly turnAdmissions=new FairAdmission();
+  private yielding?:Worker;
   private readonly waitingSince=new Map<symbol,number>();
   private trackWait(){
     const id=Symbol();this.waitingSince.set(id,Date.now());
@@ -105,7 +114,7 @@ export class WorkerManager {
     const starting=new Promise<WorkerBridge>((resolve,reject)=>{resolveStart=resolve;rejectStart=reject;});
     // Eager legacy construction or a cancelled startup may have no waiter yet.
     void starting.catch(()=>{});
-    const worker:Worker={userId:key,epoch:randomUUID(),starting,stopping:false,calls:0,queued:0,touched:Date.now(),turns:new Map(),previousTurn:new Map(),goals:new Set(),pendingGoals:new Set(),
+    const worker:Worker={userId:key,epoch:randomUUID(),starting,stopping:false,requests:new FairAdmission(),calls:0,queued:0,touched:Date.now(),turns:new Map(),previousTurn:new Map(),goals:new Set(),pendingGoals:new Set(),
       cancelStart:()=>rejectStart(Error("WORKER_STOPPING: startup cancelled; operation was not sent"))};
     // Reserve before invoking an async factory: both capacity and same-user
     // single-flight admission include workers whose bridge does not exist yet.
@@ -198,33 +207,70 @@ export class WorkerManager {
       this.capacityWaiters.add(finish);
     });
   }
+  private canYield(w:Worker){
+    return !w.stopping&&!w.starting&&w.bridge?.alive&&!w.goals.size&&!w.pendingGoals.size&&
+      (w.protectedUntil??0)<=Date.now()&&![...w.turns.values()].some(t=>t.unacknowledged);
+  }
+  private needsWorker(owner:string,control:boolean,newTurn:boolean,tid?:string){
+    const w=this.workers.get(owner);
+    if(!w||w.recycling)return true;
+    // Keep inspection, continuation and cancellation available throughout
+    // an active turn. Stop extending the queue with fresh turns first.
+    if(w!==this.yielding||control||tid&&w.turns.has(tid)||!newTurn&&w.turns.size)return false;
+    if(!this.canYield(w)||this.workers.size<this.options.maxWorkers||
+       !this.workerAdmissions.hasWaiting(other=>!this.workers.has(other))){
+      this.yielding=undefined;
+      return false;
+    }
+    return true;
+  }
+  private makeRoom(){
+    if(this.workers.size<this.options.maxWorkers)return;
+    const all=[...this.workers.values()];
+    if(all.some(w=>w.stopping))return;
+    const candidates=all.filter(w=>this.canYield(w))
+      .sort((a,b)=>a.turns.size-b.turns.size||a.calls+a.queued-b.calls-b.queued||a.touched-b.touched);
+    const next=candidates[0];
+    if(!next)return;
+    if(!next.calls&&!next.queued&&!next.turns.size){
+      this.yielding=undefined;
+      next.recycling=true;
+      this.stop(next,true);
+    }else if((!this.yielding||!this.canYield(this.yielding)||this.yielding.turns.size&&!next.turns.size)&&
+             this.workerAdmissions.hasWaiting(owner=>!this.workers.has(owner),HANDOFF_GRACE_MS)){
+      // A continuous stream of reads can keep even an otherwise idle worker
+      // pinned forever. Hold NEW work outside one worker, drain everything
+      // it has admitted, then wait for confirmed exit before reusing its slot.
+      this.yielding=next;
+    }
+  }
   private async request(userId:string,method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=false,workClass:WorkClass="interactive"):Promise<unknown>{
     if(this.updateQuiesced)throw Error('CENTRAL_UPDATING: reconnect after the central runtime update');
     guard?.();
     const owner=this.key(userId);
-    if(!this.workers.has(owner)){
+    const tid=record(params)&&typeof params.threadId==="string"?params.threadId:undefined;
+    const activatingGoal=method==="thread/goal/set"&&record(params)&&params.status==="active";
+    const control=["turn/interrupt","thread/goal/set","thread/goal/clear"].includes(method);
+    const needsWorker=()=>this.needsWorker(owner,control&&!activatingGoal,method==="turn/start"||activatingGoal,tid);
+    let waited=false;
+    if(needsWorker()){
       const done=this.trackWait();
       const ticket=this.workerAdmissions.enter(owner,workClass,()=>!this.workers.has(owner)&&this.workers.size<this.options.maxWorkers);
       try{
-        while(!this.workers.has(owner)){
+        while(needsWorker()){
           guard?.();
           if(ticket.take())break;
-          if(this.workers.size>=this.options.maxWorkers && ![...this.workers.values()].some(w=>w.stopping)){
-            const idle=[...this.workers.values()].filter(w=>!w.stopping&&!w.starting&&!w.calls&&!w.queued&&!w.turns.size).sort((a,b)=>a.touched-b.touched)[0];
-            if(idle)this.stop(idle,true);
-          }
+          if(!this.workers.has(owner))this.makeRoom();
+          waited=true;
           await this.waitForCapacity(guard);
         }
       }finally{ticket.leave();done();this.changed();}
     }
-    const w=this.get(userId);
-    const tid=record(params)&&typeof params.threadId==="string"?params.threadId:undefined;
+    const fresh=!this.workers.has(owner),w=this.get(userId);
     let reserved:ActiveTurn|undefined;
-    const activatingGoal=method==="thread/goal/set"&&record(params)&&params.status==="active";
     // A queued request pins the Worker. Control requests do not compete with
     // execution slots and a blocked owner cannot hold up other eligible users.
     const needsTurn=()=>!!((method==="turn/start"||activatingGoal)&&tid&&this.options.perUser&&!w.turns.has(tid));
-    const control=["turn/interrupt","thread/goal/set","thread/goal/clear"].includes(method);
     const callReady=()=>control||w.calls<this.options.maxRequests;
     const turnReady=()=>w.turns.size<this.options.perUserTurns&&[...this.workers.values()].reduce((n,item)=>n+item.turns.size,0)<this.options.totalTurns;
     const done=this.trackWait();
@@ -233,6 +279,10 @@ export class WorkerManager {
       guard?.();
       if(this.closed||this.updateQuiesced||w.stopping||this.workers.get(owner)!==w)throw Error("WORKER_STOPPING: queued operation was not sent");
     };
+    // Queue ordinary reads too. Otherwise a hot polling loop can repeatedly
+    // take the last RPC slot before an older waiter has a chance to awaken.
+    // RPC priority is local. Only turns participate in global user rotation.
+    const rpc=w.requests.enter(owner,workClass,()=>!w.stopping&&this.workers.get(owner)===w&&callReady()&&(!needsTurn()||turnReady()));
     let ticket:ReturnType<FairAdmission["enter"]>|undefined;
     let newGoalReservation=false;
     try{
@@ -242,9 +292,9 @@ export class WorkerManager {
         if(this.options.perUser&&method==="turn/start"&&tid&&active&&(!w.goals.has(tid)||active.id||active.pendingStart))
           throw Error("THREAD_BUSY: an active or unknown turn must be reconciled before starting another");
         if(needsTurn()){
-          ticket??=this.turnAdmissions.enter(owner,workClass,()=>!w.stopping&&this.workers.get(owner)===w&&needsTurn()&&callReady()&&turnReady());
-          if(ticket.take())break;
-        }else if(callReady())break;
+          ticket??=this.turnAdmissions.enter(owner,workClass,()=>needsTurn()&&rpc.isFirst());
+          if(callReady()&&turnReady()&&ticket.take())break;
+        }else if(control||rpc.isFirst())break;
         await this.waitForCapacity(queuedGuard);
       }
       if((method==="turn/start"||activatingGoal)&&tid){
@@ -253,7 +303,7 @@ export class WorkerManager {
         if(activatingGoal){w.goals.add(tid);w.pendingGoals.add(tid);}
       }
       w.calls++;
-    }finally{ticket?.leave();done();w.queued--;this.changed();}
+    }finally{ticket?.leave();rpc.leave();done();w.queued--;this.changed();}
     let dispatched=false;
     try{
       const bridge=w.bridge??await w.starting!;
@@ -293,7 +343,11 @@ export class WorkerManager {
         reserved.unacknowledged=true;
       }
       throw error;
-    }finally{w.calls--;w.touched=Date.now();this.changed();}
+    }finally{
+      w.calls--;w.touched=Date.now();
+      if(fresh&&waited)w.protectedUntil=w.touched+HANDOFF_GRACE_MS;
+      this.changed();
+    }
   }
   /** Called only for a uniquely matched, persisted user input in native history.
    * A receipt may outlive its Worker or arrive after a newer submission has started. */
@@ -397,7 +451,11 @@ export class WorkerManager {
     if(worker?.bridge!==bridge)return;
     worker.exitConfirmed=true;
     worker.turns.clear();worker.goals.clear();worker.pendingGoals.clear();worker.previousTurn.clear();
-    if(this.options.perUser){this.workers.delete(key);this.retryAfter.set(key,Date.now()+this.options.cooldownMs);}
+    if(this.yielding===worker)this.yielding=undefined;
+    if(this.options.perUser){
+      this.workers.delete(key);
+      if(!worker.recycling)this.retryAfter.set(key,Date.now()+this.options.cooldownMs);
+    }
     this.changed();
   }
   private reap(){
@@ -417,9 +475,14 @@ export class WorkerManager {
   get enforcedRuntimeReady(){const entries=[...this.workers.values()];return entries.length>0&&entries.every(w=>!w.stopping&&w.bridge?.enforcedRuntimeReady);}
   private stop(w:Worker,idle=false){if(w.stopping)return;w.stopping=true;if(w.startTimer)clearTimeout(w.startTimer);w.startTimer=undefined;w.cancelStart?.();w.bridge?.close(idle);}
   stopUser(userId:string){const w=this.workers.get(this.key(userId));if(w)this.stop(w);}
-  close(){if(this.closed)return;this.closed=true;clearInterval(this.timer);for(const w of this.workers.values()){
-    try{this.stop(w);}catch{/* Keep every failed stop reserved and continue stopping the others. */}
-  }}
+  close(){
+    if(this.closed)return;
+    this.closed=true;clearInterval(this.timer);
+    for(const w of this.workers.values()){
+      try{this.stop(w);}catch{/* Keep every failed stop reserved and continue stopping the others. */}
+    }
+    this.changed();
+  }
   private changed(){for(const notify of this.exitWaiters)notify();for(const notify of this.capacityWaiters)notify();}
   /** Closing a bridge is not exit evidence. A deadline never frees a stopping slot. */
   drain(timeoutMs=20_000):Promise<void>{

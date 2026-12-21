@@ -25,6 +25,7 @@ use tokio::{
 use tokio_tungstenite::{client_async_tls_with_config, tungstenite::Message};
 mod attachments;
 mod command_output;
+mod document_ocr;
 mod documents;
 mod local_voice;
 mod outputs;

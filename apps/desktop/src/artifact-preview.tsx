@@ -62,7 +62,12 @@ export function ArtifactPreview({page,tr}:{page:Page;tr:Translate}){
   const rich=["md","markdown","html","htm","doc","docx","ppt","pptx","xls","xlsx"].includes(ext);
   return <div className="artifact-preview" data-testid="artifact-preview">
     {page.preview?.mime==="image/png"&&<img src={"data:image/png;base64,"+page.preview.data} alt={tr("已核对版本的本机预览","Verified local preview")}/>}
-    {page.scanned&&<p>{tr("此页没有可提取文字。显示 PDF 页面图像，尚未进行文字识别。","This page has no extractable text. Showing the page image without OCR.")}</p>}
+    {page.scanned&&!page.ocr&&<p>{tr("此页没有可提取文字。显示 PDF 页面图像，尚未进行文字识别。","This page has no extractable text. Showing the page image without OCR.")}</p>}
+    {page.ocr&&<section data-testid="artifact-ocr" aria-live="polite">
+      <strong>{tr("本机识别结果","Local OCR result")} · {page.ocr.language}</strong>
+      <p>{page.ocr.text.trim()?tr("识别可能有误，请对照原件。","Compare the recognized text with the original."):tr("未识别到文字。可换一种语言重试。","No text detected. Try another language.")}</p>
+      {page.ocr.text&&<pre>{page.ocr.text}</pre>}
+    </section>}
     {page.representation==="external"&&<p>{tr("请导出后用本机播放器查看。","Export this revision and open it in a local player.")}</p>}
     {page.sectionKind!=="page"&&page.sectionKind!=="file"&&<p>{tr("结构化提取预览。复杂版式、图表和嵌入对象可能缺失，公式未重算。请用本机应用核对原件。","Structured preview. Layout, charts and embedded objects may be missing. Formulas are not recalculated. Verify the original in a local app.")}</p>}
     {["html","htm","svg"].includes(ext)&&<p>{tr("静态预览，已排除脚本、外部资源及交互。","Static preview. Scripts, external resources and interactions are excluded.")}</p>}

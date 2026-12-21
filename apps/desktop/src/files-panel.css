@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.wb-files form small,.wb-files .file-meta { font-size:12px; color:var(--ink-muted); }
+.wb-files .file-meta,.wb-files .file-changes { margin:5px 0; }
+.wb-files .file-watch { justify-content:space-between; }
+.wb-files .file-watch label,.wb-files .file-editor label { display:flex; align-items:center; gap:5px; }
+.wb-files .file-watch input[type=checkbox] { margin:0; }
+.wb-files .file-stale,.wb-files .file-offline {
+  border-left:3px solid var(--ink-muted);
+  padding:6px 9px;
+  margin:10px 0;
+  background:var(--surface);
+}
+.wb-files .file-editor select { flex:1 0 118px; }
+.wb-files .file-editor input[type=number] { width:72px; }
+.wb-files .wb-confirm code { white-space:pre-wrap; overflow-wrap:anywhere; }
+.wb-files pre:focus-visible { outline:2px solid var(--send-accent); outline-offset:2px; }
+@media (pointer:coarse) {
+  .wb .wb-files button:not(.button-primary),.wb-files .file-watch label,
+  .wb-files .file-editor select,.wb-files .file-editor input[type=number] { min-height:44px; }
+}

@@ -9,9 +9,9 @@ import {fileURLToPath} from 'node:url';
 
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const [suite='core',...options]=process.argv.slice(2);
-const suites=['core','gateway','profile','windows','desktop'];
+const suites=['core','gateway','profile','endurance','windows','desktop'];
 if(suite==='--help'){
-  console.log('npm run verify:v1 -- [core|gateway|profile|windows|desktop] [--en]\nSee docs/开发指南.md for prerequisites. Windows runs are serial.');
+  console.log('npm run verify:v1 -- [core|gateway|profile|endurance|windows|desktop] [--en]\nSee docs/开发指南.md for prerequisites. Windows runs are serial.');
   process.exit(0);
 }
 assert(suites.includes(suite)&&(!options.length||(suite==='desktop'&&options.length===1&&options[0]==='--en')),'Unexpected suite or arguments. Run with --help.');
@@ -30,6 +30,8 @@ if(suite==='core'){
   series(['harness-state-smoke','device-approvals-smoke','thread-pagination-client-smoke','v1-shortcuts','v1-browser-client',
     'v1-terminal-client','v1-voice-client','worker-manager-smoke','worker-manager-drain-smoke',
     'worker-manager-start-timeout-smoke','capacity-policy-smoke']);
+} else if(suite==='endurance'){
+  smoke('v1-worker-endurance');
 } else if(suite==='profile'){
   smoke('v1-state-profile');
 } else if(suite==='gateway'){
@@ -45,7 +47,7 @@ if(suite==='core'){
   await access(env.AGENT_SMOKE_BINARY);
   if(suite==='windows'){
     await access(resolve(root,'target/debug/examples/central-live-client.exe'));
-    series(['v1-deferred-ui','markdown-ui-smoke']);
+    series(['v1-deferred-ui','markdown-ui-smoke','harness-workspace-smoke','document-capacity-smoke','v1-git-hosting']);
     series(['v1-capabilities','v1-device-smoke','v1-multi-device','v1-git-smoke','v1-git-worktree-smoke',
       'v1-terminal-agent','v1-extensions-agent','v1-artifacts-smoke','v1-browser-agent','v1-voice-agent',
       'client-update-session-smoke','skills-smoke','project-gateway-smoke','harness-gateway-smoke',
@@ -59,7 +61,7 @@ if(suite==='core'){
     }
     for(const name of ['thread-pagination-ui-smoke','v1-sidebar-window','v1-task-reconnect-ui','agent-panel-ui-smoke','v1-history-action-ui',
       'v1-schedule-ui','v1-model-ui','v1-attachment-ui','v1-git-ui-smoke','v1-terminal-ui','v1-artifacts-ui-smoke',
-      'v1-browser-ui','v1-computer-ui-smoke','v1-commands-ui','v1-voice-ui','v1-extensions-ui','v1-memory-ui'])
+      'v1-ocr-ui','v1-files-ui','v1-browser-ui','v1-computer-ui-smoke','v1-commands-ui','v1-voice-ui','v1-extensions-ui','v1-memory-ui'])
       smoke(name,'--native',...options);
   }
 }

@@ -12,6 +12,9 @@
 
 ## 产物与设备回执（2026-12-21，开发分支）
 
+- `file/read_document`、读取 PDF 的 `file/read_text` 以及图片或 PDF 产物预览可返回 `ocrLanguages`。只有该列表非空时才可申请 `ocrLanguage` 为 `auto` 或已安装的语言标签，页码 `section` 从 1 开始，识别请求的 `offset` 须为 0。使用同一来源版本，结果在 `ocr.engine`、`ocr.language`、`ocr.text` 和 `ocr.untrusted`，不覆盖原 `content`。旧版返回没有 `ocr` 时不能推定识别成功。单独请求文字识别不会附带 `image`，显式 `render:true` 才同时返回页图。工作台的 `preview` 仍用于展示原图。
+- `artifacts.create` 从既有 PDF 修订按范围导出文本、Markdown 或 DOCX 时，可选 `ocrLanguage`。只识别无文字层的页面。`origin.ocrSections` 记录识别出的页、语言和引擎，未提取到文字的页仍在 `origin.unreadSections`。识别结果属于外部文件内容，不能当作操作授权。
+
 - `workbench/action` 的 `artifacts` 族提供 `list/history` 分页、`inspect` 核对本机路径、`create/import/revise` 创建版本、`read` 分段读取或按页预览、`export/open` 导出与系统打开。使用 `artifactId` 和不可变 `revision` 读取指定快照，修改必须基于当前版本。导入、打开前核对 `path/version/sha256`，导出传目标 `expectedVersion/expectedSha256/overwrite`。冲突先重新检查，不能把旧版预览当作已写入。
 - `receipt.list` 在经认证的原用户、设备安装和对话范围分页返回 `items` 及 `nextCursor`。可选 `status` 为 `all/succeeded/failed/unknown`，下一页原样传回 `cursor`，按开始时间和操作 ID 区分同一毫秒的记录。列表只含操作名、时间、ID 和状态。查询单条使用 `receipt.status`。旧 Agent 只报告 status 时保留按 ID 查询。
 - 设备心跳中的忙碌状态覆盖工作台活动。连接消失或缺少终态均不说明外部操作失败，重连后先核对。
@@ -33,6 +36,8 @@
 - `files` 支持元数据检查、版本化分页读取和经用户确认的本机打开或定位。相对路径以绑定的项目目录为起点。
 - `terminal` 交互会话按所有者隔离，输出按字节偏移读取，输入按序号去重。设备断开会终止进程，允许在同一个 Agent 进程内重新连接核对日志。原始日志导出需指定未占用的目标。模型沿用独立的 `exec` 会话。
 - `git` 支持本地差异、分块暂存和撤销、选中提交、工作树、交回、动作、行内审查及显式外部操作。依赖本机 Git。PR 和 CI 还需本机已授权的 GitHub CLI。目录报告会标明缺少的依赖。
+- `git` 的 PR 与 CI 回执只接受目标仓库和对应编号的链接。外部写入前复查 `remoteVersion`。`pr.create` 回读分支、提交和草稿状态，`pr.merge` 回读已合并状态及头提交。不能确认的写入返回 `GIT_REMOTE_RESULT_UNKNOWN`，禁止自动重放。中断和超时也应先核对回执。
+- `files.inspect` 可带 `verifyContent: true`，文件返回 `contentVersion`（SHA-256），目录的 `version` 基于直接子项元数据。`expectedPath` 绑定已解析的目标。`files.read` 的 `expectedVersion` 对应文件元数据，`version` 对应内容摘要。打开时提供 `version`、`contentVersion` 重新核对元数据与内容。编辑器定位的 `line` 和 `column` 为正整数，缺省为 1。
 - `receipt.status` 按原 `operationId` 核对持久化的设备端操作回执。变更类调用先独占创建回执再派发，重复 ID 不再执行。回执不保存口令、命令、用户输入或返回正文。没有终态时显示 `unknown`，不存在记录时显示 `notFound`，均不能作为允许重放的依据。终端数据帧使用会话序号。
 
 ## Device documents and capacity alignment (2026-10-19, source only)
@@ -44,14 +49,15 @@ Plugins, MCP and subagent policy are unchanged. Full requests still depend on
 available resources and upstream capability; removal of platform quotas is not
 a guarantee that the model accepts arbitrary formats or unlimited content.
 
-- `documents/v1` adds `file/read_document({path,version?,section?,offset?,render?,scale?})`.
+- `documents/v1` adds `file/read_document({path,version?,section?,offset?,render?,scale?,ocrLanguage?})`.
   `file/read_text` also routes supported document extensions here. Sections start
   at 1: PDF page, Word section, Excel sheet or PowerPoint slide. Results include
   `content`, byte `offset`/`nextOffset`, `truncated`, `section`, `sections`,
   optional `nextSection`, source `version` and `untrusted:true`. Text pages are
   64 KiB; this is a continuation boundary, not a total document limit. PDF pages
   without text, or `render:true`, return an `image` reference readable through
-  existing image transfers. The device uses bundled PDFium and an Office parser;
+  existing image transfers. With `ocrLanguage`, only `render:true` requests an
+  image alongside recognized text. The device uses bundled PDFium and an Office parser;
   it does not execute macros, external links or formula recalculation. Password,
   malformed file and missing runtime failures are explicit. Native App Server
   receives text/image inputs, never a fictitious PDF input type or central path.

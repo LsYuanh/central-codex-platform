@@ -37,7 +37,9 @@
 .wb-impact ul {max-height:45vh;overflow:auto}
 .wb-impact footer {display:flex;justify-content:flex-end;gap:8px}
 @media (max-width:1120px){.conversation-workspace:has(>.wb){position:relative}.wb{position:absolute;inset:0 0 0 auto;width:min(490px,100%);z-index:6;box-shadow:var(--popover-shadow)}.wb-large{width:100%}}
-@media (max-width:660px){.wb-toggle>span,.wb-expand {display:none}.wb {width:100%;border:none}}
+/* The navigation toggle remains reachable above a full-width workbench. */
+@media (max-width:959px){.wb-large .wb-header {padding-left:64px}}
+@media (max-width:660px){.wb-toggle>span,.wb-expand {display:none}.wb {width:100%;border:none}.wb-header {padding-left:64px}}
 @media (pointer:coarse){.wb-icon,.wb-tabs button,.wb button{min-height:42px}}
 .wb-receipt{padding:9px 0;border-top:1px solid var(--line)}
 .wb-receipt time{display:block;color:var(--ink-muted);font-size:12px;margin:0 0 6px}

@@ -43,3 +43,5 @@
 .art-confirm::backdrop{background:#0005}
 .art-confirm pre{padding:12px;background:var(--surface);border-radius:8px;max-height:42vh;overflow:auto}
 .art-confirm .art-line{justify-content:flex-end;margin-top:14px}
+.artifact-panel label.art-ocr-option{flex-direction:row;align-items:center;gap:7px}
+.artifact-panel label.art-ocr-option input{width:auto;min-height:0;flex:none}

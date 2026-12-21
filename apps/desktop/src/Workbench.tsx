@@ -7,7 +7,7 @@ import { deferredView } from "./deferred-view";
 import "./workbench.css";
 
 const AgentPanel=deferredView<WorkbenchProps>(()=>import("./AgentPanel").then(m=>m.AgentPanel));
-const FilesPanel=deferredView<WorkbenchProps>(()=>import("./FilesPanel").then(m=>m.FilesPanel));
+const FilesPanel=deferredView<WorkbenchProps & {revision?:string;unavailable?:string}>(()=>import("./FilesPanel").then(m=>m.FilesPanel));
 const TerminalPanel=deferredView<WorkbenchProps>(()=>import("./TerminalPanel").then(m=>m.TerminalPanel));
 const ReceiptPanel=deferredView<WorkbenchProps>(()=>import("./ReceiptPanel").then(m=>m.ReceiptPanel));
 const ArtifactPanel=deferredView<WorkbenchProps>(()=>import("./ArtifactPanel").then(m=>m.ArtifactPanel));
@@ -102,7 +102,12 @@ export function Workbench({close,requestedFeature,...base}:Omit<WorkbenchProps,"
       {q.uncertain&&<button aria-label={tr("收起回执","Dismiss receipt")} onClick={()=>dismiss(q.id)}>×</button>}
     </div>)}</div>}
     <div className="wb-content">
-      {!snapshot ? !error&&<p role="status">{tr("正在读取支持的操作…","Loading available actions…")}</p> :
+      {/* Keep a scoped read-only file snapshot during transient device outages.
+          A new user, device, conversation, or project gets an empty panel. */}
+      {tab==="files"&&threadId ? <FilesPanel {...panel} key={JSON.stringify([threadId,base.projectRoot])}
+        revision={snapshot?.revision} unavailable={selected?.state==="ready"?undefined:
+          labels[selected?.reason??""]?.[loc]??selected?.reason??tr("文件操作暂不可用，请刷新能力。","Files unavailable. Refresh capabilities.")} /> :
+        !snapshot ? !error&&<p role="status">{tr("正在读取支持的操作…","Loading available actions…")}</p> :
         tab==="overview" ? <section className="wb-overview">
           <h3>{tr("当前可用能力","Current capabilities")}</h3>
           {!threadId&&<p>{tr("可以在历史中查看或接手其他对话。使用设备工具前，请先打开对话。","Inspect or take over a conversation in History. Open a conversation to use device tools.")}</p>}
@@ -119,7 +124,6 @@ export function Workbench({close,requestedFeature,...base}:Omit<WorkbenchProps,"
           <button className="button-secondary" onClick={()=>void refresh()}>{tr("重新检查","Check again")}</button></div> :
         <>
           {tab==="agents"&&<AgentPanel {...panel}/>}
-          {tab==="files"&&<FilesPanel {...panel}/>}
           {tab==="receipt"&&<ReceiptPanel {...panel}/>}
           {tab==="terminal"&&<TerminalPanel {...panel}/>}
           {tab==="artifacts"&&<ArtifactPanel {...panel}/>}

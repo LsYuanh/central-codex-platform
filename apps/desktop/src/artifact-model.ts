@@ -9,11 +9,13 @@ export type Artifact={
   editable:"text"|"replace"|"cell"|"pages"|"external";
   origin:{kind:string;path?:string;name?:string;version?:string;sha256?:string;
     parent?:string;revision?:string;startSection?:number;endSection?:number;sheet?:number;
-    cell?:string;count?:number;unreadSections?:number[];restored?:string};
+    cell?:string;count?:number;unreadSections?:number[];ocrSections?:{section:number;language:string}[];restored?:string};
   saved?:FileVersion;exports:number;
 };
 export type Listing={rows:Artifact[];snapshot:string;total:number;nextOffset?:number|null};
 export type Page={
+  ocrLanguages?:string[];
+  ocr?:{engine:string;language:string;text:string};
   artifact:Artifact;revision:string;content?:string;offset?:number;nextOffset?:number;contentBytes?:number;
   section:number;sections:number;title?:string;scanned?:boolean;hidden?:boolean;truncated?:boolean;
   representation?:string;sectionKind:"page"|"slide"|"section"|"worksheet"|"file";
@@ -44,6 +46,12 @@ export function source(item:Artifact,tr:Translate){
   }
 }
 const errors:Record<string,[string,string]>={
+  OCR_UNAVAILABLE:["设备不支持本机文字识别。请检查语言包后刷新。","Local OCR unavailable. Check the language pack and refresh."],
+  OCR_LANGUAGE_UNAVAILABLE:["识别语言不可用。请重新选择。","Select an installed recognition language."],
+  OCR_TIMEOUT:["文字识别超时。请重试或单页识别。","OCR timed out. Retry or recognize one page at a time."],
+  OCR_FAILED:["本机识别失败。请检查语言包后重试。","Local OCR failed. Check the language pack and retry."],
+  OCR_IMAGE_REQUIRED:["请选择 PDF 页面或图片。","Select a PDF page or image."],
+  OCR_IMAGE_TOO_LARGE:["图像超出本机识别尺寸。","Image too large for local OCR."],
   ARTIFACT_TARGET_CHANGED:["保存位置已发生变化。请重新核对目标版本或选择其他路径。原产物仍在版本库中。","The destination changed. Review it again or choose a new path. Your revision remains in the library."],
   ARTIFACT_SOURCE_CHANGED:["来源文件已变化。请重新检查并确认当前版本。","The source changed. Check it again and confirm the current version."],
   ARTIFACT_CONTENT_CHANGED:["本机版本内容与已记录的摘要不符。请检查历史版本或重新导入原件。","This revision no longer matches its digest. Check history or import the original again."],

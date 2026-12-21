@@ -158,6 +158,17 @@ fn read_impl(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
+    let ocr = if inline {
+        None
+    } else {
+        p.get("ocrLanguage")
+            .map(|v| v.as_str().ok_or("OCR_LANGUAGE_UNAVAILABLE"))
+            .transpose()?
+    };
+    if ocr.is_some() && (ext != "pdf" || offset != 0) {
+        return Err("OCR_IMAGE_REQUIRED".into());
+    }
+    let mut bitmap = None;
     let mut result = if ext == "pdf" {
         let pdfium = pdfium()?;
         let pdf = pdfium
@@ -184,7 +195,10 @@ fn read_impl(
         };
         row["scanned"] = json!(text.trim().is_empty());
         // Empty text is not a successful reading of a scanned page. Supply its pixels.
-        if p["render"] == true || (text.trim().is_empty() && !(inline && p["textOnly"] == true)) {
+        if ocr.is_some()
+            || p["render"] == true
+            || (text.trim().is_empty() && !(inline && p["textOnly"] == true))
+        {
             if *cancel.borrow() {
                 return Err("DOCUMENT_CANCELLED".into());
             }
@@ -192,7 +206,8 @@ fn read_impl(
             if !scale.is_finite() || scale <= 0.0 || scale > f32::MAX as f64 {
                 return Err("DOCUMENT_SCALE_INVALID".into());
             }
-            let config = if inline {
+            let ocr_only = ocr.is_some() && p["render"] != true;
+            let config = if inline || ocr_only {
                 PdfRenderConfig::new()
                     .set_target_width(1440)
                     .set_maximum_width(1440)
@@ -213,16 +228,7 @@ fn read_impl(
                     .map_err(parser_error)?;
                 row["preview"] = json!({"mime":"image/png","width":image.width(),"height":image.height(),"data":STANDARD.encode(bytes.into_inner())});
             } else {
-                let dir = std::env::temp_dir().join("codexia-attachments-v1");
-                fs::create_dir_all(&dir).map_err(parser_error)?;
-                let id = uuid::Uuid::new_v4().to_string();
-                let name = format!("{id}.png");
-                let file = dir.join(&name);
-                image
-                    .save_with_format(&file, image::ImageFormat::Png)
-                    .map_err(parser_error)?;
-                fs::write(dir.join(format!("{id}.registered")), name).map_err(parser_error)?;
-                row["image"] = super::attachments::stat(&file)?;
+                bitmap = Some(image);
             }
         }
         row
@@ -266,8 +272,36 @@ fn read_impl(
     if *cancel.borrow() {
         return Err("DOCUMENT_CANCELLED".into());
     }
+    // OCR works on copied pixels and must not hold up other PDF or Office reads.
+    drop(_guard);
+    if !inline && ext == "pdf" {
+        result["ocrLanguages"] = json!(crate::document_ocr::languages());
+        if let Some(lang) = ocr {
+            result["ocr"] = crate::document_ocr::recognize_bitmap(
+                bitmap.as_ref().ok_or("OCR_IMAGE_REQUIRED")?,
+                lang,
+                cancel,
+            )?;
+        }
+    }
     if super::attachments::stat(&path)?["version"] != before["version"] {
         return Err("SOURCE_CHANGED".into());
+    }
+    // Register page pixels only after recognition and the source check succeed.
+    if *cancel.borrow() {
+        return Err("DOCUMENT_CANCELLED".into());
+    }
+    if let Some(image) = bitmap.filter(|_| ocr.is_none() || p["render"] == true) {
+        let dir = std::env::temp_dir().join("codexia-attachments-v1");
+        fs::create_dir_all(&dir).map_err(parser_error)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = format!("{id}.png");
+        let file = dir.join(&name);
+        image
+            .save_with_format(&file, image::ImageFormat::Png)
+            .map_err(parser_error)?;
+        fs::write(dir.join(format!("{id}.registered")), name).map_err(parser_error)?;
+        result["image"] = super::attachments::stat(&file)?;
     }
     result["source"] = json!("client");
     result["path"] = before["path"].clone();

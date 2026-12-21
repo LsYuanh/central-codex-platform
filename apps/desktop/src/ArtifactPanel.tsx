@@ -22,6 +22,8 @@ function Library({online,language,projectRoot,call:dispatch}:WorkbenchProps){
   const [history,setHistory]=useState<Listing>();
   const [item,setItem]=useState<Artifact>();
   const [page,setPage]=useState<Page>();
+  const [ocrLanguage,setOcrLanguage]=useState("auto");
+  const [rangeOcr,setRangeOcr]=useState(false);
   const [section,setSection]=useState<Section>("preview");
   const [index,setIndex]=useState("1");
   const [first,setFirst]=useState("1"),[last,setLast]=useState("1"),[output,setOutput]=useState("md");
@@ -80,6 +82,8 @@ function Library({online,language,projectRoot,call:dispatch}:WorkbenchProps){
     if(prior){
       row.content=(prior.content??"")+(row.content??"");
       row.preview??=prior.preview;
+      row.ocrLanguages??=prior.ocrLanguages;
+      row.ocr??=prior.ocr;
     }
     return row;
   }
@@ -90,7 +94,16 @@ function Library({online,language,projectRoot,call:dispatch}:WorkbenchProps){
     setItem(row.artifact);
     setPage(row);setFirst(String(n));setLast(String(n));setSheet(String(n));
   }
+  async function recognize(target:Artifact,current:Page) {
+    const result=await call<Page>("read",{...pin(target),section:current.section,ocrLanguage});
+    // Never replace embedded text or lose a partially expanded page.
+    if(result.revision!==target.revision||result.artifact?.artifactId!==target.artifactId||
+      result.artifact.sha256!==target.sha256||current.section!==result.section)throw Error("ARTIFACT_CONTENT_CHANGED");
+    if(typeof result.ocr?.text!=="string"||!result.ocr.language)throw Error("OCR_UNAVAILABLE");
+    setPage({...current,ocr:result.ocr});
+  }
   async function select(target:Artifact){
+    setOcrLanguage("auto");setRangeOcr(false);
     setItem(target);
     setExternal(undefined);setHistory(undefined);setMode("list");
     setDestination(target.saved?.path??makePath(projectRoot,target.name));
@@ -238,6 +251,7 @@ function Library({online,language,projectRoot,call:dispatch}:WorkbenchProps){
           </details>
         </div>
         {!!item.origin.unreadSections?.length&&<p className="art-warning">{tr("以下扫描页未提取文字","No text was extracted from these image-only pages")} · {item.origin.unreadSections.join(", ")}</p>}
+        {!!item.origin.ocrSections?.length&&<p>{tr("以下页面由本机文字识别，请对照原件","Check these OCR pages against the original")} · {item.origin.ocrSections.map(r=>r.section+" ("+r.language+")").join(", ")}</p>}
         <div className="art-line art-tabs">
           <button aria-pressed={section==="preview"} onClick={()=>leave(()=>show(item,page?.section))}>{tr("预览","Preview")}</button>
           <button aria-pressed={section==="edit"} disabled={!latest} onClick={()=>{if(section!=="edit")run(()=>beginEdit(item));}}>{tr("编辑","Edit")}</button>
@@ -254,17 +268,32 @@ function Library({online,language,projectRoot,call:dispatch}:WorkbenchProps){
             </div>
             {page.title&&<strong>{page.title}</strong>}{page.hidden&&<p>{tr("原件中已隐藏","Hidden in the original")}</p>}
           </>}
+          {!!page.ocrLanguages?.length&&<div className="art-line">
+            <label>{tr("识别语言","OCR language")}<select aria-label={tr("识别语言","OCR language")} value={ocrLanguage} onChange={e=>setOcrLanguage(e.target.value)}>
+              <option value="auto">{tr("系统首选","System preference")}</option>
+              {page.ocrLanguages.map(code=><option key={code} value={code}>{code}</option>)}
+            </select></label>
+            <button onClick={()=>run(()=>recognize(item,page))}>{tr("本机识别文字","Recognize text locally")}</button>
+          </div>}
+          {page.preview&&page.ocrLanguages?.length===0&&<p>{tr("此设备没有可用的文字识别语言。可检查系统 OCR 语言包后刷新。","No recognition languages available. Check local OCR language packs and refresh.")}</p>}
           <ArtifactPreview page={page} tr={tr}/>
           {page.truncated&&<button onClick={()=>run(()=>show(item,page.section,page))}>{tr("继续读本节","Continue reading")}</button>}
           {page.sectionKind!=="file"&&<details className="art-extract">
             <summary>{tr("按范围提取","Extract a range")}</summary>{range}
-            <label>{tr("生成格式","Output format")}<select value={output} onChange={e=>setOutput(e.target.value)}>
+            <label>{tr("生成格式","Output format")}<select aria-label={tr("生成格式","Output format")} value={output} onChange={e=>setOutput(e.target.value)}>
               {item.format==="pdf"&&<option value="pdf">PDF</option>}<option value="md">Markdown</option>
               <option value="docx">DOCX</option><option value="txt">TXT</option>
             </select></label>
             <p>{output==="pdf"?tr("保留选定页面。生成独立产物，原件不变。","Retain the selected pages in a separate PDF."):
+              item.format!=="pdf"?tr("按结构提取文字。","Extract structured text."):
+              rangeOcr&&!!page.ocrLanguages?.length?tr("保留原文字层，仅对无文字层的页进行识别。请复核识别结果。","Keep embedded text and recognize image-only pages. Verify OCR results."):
               tr("按结构提取文字。扫描页会标记为未读取。","Extract structured text. Image-only pages are marked unread.")}</p>
+            {item.format==="pdf"&&output!=="pdf"&&!!page.ocrLanguages?.length&&<label className="art-ocr-option">
+              <input type="checkbox" checked={rangeOcr} onChange={e=>setRangeOcr(e.target.checked)}/>
+              {tr("识别范围内的扫描页","Recognize scanned pages in range")}
+            </label>}
             <button disabled={!validRange} onClick={()=>run(()=>publish("create",{sourceId:item.artifactId,sourceRevision:item.revision,
+              ...(item.format==="pdf"&&rangeOcr&&output!=="pdf"&&page.ocrLanguages?.length?{ocrLanguage}:{}),
               name:item.name.replace(/\.[^.]*$/,"")+"."+first+"-"+last+"."+output,startSection:Number(first),endSection:Number(last)}))}>
               {tr("提取为新产物","Extract to new artifact")}</button>
           </details>}

@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {readFile,rename,utimes,writeFile,mkdir} from 'node:fs/promises';
+import {filesFixture} from '../support/v1-files.mjs';
+const en=process.argv.includes('--en'),native=process.argv.includes('--native');
+const fixture=await filesFixture({native,language:en?'en':'zh-CN'});
+const {root,output,page,calls,errors,launches}=fixture;
+const t=(zh,english)=>en?english:zh;
+const panel=page.locator('.wb-files'),path=panel.locator('#device-file-path'),preview=panel.locator('pre');
+const stale=panel.locator('.file-stale'),offline=panel.locator('.file-offline');
+const watch=panel.locator('input[type=checkbox]'),editor=panel.locator('select');
+const button=(zh,english)=>panel.getByRole('button',{name:t(zh,english),exact:true});
+const open=button('打开','Open'),refresh=button('刷新预览','Refresh preview'),confirm=button('确认','Confirm');
+const readMore=button('读取下一段','Read more');
+const launched=()=>panel.getByRole('status').filter({hasText:t('已将打开请求','Sent the open request')}).waitFor();
+const inspect=async value=>{
+  await path.fill(value);await path.press('Enter');
+  await panel.locator('.wb-file-path').waitFor();
+};
+const showing=async value=>preview.filter({hasText:value}).waitFor();
+const shot=name=>page.screenshot({path:join(output,name+'.png')});
+const checks=[];
+try{
+  const file='QA 项目 & read,100%.txt',target=join(root,file);
+  const rewrite=async content=>{await writeFile(target,content);await utimes(target,1700000000,1700000000);};
+  await rewrite('entry 01');
+  await page.getByTestId('workbench-toggle').click();
+  await page.locator('[data-feature=files]').click();
+  await inspect(file);await showing('entry 01');
+  await rewrite('entry 02');await showing('entry 02');
+  const digests=calls.filter(c=>c.action==='read').map(c=>c.params);
+  assert.equal(digests[0].expectedVersion,digests[1].expectedVersion);
+  assert.notEqual(digests[0].version,digests[1].version);
+  checks.push('same-size saved timestamp changed content');
+
+  await preview.focus();
+  await rewrite('entry 03');await stale.waitFor();
+  assert.equal(await preview.innerText(),'entry 02');
+  assert(await preview.evaluate(node=>document.activeElement===node));
+  assert(await open.isDisabled());
+  await rewrite('entry 04');
+  await panel.locator('.file-changes').filter({hasText:'3'}).waitFor();
+  assert.equal(await preview.innerText(),'entry 02');
+  await shot('held-preview');
+  await refresh.click();await showing('entry 04');
+  checks.push('continuous review while focused');
+
+  await rename(target,target+'.old');
+  await stale.filter({hasText:t('未找到路径','Path not found')}).waitFor();
+  assert(await watch.isChecked());assert(await open.isDisabled());
+  await rewrite('entry 05');await showing('entry 05');
+  checks.push('removed and restored');
+  await watch.uncheck();
+  await inspect(file+':34:7');await showing('entry 05');
+  await editor.selectOption('code');
+  const numbers=panel.locator('input[type=number]');
+  assert.equal(await numbers.nth(0).inputValue(),'34');assert.equal(await numbers.nth(1).inputValue(),'7');
+  await numbers.nth(1).fill('0');assert(await open.isDisabled());await numbers.nth(1).fill('7');
+  await open.click();
+  assert.equal(await panel.locator('.wb-confirm code').innerText(),target+':34:7');
+  assert.equal(launches.length,0);
+  await numbers.first().fill('35');
+  assert.equal(await confirm.count(),0,'changing coordinates must revoke confirmation');
+  await open.click();await confirm.click();
+  await launched();
+  assert.deepEqual([launches[0].action,launches[0].expectedPath,launches[0].editor,launches[0].line,launches[0].column],
+    ['open',target,'code',35,7]);
+  await editor.selectOption('cursor');await open.click();
+  await rewrite('entry 06');await confirm.click();await stale.waitFor();
+  assert.equal(launches.length,1);assert.equal(await preview.innerText(),'entry 05');
+  await refresh.click();await showing('entry 06');
+  await open.click();
+  if(!native){
+    const checkHeader=async()=>{
+      const navigation=await page.locator('.sidebar-toggle').boundingBox();
+      const title=await page.locator('.wb-header strong').boundingBox();
+      assert(navigation&&title&&navigation.x+navigation.width<title.x,'navigation must not overlap the workbench title');
+    };
+    await page.setViewportSize({width:800,height:790});
+    await page.locator('.wb-expand').click();
+    await checkHeader();
+    await page.locator('.wb-expand').click();
+    await page.setViewportSize({width:460,height:790});
+    await checkHeader();
+  }
+  await shot('confirm-location');
+  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await confirm.click();await launched();
+  assert.equal(launches.at(-1).editor,'cursor');
+  checks.push('confirmed editor arguments captured by stand-in','changed target rejected');
+
+  const large=join(root,'large.txt');
+  await writeFile(large,'X'.repeat(65535)+'汉字 end');
+  await inspect(large);await readMore.click();await showing('汉字 end');
+  assert.equal((await preview.innerText()).length,65535+'汉字 end'.length);
+  await writeFile(large,'new pages');
+  await watch.check();await stale.waitFor();
+  assert((await preview.innerText()).endsWith('汉字 end'));
+  await refresh.click();await showing('new pages');
+  await watch.uncheck();
+  await writeFile(large,'Z'.repeat(66000));
+  await refresh.click();await readMore.waitFor();
+  await writeFile(large,'different');
+  await readMore.click();await stale.waitFor();
+  assert.equal((await preview.innerText()).length,65536);
+  checks.push('UTF-8 boundary pagination','paged snapshot preserved','stale continuation rejected');
+
+  const folder=join(root,'folder');await mkdir(folder);
+  await inspect(folder);
+  await watch.check();await writeFile(join(folder,'hidden-by-summary'),'one');
+  await panel.locator('.file-meta').filter({hasText:t('本层 1 项','1 direct entries')}).waitFor();
+  assert(!(await panel.innerText()).includes('hidden-by-summary'));
+  assert.equal(await numbers.count(),0);
+  await open.click();await confirm.click();await launched();
+  assert.equal(launches.at(-1).expectedPath,folder);
+  assert.equal(launches.at(-1).line,undefined);
+  await button('在文件夹中显示','Show in folder').click();await confirm.click();await launched();
+  assert.equal(launches.at(-1).action,'reveal');
+  checks.push('direct child metadata','folder and reveal without --goto');
+
+  await inspect(file);await showing('entry 06');
+  await open.click();await confirm.waitFor();
+  const before=launches.length;
+  await fixture.disconnect();await offline.waitFor();
+  assert.equal(await preview.innerText(),'entry 06');
+  assert.equal(await confirm.count(),0);
+  assert(await open.isDisabled());
+  await shot('offline');
+  await rewrite('entry 07');
+  fixture.reconnect();await showing('entry 07');
+  assert.equal(launches.length,before);
+  const pending=fixture.hold('open');
+  await open.click();await confirm.click();await pending.waiting();
+  await fixture.disconnect();await offline.waitFor();
+  pending.release();fixture.reconnect();
+  await offline.waitFor({state:'hidden'});await stale.waitFor({state:'hidden'});
+  assert.equal(launches.length,before+1);
+  await panel.getByRole('alert').filter({hasText:t('操作结果未确认','Result unconfirmed')}).waitFor();
+  checks.push('agent reconnect revoked confirmation','uncertain open never replayed');
+
+  const late=fixture.hold('read');
+  await rewrite('entry 08');await late.waiting();
+  await inspect(large);await showing('different');
+  late.release();await page.waitForTimeout(250);
+  assert.equal(await preview.innerText(),'different');
+  checks.push('stale preview response ignored');
+
+  fixture.disconnectUI();await offline.waitFor();
+  await writeFile(large,'after gateway reconnect');
+  await showing('after gateway reconnect');
+  assert.equal(launches.length,before+1);
+  await shot('reconnected');
+  const outside=join(output,'other-directory.txt');
+  await writeFile(outside,'outside default directory');
+  await inspect(outside);await showing('outside default directory');
+  await watch.uncheck();
+  fixture.replaceBinding();
+  await preview.waitFor({state:'detached'});
+  assert.equal(await path.inputValue(),'','new device must not inherit the selected path');
+  assert.equal(await panel.locator('.wb-file-path').count(),0);
+  assert.deepEqual(errors,[]);
+  assert.equal(await readFile(target,'utf8'),'entry 08');
+  checks.push('gateway reconnect','absolute path outside project','new device clears paused preview','no writes or editor processes');
+  console.log(JSON.stringify({test:'V1_FILES_UI_OK',native,en,output,checks}));
+}catch(error){
+  console.error({output,checks,errors,calls:calls.slice(-6).map(c=>[c.action,c.params.path])});
+  await shot('failure').catch(()=>{});
+  throw error;
+}finally{await fixture.close();}

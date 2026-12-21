@@ -387,10 +387,17 @@ pub(super) fn read(
     if !document(ext) && section != 1 {
         return Err(SECTION.into());
     }
+    let ocr = p
+        .get("ocrLanguage")
+        .map(|v| v.as_str().ok_or("OCR_LANGUAGE_UNAVAILABLE"))
+        .transpose()?;
+    if ocr.is_some() && (offset != 0 || !(ext == "pdf" || image(ext))) {
+        return Err("OCR_IMAGE_REQUIRED".into());
+    }
     let mut row = if document(ext) {
         crate::documents::preview(
             path,
-            &json!({"section":section,"offset":offset,"render":p["render"]==true&&offset==0}),
+            &json!({"section":section,"offset":offset,"render":ocr.is_some()||(p["render"]==true&&offset==0)}),
             cancel,
         )?
     } else if text(ext) {
@@ -418,6 +425,12 @@ pub(super) fn read(
     if outputs::file_hash(path)? != meta["sha256"] {
         return Err("ARTIFACT_CONTENT_CHANGED".into());
     }
+    if row["preview"].is_object() {
+        row["ocrLanguages"] = json!(crate::document_ocr::languages());
+        if let Some(lang) = ocr {
+            row["ocr"] = crate::document_ocr::recognize(&row, lang, cancel)?;
+        }
+    }
     row["artifact"] = meta.clone();
     row["revision"] = meta["revision"].clone();
     row["untrusted"] = json!(true);
@@ -426,7 +439,7 @@ pub(super) fn read(
 }
 
 // Derive a new Markdown/text document or a true PDF page range from a pinned
-// revision. A scanned page is recorded as unread, never as extracted text.
+// revision. Explicit OCR is accounted for separately from embedded text.
 pub(super) fn extract(
     source: &Path,
     destination: &Path,
@@ -441,6 +454,14 @@ pub(super) fn extract(
         return Err(UNSUPPORTED.into());
     }
     let mut unread = Vec::new();
+    let mut recognized = Vec::new();
+    let ocr = p
+        .get("ocrLanguage")
+        .map(|v| v.as_str().ok_or("OCR_LANGUAGE_UNAVAILABLE"))
+        .transpose()?;
+    if ocr.is_some() && (from != "pdf" || ext == "pdf") {
+        return Err(UNSUPPORTED.into());
+    }
     if ext == "pdf" && from == "pdf" {
         crate::documents::extract_pdf(source, destination, first, last, cancel)?;
     } else if matches!(ext, "txt" | "md" | "docx") {
@@ -452,7 +473,7 @@ pub(super) fn extract(
             loop {
                 let part = crate::documents::preview(
                     source,
-                    &json!({"section":section,"offset":offset,"textOnly":true}),
+                    &json!({"section":section,"offset":offset,"textOnly":ocr.is_none()}),
                     cancel,
                 )?;
                 if part["sections"].as_u64().is_none_or(|n| last > n) {
@@ -464,8 +485,22 @@ pub(super) fn extract(
                     content.push_str(&format!("## {kind} {section} {title}\n\n"));
                 }
                 if part["scanned"] == true {
-                    unread.push(section);
-                    content.push_str("[Image-only page. Text unavailable.]");
+                    // Request pixels only for image-only pages. Never substitute OCR for native text.
+                    let result = ocr
+                        .map(|lang| crate::document_ocr::recognize(&part, lang, cancel))
+                        .transpose()?;
+                    if let Some(result) =
+                        result.filter(|r| r["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
+                    {
+                        any = true;
+                        let language = result["language"].as_str().ok_or(BAD)?;
+                        recognized.push(json!({"section":section,"language":language,"engine":result["engine"]}));
+                        content.push_str(&format!("[OCR · {language}]\n\n"));
+                        content.push_str(result["text"].as_str().ok_or(BAD)?);
+                    } else {
+                        unread.push(section);
+                        content.push_str("[Image-only page. Text unavailable.]");
+                    }
                 } else {
                     let value = part["content"].as_str().ok_or(BAD)?;
                     any |= !value.trim().is_empty();
@@ -490,6 +525,6 @@ pub(super) fn extract(
     }
     Ok(
         json!({"kind":"extract","artifactId":meta["artifactId"],"revision":meta["revision"],"name":meta["name"],
-        "startSection":first,"endSection":last,"unreadSections":unread}),
+        "startSection":first,"endSection":last,"unreadSections":unread,"ocrSections":recognized}),
     )
 }

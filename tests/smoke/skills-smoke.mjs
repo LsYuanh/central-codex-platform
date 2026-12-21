@@ -110,6 +110,24 @@ try{
  assert.equal(documentResult.lastTool.success,true,JSON.stringify(documentResult.lastTool));assert.equal(documentResult.lastToolHasImage,true);
  assert.equal(JSON.parse(documentResult.lastTool.contentItems[0].text).result.untrusted,true);
  pass('authenticated document dynamic tool returns device PDF text metadata and native page pixels');
+ const doc=JSON.parse(documentResult.lastTool.contentItems[0].text).result;
+ assert(Array.isArray(doc.ocrLanguages));
+ if(doc.ocrLanguages.length){
+   const ocrThread=(await req('conversation.create')).thread;
+   await req('conversation.turn.create',{threadId:ocrThread.id,clientMessageId:randomUUID(),input:[{type:'text',text:JSON.stringify({
+     tool:'device_read_text',arguments:{path:documentPath,section:1,version:doc.version,ocrLanguage:'auto'}
+   })}]});
+   let recognized;
+   await until(async()=>{recognized=(await req('conversation.read',{threadId:ocrThread.id})).thread;return recognized.lastTool;},'local PDF OCR');
+   assert.equal(recognized.lastTool.success,true);
+   assert.equal(recognized.lastToolHasImage,false);
+   const row=JSON.parse(recognized.lastTool.contentItems[0].text).result;
+   assert.equal(row.version,doc.version);
+   assert.equal(row.ocr.untrusted,true);
+   assert.equal(typeof row.ocr.text,'string');
+   assert(!row.preview&&!row.image);
+   pass('authenticated OCR-only PDF result is version-bound, untrusted and omits image payloads');
+ }
  const t2=(await a2.request('conversation.create')).thread;
  await a2.request('conversation.turn.create',{threadId:t2.id,clientMessageId:randomUUID(),input:[{type:'text',text:JSON.stringify({skill:'skill-proof'})}]});
  let tool;await until(async()=>{tool=(await a2.request('conversation.read',{threadId:t2.id})).thread.lastTool;return tool;},'dynamic skill load');assert(tool.success,JSON.stringify(tool));const loaded=JSON.parse(tool.contentItems[0].text);assert.equal(loaded.revision,1);assert.match(loaded.instructions,/Use scripts/);

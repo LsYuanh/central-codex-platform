@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 // Real Local Agent on this client; loopback AgentRPC transport, no model/central acceptance claim.
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, symlink, unlink, chmod } from 'node:fs/promises';
+import { realpath, mkdtemp, mkdir, writeFile, readFile, symlink, unlink, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative } from 'node:path';
 import { deflateSync } from 'node:zlib';
@@ -10,7 +10,8 @@ import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
-const directory = await mkdtemp(join(tmpdir(), 'codex-harness-workspace-'));
+// Use the filesystem's canonical casing for the same strict path assertion as the Agent.
+const directory = await realpath(await mkdtemp(join(tmpdir(), 'codex-harness-workspace-')));
 await mkdir(join(directory, 'src'));
 await writeFile(join(directory, 'AGENTS.md'), 'Client fixture rule: CLIENT_ONLY_MARKER\n');
 await writeFile(join(directory, 'src', 'code.txt'), 'original\r\nsecond\r\n');

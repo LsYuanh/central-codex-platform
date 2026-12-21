@@ -19,9 +19,11 @@ export class FairAdmission {
       if(!queue.delete(item))return;
       if(!queue.size)this.queues.delete(owner);
     };
+    const isFirst=()=>queue.has(item)&&this.first()===item;
     return {
+      isFirst,
       take:()=>{
-        if(!queue.has(item)||this.first()!==item)return false;
+        if(!isFirst())return false;
         leave();
         // The previous winner can re-enter with a burst while no other
         // ticket exists. Put its queue behind peers that arrived since then.
@@ -39,6 +41,16 @@ export class FairAdmission {
       },
       leave
     };
+  }
+  /** Includes tickets blocked by process capacity. Only the oldest ticket
+   * per owner matters here, and Set iteration preserves arrival order. */
+  hasWaiting(matches:(owner:string)=>boolean,minAgeMs=0){
+    const cutoff=this.clock()-minAgeMs;
+    for(const [owner,queue] of this.queues){
+      const oldest=queue.values().next().value;
+      if(oldest&&oldest.since<=cutoff&&matches(owner))return true;
+    }
+    return false;
   }
   private first(){
     const now=this.clock();
