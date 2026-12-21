@@ -24,6 +24,20 @@ const report = { schemaVersion: 1, generatedAt: time, appVersion: '0.1.0', platf
     metrics: { sequence: 1, observedAt: time, onlineDevices: 1, activeTurns: 0, workers: 1, readyWorkers: 1, startingWorkers: 0, stoppingWorkers: 2 } } };
 let count = 0;
 async function check(name, run) { await run(); count++; console.log(`PASS ${name}`); }
+await check('diagnostic workloads are public counts only and never preserve extra fields', () => {
+  const workload={queuedRequests:1,oldestWaitMs:5000,unconfirmedTurns:1,waitingApprovals:1,deviceOperations:1,
+    updatedAgents:1,unavailableActions:3,storageHealthy:false};
+  const raw=structuredClone(report);
+  raw.service.metrics.workload=workload;
+  const result=model.readDiagnosticsReport(raw);
+  assert.deepEqual(result.service.metrics.workload,workload);
+  assert.notEqual(result.service.metrics.workload,workload);
+  raw.service.metrics.workload.privatePath='SYNTHETIC_PRIVATE';
+  const clean=model.readDiagnosticsReport(raw);
+  assert.equal(clean.service.metrics.workload,undefined);
+  assert(!JSON.stringify(clean).includes('SYNTHETIC_PRIVATE'));
+  assert.deepEqual(clean,report);
+});
 await check('public projection detaches every nested record and strips identifiers, credentials and paths', () => {
   const input = structuredClone(report);
   for (const record of [input, input.configuration, input.configuration.limits, input.configuration.shutdown, input.service, input.service.metrics]) record.secret = 'SYNTHETIC_SECRET';

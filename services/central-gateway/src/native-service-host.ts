@@ -7,7 +7,7 @@ import {readFileSync} from 'node:fs';
 import {validateCentralConfig,type CentralConfig} from './central-management-contract.js';
 import type {PlatformAuth} from './platform-auth.js';
 import type {ModelCredentialBrokerOptions} from './model-credential-broker.js';
-import {ServiceMetricsEmitter,type ServiceMetrics} from './service-metrics.js';
+import {ServiceMetricsEmitter,sampleServiceWorkload,type ServiceMetrics,type ServiceWorkload} from './service-metrics.js';
 import {ModelProxyRefresher,validateModelProxy,type ModelProxy} from './model-proxy.js';
 import {validateRelayTarget,type RelayTarget} from './connection-config.js';
 
@@ -98,10 +98,11 @@ export class NativeServiceHost {
     const connection=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'connectionUpdatesReady'})+'\n':'';
     return new Promise<void>((done,reject)=>process.stdout.write(frame+capability+updates+connection,error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done()));
   }
-  startMetrics(read:()=>ServiceMetrics){
+  startMetrics(read:()=>ServiceMetrics,readWorkload?:()=>ServiceWorkload){
     if(this.stopRequested||this.metricsStopped||this.metricsEmitter)return;
     this.metricsEmitter=new ServiceMetricsEmitter(read,(sequence,metrics)=>new Promise<void>((done,reject)=>{
-      process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'metrics',sequence,metrics})+'\n',error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done());
+      const workload=sampleServiceWorkload(readWorkload,metrics.onlineDevices);
+      process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'metrics',sequence,metrics,workload})+'\n',error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done());
     }),async code=>{
       // Invalid counts never become a false zero sample.
       try{if(code==='SERVICE_METRICS_INVALID')await this.emit('failed',code);}finally{this.stop();}

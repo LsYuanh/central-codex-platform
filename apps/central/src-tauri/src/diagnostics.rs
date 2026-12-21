@@ -181,7 +181,9 @@ fn project_metrics(
     if m.observed_at > now || now - m.observed_at > METRICS_MAX_AGE_MS {
         return ("stale", None);
     }
-    ("fresh", Some(m.clone()))
+    let mut public = m.clone();
+    public.workload = public.workload.filter(|row| row.valid(m.online_devices));
+    ("fresh", Some(public))
 }
 
 /// Saves only to the native picker destination. No overwrite, parent creation,
@@ -248,6 +250,7 @@ mod tests {
                 stopping_workers: 0,
                 sequence: 2,
                 observed_at: 20_000,
+                workload: None,
             }),
         }
     }
@@ -326,6 +329,22 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"CORRUPT_CANARY_SECRET");
     }
 
+    #[test]
+    fn workload_exports_only_fresh_anonymous_counters() {
+        let mut state = snapshot();
+        let fixture = serde_json::json!({"queuedRequests":1,"oldestWaitMs":200,
+            "unconfirmedTurns":2,"waitingApprovals":4,"deviceOperations":5,
+            "updatedAgents":1,"unavailableActions":9,"storageHealthy":false});
+        state.metrics.as_mut().unwrap().workload =
+            Some(serde_json::from_value(fixture.clone()).unwrap());
+        let public = serde_json::to_value(project_metrics(&state, 20_050).1).unwrap();
+        assert_eq!(public["workload"], fixture);
+        assert!(!public.to_string().contains("INSTANCE_CANARY_SECRET"));
+        assert_eq!(project_metrics(&state, 30_001), ("stale", None));
+        state.metrics.as_mut().unwrap().online_devices = 0;
+        let legacy = serde_json::to_value(project_metrics(&state, 20_050).1).unwrap();
+        assert!(legacy.get("workload").is_none());
+    }
     #[test]
     fn metrics_require_running_fresh_valid_sample() {
         let mut state = snapshot();

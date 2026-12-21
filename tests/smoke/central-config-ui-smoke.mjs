@@ -24,7 +24,16 @@ try {
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
     window.isTauri = true;
-    window.fixture = {state: 'running', rejectSave: false, saves: 0};
+    window.fixture = {state: 'running', rejectSave: false, saves: 0, probe:'fresh'};
+    function metrics(){
+      const now=Date.now();
+      const workload={queuedRequests:4,oldestWaitMs:92300,unconfirmedTurns:2,waitingApprovals:3,
+        deviceOperations:5,updatedAgents:2,unavailableActions:8,storageHealthy:false};
+      if(window.fixture.probe==='invalid')workload.privateName='SYNTHETIC_CANARY';
+      return {sequence:now,observedAt:now-(window.fixture.probe==='stale'?11000:0),onlineDevices:3,activeTurns:4,
+        workers:2,readyWorkers:1,startingWorkers:1,stoppingWorkers:0,
+        ...(window.fixture.probe==='legacy'?{}:{workload})};
+    }
     let config = {schemaVersion: 1, revision: 1, dataDirectory: '/Users/synthetic/central-data', listen: {host: '0.0.0.0', port: 14522}, clientUrl: 'wss://central.example:14522/ws', tls: {certificateId: 'synthetic-cert'}, runtimePackageId: 'synthetic-package', limits: {maxWorkers: 8, perUserTurns: 2, totalTurns: 8}, shutdown: {graceMs: 10000, forceMs: 5000}};
     window.__TAURI_INTERNALS__ = {invoke: async (cmd, args) => {
       if (cmd === 'central_ui_context') return {dataDirectory: config.dataDirectory, platform: 'darwin', runtimeAvailable: false, reason: 'synthetic'};
@@ -37,7 +46,17 @@ try {
       }
       if (cmd === 'central_service_status') {
         if (window.fixture.state === 'unavailable') throw {code: 'OPERATION_TIMEOUT'};
-        return {generation: 1, sequence: Date.now(), state: window.fixture.state, cleanupVerified: window.fixture.state === 'stopped', forcedStop: false};
+        return {generation: 1, sequence: Date.now(), state: window.fixture.state, cleanupVerified: window.fixture.state === 'stopped', forcedStop: false,
+          ...(window.fixture.state==='running'?{instanceId:'SYNTHETIC_CANARY',metrics:metrics()}:{})};
+      }
+      if (cmd === 'central_runtime_update_status') return {state:'unsupported',currentVersion:'1.0',checkedAt:null};
+      if (cmd === 'central_diagnostics_read'){
+        const snapshot=metrics();
+        return {schemaVersion:1,generatedAt:Date.now(),appVersion:'0.1.12',platform:'windows',
+          configuration:{status:'available',revision:1,limits:config.limits,shutdown:config.shutdown,
+            runtimeSelected:true,certificateSelected:true,errorCode:null},
+          service:{state:'running',generation:1,sequence:1,observedAt:snapshot.observedAt,cleanupVerified:false,
+            forcedStop:false,failureCode:null,metricsStatus:'fresh',metrics:snapshot,instanceId:'SYNTHETIC_CANARY'}};
       }
       if (cmd === 'central_service_context') return {candidateStartAvailable: true, needsAdmin: false, configRevision: config.revision};
       if (['central_runtime_catalog', 'central_tls_list', 'central_model_accounts_list'].includes(cmd)) return [];
@@ -45,6 +64,44 @@ try {
     }};
   });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
+  const output=path.join(root,'target/central-macos/config-ui');
+  await mkdir(output,{recursive:true});
+  const live=page.locator('.overview-metrics .runtime-workload');
+  await live.getByText('存储写入受阻').waitFor();
+  const rendered=await live.innerText();
+  assert.match(rendered,/1 分 32 秒/);
+  assert.match(rendered,/2 \/ 3/);
+  assert.match(rendered,/请勿重复发送/);
+  assert.doesNotMatch(rendered,/SYNTHETIC_CANARY/);
+  await live.screenshot({path:path.join(output,'workload-live.png')});
+  await page.evaluate(()=>{window.fixture.probe='legacy';});
+  await page.locator('.overview-metrics .runtime-workload-missing').waitFor();
+  assert.equal(await page.locator('.overview-metrics .metric strong').first().innerText(),'3');
+  await page.evaluate(()=>{window.fixture.probe='fresh';});
+  await page.getByRole('button',{name:'设置与诊断',exact:true}).click();
+  const report=page.locator('.diagnostics .runtime-workload');
+  await report.waitFor();
+  await page.locator('.diagnostics-preview summary').click();
+  const json=page.locator('.diagnostics-preview pre');
+  const readReport=async()=>JSON.parse(await json.innerText());
+  assert.equal((await readReport()).service.metrics.workload.updatedAgents,2);
+  assert.doesNotMatch(await json.innerText(),/SYNTHETIC_CANARY|central-data/);
+  await page.setViewportSize({width:390,height:780});
+  assert(await report.evaluate(element=>element.scrollWidth<=element.clientWidth+1));
+  await report.screenshot({path:path.join(output,'workload-narrow.png')});
+  await page.setViewportSize({width:1280,height:1000});
+  await page.evaluate(()=>{window.fixture.probe='invalid';});
+  await page.getByRole('button',{name:'刷新报告',exact:true}).click();
+  await page.locator('.diagnostics .runtime-workload-missing').waitFor();
+  assert.equal((await readReport()).service.metrics.workload,undefined);
+  assert.doesNotMatch(await json.innerText(),/SYNTHETIC_CANARY/);
+  console.log('CENTRAL_WORKLOAD_UI_SMOKE_OK live, recovery, legacy, narrow and redacted diagnostic preview.');
+  await page.evaluate(()=>{window.fixture.probe='stale';});
+  await page.getByRole('button',{name:'运行概览',exact:true}).click();
+  await page.locator('.overview-metrics-status').getByText(/过期/).waitFor();
+  assert.equal(await live.count(),0);
+  assert.equal(await page.locator('.overview-metrics .metric strong').first().innerText(),'—');
+  await page.evaluate(()=>{window.fixture.probe='fresh';});
   await page.getByRole('button', {name: '首次配置', exact: true}).click();
   await page.getByRole('button', {name: /下一步/}).click();
   await page.getByRole('button', {name: /下一步/}).click();

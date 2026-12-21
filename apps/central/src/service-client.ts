@@ -2,9 +2,14 @@
 import { nativeCall } from './native';
 import { invoke } from '@tauri-apps/api/core';
 
+export type ServiceWorkload = {
+  queuedRequests:number;oldestWaitMs:number;unconfirmedTurns:number;waitingApprovals:number;
+  deviceOperations:number;updatedAgents:number;unavailableActions:number;storageHealthy:boolean;
+};
 export type ServiceMetrics = {
   sequence: number; observedAt: number; onlineDevices: number; activeTurns: number;
   workers: number; readyWorkers: number; startingWorkers: number; stoppingWorkers: number;
+  workload?:ServiceWorkload;
 };
 
 export type ServiceSnapshot = {
@@ -33,14 +38,27 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const optionalNumber = (value: unknown) => value === null || value === undefined || (typeof value === 'number' && Number.isFinite(value));
 const invalid = () => ({ code: 'UI_PROTOCOL_INVALID' });
+// Export and display only the public, independently validated counters.
+// Old services continue to supply the original metrics without this block.
+function readWorkload(value: unknown, onlineDevices: number): ServiceWorkload | undefined {
+  if (!record(value) || Object.keys(value).length !== 8) return;
+  const {queuedRequests,oldestWaitMs,unconfirmedTurns,waitingApprovals,deviceOperations,updatedAgents,unavailableActions,storageHealthy} = value;
+  if (!integer(queuedRequests) || !integer(oldestWaitMs) || !integer(unconfirmedTurns) || !integer(waitingApprovals)
+      || !integer(deviceOperations) || !integer(updatedAgents) || !integer(unavailableActions) || typeof storageHealthy !== 'boolean'
+      || updatedAgents > onlineDevices || (!updatedAgents && unavailableActions > 0) || (!queuedRequests && oldestWaitMs > 0)) return;
+  const sample = {queuedRequests,oldestWaitMs,unconfirmedTurns,waitingApprovals,deviceOperations,updatedAgents,unavailableActions,storageHealthy};
+  return Object.keys(sample).every(key => Object.hasOwn(value,key)) ? sample : undefined;
+}
 export function readServiceMetrics(value: unknown): ServiceMetrics {
   if (!record(value) || !integer(value.sequence) || value.sequence < 1 || !integer(value.observedAt) || value.observedAt < 1 ||
       !integer(value.onlineDevices) || value.onlineDevices > 100000 ||
       !['activeTurns', 'workers', 'readyWorkers', 'startingWorkers', 'stoppingWorkers'].every(key => integer(value[key]) && (value[key] as number) <= 128) ||
       (value.readyWorkers as number) > (value.workers as number)) throw invalid();
+  const workload = readWorkload(value.workload, value.onlineDevices);
   return { sequence: value.sequence, observedAt: value.observedAt, onlineDevices: value.onlineDevices,
     activeTurns: value.activeTurns as number, workers: value.workers as number, readyWorkers: value.readyWorkers as number,
-    startingWorkers: value.startingWorkers as number, stoppingWorkers: value.stoppingWorkers as number };
+    startingWorkers: value.startingWorkers as number, stoppingWorkers: value.stoppingWorkers as number,
+    ...(workload ? { workload } : {}) };
 }
 export function readServiceSnapshot(value: unknown): ServiceSnapshot {
   if (!record(value) || !integer(value.generation) || !integer(value.sequence) || !['stopped', 'starting', 'running', 'stopping', 'failed'].includes(String(value.state)) ||

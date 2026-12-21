@@ -41,6 +41,13 @@ try {
   await assert.rejects(failed,/MODEL_PROXY_CONFIG_INVALID/);
   const recovered=host.refreshModelProxy();host.accept({...reply,updateId:frames.at(-1).updateId,proxy:{}});assert.deepEqual(await recovered,{});
   await host.emit('ready');
+  const counts={onlineDevices:2,activeTurns:1,workers:1,readyWorkers:1,startingWorkers:0,stoppingWorkers:0};
+  const workload={queuedRequests:3,oldestWaitMs:9000,unconfirmedTurns:2,waitingApprovals:1,
+    deviceOperations:2,updatedAgents:1,unavailableActions:4,storageHealthy:true};
+  host.startMetrics(()=>counts,()=>workload);
+  assert.deepEqual(frames.at(-1),{method:'central/service',protocol:'central-service-host/v1',instanceId:instance,
+    event:'metrics',sequence:1,metrics:counts,workload});
+  host.stopMetrics();
   await new Promise(resolve=>setTimeout(resolve,5100));
   assert.equal(frames.at(-1).event,'modelProxyRefreshRequested');
   host.accept({...reply,updateId:frames.at(-1).updateId,proxy:{}});assert.equal(host.modelProxyStatus().state,'ready');
@@ -65,6 +72,10 @@ try {
   busy=false;host.accept(control('stop/idle'));assert.equal(frames.at(-1).accepted,true);assert.equal(host.updateBlocked,true);
   const validating=new NativeServiceHost(instance,{config:host.config,tls:{cert:'synthetic',key:'synthetic'},account:{tokens:{access_token:updated,account_id:'same-fixture-account'}},updateValidation:true});
   assert.equal(validating.updateBlocked,true);
+  validating.startMetrics(()=>counts,()=>({...workload,privatePath:'MUST_NEVER_REACH_NATIVE'}));
+  assert.deepEqual(frames.at(-1),{method:'central/service',protocol:'central-service-host/v1',instanceId:instance,
+    event:'metrics',sequence:1,metrics:counts});
+  validating.stopMetrics();
   assert.throws(()=>validating.accept(control('update/accept')),/SERVICE_CONTROL_INVALID/);
   validating.bindVerification(async()=>{throw Error('synthetic private failure');});
   validating.accept(control('update/verify'));await new Promise(resolve=>setImmediate(resolve));assert.equal(frames.at(-1).accepted,false);assert.equal(validating.updateBlocked,true);

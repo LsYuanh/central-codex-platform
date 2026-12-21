@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { nativeAvailable } from './native';
 import { RuntimeUpdates } from './RuntimeUpdates';
+import { RuntimeWorkload } from './RuntimeWorkload';
 import { createDiagnosticsSession, diagnosticsMessage, initialDiagnosticsState } from './diagnostics-client';
 
 const serviceLabels = { stopped: '已停止', starting: '正在启动', running: '正在运行', stopping: '正在停止', failed: '运行失败' };
@@ -31,6 +32,7 @@ export function Diagnostics({ onConfigure }: { onConfigure: () => void }) {
       {report && <div className="inspection-config"><span>应用版本 {report.appVersion}</span><span>系统 {report.platform === 'windows' ? 'Windows' : report.platform === 'macos' ? 'macOS' : '其他系统'}</span><span>报告格式 v{report.schemaVersion}</span></div>}
     </section>
 
+    {service?.metrics&&<RuntimeWorkload metrics={service.metrics} snapshot/>}
     <div className="diagnostics-grid">
       <section className="card inspection-panel"><div className="section-title"><h2>服务故障与恢复</h2>{service && <span className={`badge ${service.failureCode || service.forcedStop ? 'warning' : ''}`}>{serviceLabels[service.state]}</span>}</div>
         {!service ? <p className="section-description">采集报告后，可查看受管服务状态与恢复建议。</p> : <>

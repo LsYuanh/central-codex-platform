@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { createModelPipeTls } from '../../services/central-gateway/dist/model-pipe-tls.js';
 import { protectSyntheticFixture } from './windows-private-fixture.mjs';
 import { verifyCandidate } from '../../scripts/build/stage-central-gateway.mjs';
-import {collectServiceMetrics,ServiceMetricsEmitter,validateServiceMetrics} from '../../services/central-gateway/dist/service-metrics.js';
+import {collectServiceMetrics,sampleServiceWorkload,ServiceMetricsEmitter,validateServiceMetrics} from '../../services/central-gateway/dist/service-metrics.js';
 
 const protocol='central-service-host/v1';
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -35,6 +35,22 @@ export async function smokeMetrics(){
   assert.throws(()=>collectServiceMetrics([{ready:true,socket:{readyState:9}}],[]),/SERVICE_METRICS_INVALID/);
   assert.throws(()=>validateServiceMetrics({...zero,untrusted:0}),/SERVICE_METRICS_INVALID/);
   checks.push('invalid-missing-overflow-counts-and-invalid-pids-fail-without-zero-substitution');
+  const workload={queuedRequests:3,oldestWaitMs:91000,unconfirmedTurns:1,waitingApprovals:2,
+    deviceOperations:4,updatedAgents:1,unavailableActions:5,storageHealthy:false};
+  const detached=sampleServiceWorkload(()=>workload,1);
+  assert.deepEqual(detached,workload);
+  assert.notEqual(detached,workload);
+  assert.equal(sampleServiceWorkload(undefined,1),undefined);
+  assert.equal(sampleServiceWorkload(()=>{throw Error('unavailable');},1),undefined);
+  for(const fields of [{updatedAgents:2},{queuedRequests:0},{updatedAgents:0},{oldestWaitMs:-1},
+    {deviceOperations:1.5},{unconfirmedTurns:'0'},{storageHealthy:1},{waitingApprovals:Number.MAX_SAFE_INTEGER+1},
+    {deviceName:'SYNTHETIC_PRIVATE'}]){
+    assert.equal(sampleServiceWorkload(()=>({...workload,...fields}),1),undefined);
+  }
+  const untrusted=Object.assign(Object.create({toJSON(){return 'SYNTHETIC_PRIVATE';}}),workload);
+  assert.equal(JSON.stringify(sampleServiceWorkload(()=>untrusted,1)),JSON.stringify(workload));
+  assert.throws(()=>validateServiceMetrics({...zero,workload}),/SERVICE_METRICS_INVALID/);
+  checks.push('optional-workload-is-detached-validated-and-outside-legacy-metrics');
   const tasks=new Map();let next=0;const timing={schedule:(callback,delayMs)=>{assert.equal(delayMs,2000);tasks.set(++next,callback);return next;},cancel:id=>tasks.delete(id)};
   const settle=async()=>{for(let i=0;i<5;i++)await Promise.resolve();};
   const frames=[],failures=[];let release,sampled=0;

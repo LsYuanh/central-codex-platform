@@ -1,0 +1,16 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+.runtime-workload{padding:19px 23px;margin:16px 0;font-size:12px;color:#566d82;overflow-wrap:anywhere}
+.runtime-workload header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.runtime-workload h2{margin:0;font-size:15px;color:#31485f}
+.runtime-workload .workload-issue{color:#a43e29;font-weight:600}
+.runtime-workload dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px 20px;margin:18px 0}
+.runtime-workload dt{line-height:1.6}
+.runtime-workload dd{margin:4px 0 0;color:#263f55;font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+.runtime-workload details{border-top:1px solid var(--line);padding-top:12px;line-height:1.75}
+.runtime-workload summary{cursor:pointer;color:#385e7f}
+.runtime-workload ul{margin:8px 0 0;padding-left:20px}
+.runtime-workload li{margin:5px 0}
+.runtime-workload p{margin:6px 0 0}
+.runtime-workload-missing{margin:10px 0;color:#65798d;font-size:12px;line-height:1.7}
+@media(max-width:990px){.runtime-workload dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.runtime-workload{padding:15px}.runtime-workload dd{font-size:14px}}

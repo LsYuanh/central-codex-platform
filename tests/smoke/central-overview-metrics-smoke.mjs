@@ -23,6 +23,25 @@ await check('real zero and independent starting/stopping counts survive parsing'
   const parsed = dto.readServiceSnapshot(running);
   assert.equal(parsed.metrics.startingWorkers, 1); assert.deepEqual(model.metricsView({ ...state, snapshot: parsed }).numbers, [0, 0, 0]);
 });
+await check('optional aggregates expire with the original sample and reject stale reuse', () => {
+  const workload={queuedRequests:1,oldestWaitMs:22,unconfirmedTurns:2,waitingApprovals:3,deviceOperations:4,
+    updatedAgents:1,unavailableActions:5,storageHealthy:false};
+  const current={...running,metrics:{...metrics,onlineDevices:2,workload}};
+  const parsed=dto.readServiceSnapshot(current);
+  assert.deepEqual(parsed.metrics.workload,workload);
+  assert.notEqual(parsed.metrics.workload,workload);
+  const sample={...state,snapshot:parsed};
+  assert.equal(model.metricsView(sample).metrics.workload.storageHealthy,false);
+  assert.equal(model.metricsView({...sample,now:time+10_001}).metrics,null);
+  assert.throws(()=>model.acceptMetricsSnapshot(parsed,dto.readServiceSnapshot({
+    ...current,metrics:{...current.metrics,workload:{...workload,waitingApprovals:6}}})));
+  for(const fields of [{storageHealthy:'true'},{unavailableActions:-2},{queuedRequests:0},{updatedAgents:3},
+    {updatedAgents:0},{waitingApprovals:1.1},{path:'SYNTHETIC_PRIVATE'}]){
+    const legacy=dto.readServiceMetrics({...current.metrics,workload:{...workload,...fields}});
+    assert.equal(legacy.onlineDevices,2);
+    assert(!Object.hasOwn(legacy,'workload'));
+  }
+});
 await check('public metrics parsing detaches and strips unknown fields', () => {
   const input = structuredClone(running); input.secret = 'SYNTHETIC'; input.metrics.secret = 'SYNTHETIC';
   const parsed = dto.readServiceSnapshot(input); input.metrics.onlineDevices = 5;

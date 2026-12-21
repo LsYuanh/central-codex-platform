@@ -1,11 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 // Public counts only: no identities, paths, model names or credentials.
 export type ServiceMetrics = {onlineDevices:number;activeTurns:number;workers:number;readyWorkers:number;startingWorkers:number;stoppingWorkers:number};
+export type ServiceWorkload = {
+  queuedRequests:number;oldestWaitMs:number;unconfirmedTurns:number;waitingApprovals:number;
+  deviceOperations:number;updatedAgents:number;unavailableActions:number;storageHealthy:boolean;
+};
 type AgentSnapshot = {ready:boolean;socket:{readyState:number}};
 type WorkerSnapshot = {pid?:number;alive:boolean;ready:boolean;starting:boolean;stopping:boolean;activeTurns:number};
 const keys = ['onlineDevices','activeTurns','workers','readyWorkers','startingWorkers','stoppingWorkers'] as const;
 const invalid = () => Error('SERVICE_METRICS_INVALID');
 const count = (value:unknown):value is number => typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
+
+// The legacy metrics payload is a strict six-key object. Emit additional
+// diagnostics beside it, sampled once on the same clock. Never serialize a
+// provider object directly or let a missing optional probe stop the gateway.
+export function sampleServiceWorkload(read:(()=>ServiceWorkload)|undefined,onlineDevices:number):ServiceWorkload|undefined {
+  if(!read)return;
+  try{
+    const value=read();
+    if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==8)return;
+    const {queuedRequests,oldestWaitMs,unconfirmedTurns,waitingApprovals,deviceOperations,updatedAgents,unavailableActions,storageHealthy}=value;
+    const sample={queuedRequests,oldestWaitMs,unconfirmedTurns,waitingApprovals,deviceOperations,updatedAgents,unavailableActions,storageHealthy};
+    if(!Object.keys(sample).every(k=>Object.hasOwn(value,k))||
+       ![queuedRequests,oldestWaitMs,unconfirmedTurns,waitingApprovals,deviceOperations,updatedAgents,unavailableActions,onlineDevices].every(count)||
+       typeof storageHealthy!=='boolean'||updatedAgents>onlineDevices||(queuedRequests===0&&oldestWaitMs!==0)||
+       (updatedAgents===0&&unavailableActions!==0))return;
+    return sample;
+  }catch{return;}
+}
 
 export function validateServiceMetrics(value:ServiceMetrics):ServiceMetrics {
   if(!value||typeof value!=='object'||Object.keys(value).length!==keys.length||keys.some(key=>!count(value[key])))throw invalid();

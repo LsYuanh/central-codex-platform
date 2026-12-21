@@ -32,6 +32,41 @@ pub struct RuntimeMetrics {
     /// Native receipt time, never a child-provided clock. Consumers hide samples
     /// older than ten seconds; absence/staleness must not be presented as zero.
     pub observed_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload: Option<RuntimeWorkload>,
+}
+
+/// Numeric aggregates only. This is a sibling of the six-field metrics on
+/// the service wire and shares the sample's sequence and native receipt time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeWorkload {
+    queued_requests: u64,
+    oldest_wait_ms: u64,
+    unconfirmed_turns: u64,
+    waiting_approvals: u64,
+    device_operations: u64,
+    updated_agents: u64,
+    unavailable_actions: u64,
+    storage_healthy: bool,
+}
+impl RuntimeWorkload {
+    pub(crate) fn valid(&self, online_devices: u64) -> bool {
+        self.updated_agents <= online_devices
+            && (self.updated_agents > 0 || self.unavailable_actions == 0)
+            && (self.queued_requests > 0 || self.oldest_wait_ms == 0)
+            && [
+                self.queued_requests,
+                self.oldest_wait_ms,
+                self.unconfirmed_turns,
+                self.waiting_approvals,
+                self.device_operations,
+                self.updated_agents,
+                self.unavailable_actions,
+            ]
+            .iter()
+            .all(|value| *value <= MAX_SAFE_INTEGER)
+    }
 }
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -465,7 +500,11 @@ enum Event {
     AccountUpdated(String),
     IdleStopResult(String, bool),
     RuntimeVerified(String, bool),
-    Metrics { sequence: u64, counts: MetricCounts },
+    Metrics {
+        sequence: u64,
+        counts: MetricCounts,
+        workload: Option<RuntimeWorkload>,
+    },
 }
 
 fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
@@ -530,9 +569,17 @@ fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
             }
             let counts: MetricCounts =
                 serde_json::from_value(value.get("metrics")?.clone()).ok()?;
-            counts
-                .valid()
-                .then_some(Event::Metrics { sequence, counts })
+            // A malformed optional probe cannot suppress the trusted baseline
+            // or reuse an older workload estimate. Treat it as unavailable.
+            let workload = value
+                .get("workload")
+                .and_then(|v| serde_json::from_value::<RuntimeWorkload>(v.clone()).ok())
+                .filter(|v| v.valid(counts.online_devices));
+            counts.valid().then_some(Event::Metrics {
+                sequence,
+                counts,
+                workload,
+            })
         }
         _ => None,
     }
@@ -545,6 +592,7 @@ fn record_metrics(
     ready: bool,
     sequence: u64,
     counts: MetricCounts,
+    workload: Option<RuntimeWorkload>,
 ) {
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if !ready
@@ -573,6 +621,7 @@ fn record_metrics(
         stopping_workers: counts.stopping_workers,
         sequence,
         observed_at: now_ms(),
+        workload: workload.filter(|row| row.valid(counts.online_devices)),
     });
     tick(&mut state);
 }
@@ -817,13 +866,18 @@ fn supervise(
                         Event::Failed => {
                             failure.get_or_insert("SERVICE_GATEWAY_FAILED");
                         }
-                        Event::Metrics { sequence, counts }
-                            if ready
-                                && failure.is_none()
-                                && stopping.is_none()
-                                && forcing.is_none() =>
+                        Event::Metrics {
+                            sequence,
+                            counts,
+                            workload,
+                        } if ready
+                            && failure.is_none()
+                            && stopping.is_none()
+                            && forcing.is_none() =>
                         {
-                            record_metrics(state, generation, instance, ready, sequence, counts);
+                            record_metrics(
+                                state, generation, instance, ready, sequence, counts, workload,
+                            );
                         }
                         _ => {}
                     }
@@ -1530,6 +1584,78 @@ mod tests {
         );
     }
     #[test]
+    fn workload_is_optional_strict_and_replaced_with_its_metrics_sample() {
+        let aggregate = serde_json::json!({"queuedRequests":3,"oldestWaitMs":42_000,
+            "unconfirmedTurns":2,"waitingApprovals":1,"deviceOperations":3,
+            "updatedAgents":1,"unavailableActions":4,"storageHealthy":false});
+        let mut frame = serde_json::json!({"method":"central/service","protocol":PROTOCOL,
+            "instanceId":"current","event":"metrics","sequence":1,"metrics":{
+                "onlineDevices":2,"activeTurns":1,"workers":1,"readyWorkers":1,
+                "startingWorkers":0,"stoppingWorkers":0
+            },"workload":aggregate});
+        let parse = |frame: &serde_json::Value| {
+            control_event(&serde_json::to_vec(frame).unwrap(), "current")
+        };
+        let Some(Event::Metrics {
+            sequence,
+            counts: sample,
+            workload,
+        }) = parse(&frame)
+        else {
+            panic!("valid sample missing")
+        };
+        let service = ServiceProcess::new();
+        {
+            let mut state = service.state.lock().unwrap();
+            state.state = State::Running;
+            state.generation = 1;
+            state.instance_id = Some("current".into());
+            state.cleanup_verified = false;
+        }
+        record_metrics(
+            &service.state,
+            1,
+            "current",
+            true,
+            sequence,
+            sample,
+            workload,
+        );
+        let accepted = serde_json::to_value(service.snapshot().metrics).unwrap();
+        assert_eq!(accepted["workload"], aggregate);
+        for (field, value) in [
+            ("queuedRequests", serde_json::json!(0)),
+            ("oldestWaitMs", serde_json::json!(-1)),
+            ("unconfirmedTurns", serde_json::json!(MAX_SAFE_INTEGER + 1)),
+            ("waitingApprovals", serde_json::json!(1.5)),
+            ("updatedAgents", serde_json::json!(3)),
+            ("updatedAgents", serde_json::json!(0)),
+            ("storageHealthy", serde_json::json!("private")),
+            ("secret", serde_json::json!("private")),
+        ] {
+            let mut bad = frame.clone();
+            bad["workload"][field] = value;
+            assert!(matches!(
+                parse(&bad),
+                Some(Event::Metrics { workload: None, .. })
+            ));
+        }
+        frame.as_object_mut().unwrap().remove("workload");
+        assert!(matches!(
+            parse(&frame),
+            Some(Event::Metrics { workload: None, .. })
+        ));
+        record_metrics(&service.state, 1, "current", true, 2, counts(), None);
+        assert!(
+            serde_json::to_value(service.snapshot().metrics)
+                .unwrap()
+                .get("workload")
+                .is_none()
+        );
+        frame["metrics"]["workload"] = aggregate;
+        assert!(parse(&frame).is_none(), "the six legacy keys remain strict");
+    }
+    #[test]
     fn metrics_require_ready_and_current_generation_and_strictly_increasing_sequence() {
         let service = ServiceProcess::new();
         {
@@ -1539,9 +1665,9 @@ mod tests {
             state.instance_id = Some("current".into());
             state.cleanup_verified = false;
         }
-        record_metrics(&service.state, 7, "current", false, 1, counts());
+        record_metrics(&service.state, 7, "current", false, 1, counts(), None);
         assert!(service.snapshot().metrics.is_none());
-        record_metrics(&service.state, 7, "current", true, 1, counts());
+        record_metrics(&service.state, 7, "current", true, 1, counts(), None);
         let first = service.snapshot();
         let sample = first.metrics.clone().unwrap();
         assert_eq!(sample.sequence, 1);
@@ -1559,15 +1685,16 @@ mod tests {
                 true,
                 sequence,
                 counts(),
+                None,
             );
             assert_eq!(service.snapshot().sequence, first.sequence);
             assert_eq!(service.snapshot().metrics, first.metrics);
         }
-        record_metrics(&service.state, 7, "current", true, 2, counts());
+        record_metrics(&service.state, 7, "current", true, 2, counts(), None);
         assert_eq!(service.snapshot().metrics.unwrap().sequence, 2);
         update(&service.state, 7, |state| state.state = State::Stopping);
         assert!(service.snapshot().metrics.is_none());
-        record_metrics(&service.state, 7, "current", true, 3, counts());
+        record_metrics(&service.state, 7, "current", true, 3, counts(), None);
         assert!(service.snapshot().metrics.is_none());
         {
             let mut state = service.state.lock().unwrap();
@@ -1576,10 +1703,10 @@ mod tests {
             state.instance_id = Some("next".into());
             tick(&mut state);
         }
-        record_metrics(&service.state, 7, "current", true, 3, counts());
+        record_metrics(&service.state, 7, "current", true, 3, counts(), None);
         assert!(service.snapshot().metrics.is_none());
         update(&service.state, 8, |state| state.state = State::Running);
-        record_metrics(&service.state, 8, "next", true, 1, counts());
+        record_metrics(&service.state, 8, "next", true, 1, counts(), None);
         assert_eq!(service.snapshot().metrics.unwrap().sequence, 1);
     }
     #[test]
@@ -1597,6 +1724,7 @@ mod tests {
             stopping_workers: 0,
             sequence: 1,
             observed_at: now_ms(),
+            workload: None,
         });
         for state in [
             State::Starting,
