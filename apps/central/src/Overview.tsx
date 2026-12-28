@@ -40,9 +40,21 @@ export function useReadings(data: Dashboard) {
     issues.push(["远程管理尚未就绪", "检查管理身份与 HTTPS 监听", "shield"]);
   const pending = data.devices.filter((d) => d.state === "pending").length;
   if (pending) issues.push([pending + " 个设备申请", "请与申请人核对短语后处理", "shield"]);
-  if (metrics?.workload?.storageHealthy === false) issues.push(["存储异常", "检查中央数据盘与写入权限", "chip"]);
+  if (metrics?.workload?.storageHealthy === false)
+    issues.push(["存储异常", "检查中央数据盘与写入权限", "chip"]);
   if (metrics?.workload?.unconfirmedTurns)
     issues.push(["有任务结果待核对", "请回原会话查看回执，避免重复执行", "chip"]);
+  if (s.monitor) {
+    const codes = s.monitor.alerts.filter((a) => !a.resolved).map((a) => a.code);
+    const overlap: Record<string, string> = {
+      业务异常: "SERVICE_FAULT",
+      存储异常: "STORAGE_UNSAFE",
+      运行统计不可用: "METRICS_STALE",
+      有任务结果待核对: "TURN_UNKNOWN",
+    };
+    for (let i = issues.length - 1; i >= 0; i--)
+      if (codes.includes(overlap[issues[i][0]])) issues.splice(i, 1);
+  }
   return { stopped, metrics, stale, points, issues, expired: elapsed > 10000 };
 }
 export type Readings = ReturnType<typeof useReadings>;
@@ -119,7 +131,10 @@ export function Trend({ readings: r }: { readings: Readings }) {
           const pos = ((e.clientX - rect.left) * 570) / rect.width;
           if (items.length)
             setCursor(
-              items.reduce((best, p, i) => (Math.abs(x(p) - pos) < Math.abs(x(items[best]) - pos) ? i : best), 0),
+              items.reduce(
+                (best, p, i) => (Math.abs(x(p) - pos) < Math.abs(x(items[best]) - pos) ? i : best),
+                0,
+              ),
             );
         }}
         onPointerLeave={() => setCursor(undefined)}
@@ -153,7 +168,9 @@ export function Trend({ readings: r }: { readings: Readings }) {
                 d={items
                   .map(
                     (p, j) =>
-                      (j && p.instance === items[j - 1].instance && p.at - items[j - 1].at < 10000 ? "L" : "M") +
+                      (j && p.instance === items[j - 1].instance && p.at - items[j - 1].at < 10000
+                        ? "L"
+                        : "M") +
                       x(p) +
                       " " +
                       y(p[k]),
@@ -190,7 +207,13 @@ export function Services({ data }: { data: Dashboard }) {
     ["server", "中央网关", labels[s.business], "server", s.business === "running"],
     ["globe", "远程管理", c.httpsListening ? "HTTPS 已监听" : "未开启", "globe", c.httpsListening],
     ["box", "模型接入", c.management.startProfile ? "已选择 · 待核验" : "待配置", "box", false],
-    ["device", "管理设备", data.devices.filter((d) => d.state === "trusted").length + " 台受信", "shield", false],
+    [
+      "device",
+      "管理设备",
+      data.devices.filter((d) => d.state === "trusted").length + " 台受信",
+      "shield",
+      false,
+    ],
   ];
   return (
     <section className="panel pad">
@@ -245,6 +268,14 @@ export function Issues({ items, all = false }: { items: Readings["issues"]; all?
   );
 }
 const actions: Record<string, string> = {
+  pause: "进入维护",
+  resume: "恢复接入",
+  recover: "自动恢复",
+  recovery: "恢复判定",
+  "recovery-policy": "恢复策略",
+  ack: "接手告警",
+  service_worker: "查询 Worker 实例",
+  service_verify: "核验运行包",
   activate: "切换受信版本",
   "management-start": "管理服务启动",
   "owner-init": "建立管理所有者",
@@ -305,7 +336,7 @@ export function Events({ items, all = false }: { items: Audit[]; all?: boolean }
   return (
     <section className="panel pad">
       <div className="between wrap">
-        <h2>{all ? "管理操作 · 最近 24 条" : "最近事件"}</h2>
+        <h2>{all ? "管理操作 · 最近 100 条" : "最近事件"}</h2>
         {all ? (
           <select aria-label="操作类型" value={kind} onChange={(e) => setKind(e.target.value)}>
             <option value="">全部类型</option>
@@ -331,7 +362,7 @@ export function Events({ items, all = false }: { items: Audit[]; all?: boolean }
           onChange={(e) => filter(e.target.value)}
         />
       )}
-      {rows.slice(0, all ? 24 : 4).map((a) => (
+      {rows.slice(0, all ? 100 : 4).map((a) => (
         <div key={a.seq}>
           <button
             className="listbtn"

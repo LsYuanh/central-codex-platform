@@ -34,6 +34,40 @@ pub struct RuntimeMetrics {
     pub observed_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload: Option<RuntimeWorkload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operations: Option<RuntimeOperations>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeOperations {
+    pub maintenance: bool,
+    idle: bool,
+    clients: u32,
+    requests: u32,
+    failures: u32,
+    streams: u32,
+    first_p95: Option<u32>,
+    end_p95: Option<u32>,
+    worker_failures: u32,
+    worker_fault: Option<String>,
+}
+impl RuntimeOperations {
+    fn valid(&self) -> bool {
+        self.streams <= self.failures
+            && self.failures <= self.requests
+            && self.first_p95.is_none_or(|v| v <= 120001)
+            && self.end_p95.is_none_or(|v| v <= 120001)
+            && matches!(
+                self.worker_fault.as_deref(),
+                None | Some(
+                    "WORKER_START_FAILED"
+                        | "WORKER_EXIT"
+                        | "WORKER_LAUNCHER_CHANGED"
+                        | "WORKER_CLEANUP_UNVERIFIED"
+                )
+            )
+    }
 }
 
 /// Numeric aggregates only. This is a sibling of the six-field metrics on
@@ -153,7 +187,40 @@ fn now_ms() -> u64 {
 }
 
 type Shared = Arc<Mutex<Snapshot>>;
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReport {
+    state: String,
+    epoch: Option<String>,
+    queued: u32,
+    calls: u32,
+    turns: u32,
+    uncertain: u32,
+    fault: Option<String>,
+}
+impl WorkerReport {
+    fn valid(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "absent" | "starting" | "initializing" | "stopping" | "ready"
+        ) && self
+            .epoch
+            .as_ref()
+            .is_none_or(|e| e.len() == 36 && e.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()))
+            && self.uncertain <= self.turns
+            && matches!(
+                self.fault.as_deref(),
+                None | Some(
+                    "WORKER_LAUNCHER_CHANGED"
+                        | "WORKER_START_FAILED"
+                        | "WORKER_EXIT"
+                        | "WORKER_CLEANUP_UNVERIFIED"
+                )
+            )
+    }
+}
 enum Command {
+    Diagnose(u64, String, Zeroizing<Vec<u8>>, mpsc::Sender<WorkerReport>),
     Start(u64, String, Instant, LaunchSpec),
     Stop(u64),
     Force(u64),
@@ -215,6 +282,70 @@ impl ServiceProcess {
         receive
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| "SERVICE_CONNECTION_TIMEOUT")?
+    }
+    pub fn diagnose(&self, instance: &str, user: &str) -> Result<WorkerReport, &'static str> {
+        let s = self.snapshot();
+        if s.state != State::Running || s.instance_id.as_deref() != Some(instance) {
+            return Err("SERVICE_INSTANCE_MISMATCH");
+        }
+        // Never send an unknown command to a legacy host (it would fail closed).
+        if !s
+            .metrics
+            .is_some_and(|m| m.operations.is_some() && now_ms().abs_diff(m.observed_at) <= 10000)
+        {
+            return Err("DIAGNOSTIC_UNAVAILABLE");
+        }
+        let id = native::random_id()?;
+        let mut frame=serde_json::to_vec(&serde_json::json!({"method":"central/service","protocol":PROTOCOL,"instanceId":instance,
+          "command":"worker/diagnose","user":user,"updateId":id})).map_err(|_|"SERVICE_REQUEST_INVALID")?;
+        frame.push(b'\n');
+        let (send, recv) = mpsc::channel();
+        self.commands
+            .send(Command::Diagnose(
+                s.generation,
+                id,
+                Zeroizing::new(frame),
+                send,
+            ))
+            .map_err(|_| "SERVICE_ACTOR_UNAVAILABLE")?;
+        let result = recv
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|_| "DIAGNOSTIC_UNAVAILABLE")?;
+        let current = self.snapshot();
+        if current.state != State::Running || current.generation != s.generation {
+            return Err("SERVICE_INSTANCE_MISMATCH");
+        }
+        Ok(result)
+    }
+    pub fn maintenance(&self, instance: &str, paused: bool) -> Result<(), &'static str> {
+        let state = self.snapshot();
+        if state.state != State::Running || state.instance_id.as_deref() != Some(instance) {
+            return Err("SERVICE_INSTANCE_MISMATCH");
+        }
+        if !state
+            .metrics
+            .is_some_and(|m| m.operations.is_some() && now_ms().abs_diff(m.observed_at) <= 10000)
+        {
+            return Err("MAINTENANCE_UNAVAILABLE");
+        }
+        let id = native::random_id()?;
+        let mut frame=serde_json::to_vec(&serde_json::json!({"method":"central/service","protocol":PROTOCOL,"instanceId":instance,"updateId":id,
+        "command":if paused{"maintenance/enter"}else{"maintenance/leave"}})).map_err(|_|"SERVICE_REQUEST_INVALID")?;
+        frame.push(b'\n');
+        let (send, receive) = mpsc::channel();
+        self.commands
+            .send(Command::Account(
+                state.generation,
+                id,
+                Zeroizing::new(frame),
+                Duration::from_secs(8),
+                send,
+            ))
+            .map_err(|_| "SERVICE_ACTOR_UNAVAILABLE")?;
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "MAINTENANCE_TIMEOUT")?
+            .map_err(|_| "MAINTENANCE_UNCONFIRMED")
     }
     pub fn verify_runtime(&self, accept: bool) -> Result<(), &'static str> {
         let state = self.snapshot();
@@ -500,10 +631,12 @@ enum Event {
     AccountUpdated(String),
     IdleStopResult(String, bool),
     RuntimeVerified(String, bool),
+    WorkerReport(String, WorkerReport),
     Metrics {
         sequence: u64,
         counts: MetricCounts,
         workload: Option<RuntimeWorkload>,
+        operations: Option<RuntimeOperations>,
     },
 }
 
@@ -552,7 +685,14 @@ fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
                 value.get("accepted")?.as_bool()?,
             ))
         }
-        "runtimeVerified" => {
+        "workerReport" => {
+            let id = value.get("updateId")?.as_str()?;
+            let report: WorkerReport = serde_json::from_value(value.get("report")?.clone()).ok()?;
+            report
+                .valid()
+                .then(|| Event::WorkerReport(id.into(), report))
+        }
+        "runtimeVerified" | "maintenanceResult" => {
             let id = value.get("updateId")?.as_str()?;
             if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
@@ -578,6 +718,10 @@ fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
             counts.valid().then_some(Event::Metrics {
                 sequence,
                 counts,
+                operations: value
+                    .get("operations")
+                    .and_then(|v| serde_json::from_value::<RuntimeOperations>(v.clone()).ok())
+                    .filter(RuntimeOperations::valid),
                 workload,
             })
         }
@@ -585,6 +729,7 @@ fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
     }
 }
 
+#[cfg(test)]
 fn record_metrics(
     state: &Shared,
     generation: u64,
@@ -593,6 +738,20 @@ fn record_metrics(
     sequence: u64,
     counts: MetricCounts,
     workload: Option<RuntimeWorkload>,
+) {
+    record_sample(
+        state, generation, instance, ready, sequence, counts, workload, None,
+    )
+}
+fn record_sample(
+    state: &Shared,
+    generation: u64,
+    instance: &str,
+    ready: bool,
+    sequence: u64,
+    counts: MetricCounts,
+    workload: Option<RuntimeWorkload>,
+    operations: Option<RuntimeOperations>,
 ) {
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if !ready
@@ -621,6 +780,7 @@ fn record_metrics(
         stopping_workers: counts.stopping_workers,
         sequence,
         observed_at: now_ms(),
+        operations,
         workload: workload.filter(|row| row.valid(counts.online_devices)),
     });
     tick(&mut state);
@@ -707,7 +867,7 @@ fn actor(state: Shared, commands: mpsc::Receiver<Command>) {
                 }
             }
             Command::Shutdown => return,
-            Command::Stop(_) | Command::Force(_) => {}
+            Command::Stop(_) | Command::Force(_) | Command::Diagnose(..) => {}
             Command::Account(_, _, _, _, reply) => {
                 let _ = reply.send(Err("SERVICE_INSTANCE_MISMATCH"));
             }
@@ -731,6 +891,7 @@ fn supervise(
     let mut forcing: Option<Instant> = None;
     let mut failure: Option<&'static str> = None;
     let mut shutdown = false;
+    let mut diagnostic: Option<(String, Instant, mpsc::Sender<WorkerReport>)> = None;
     let mut proxy_lookup: Option<mpsc::Receiver<Zeroizing<Vec<u8>>>> = None;
     let mut proxy_reply: Option<Zeroizing<Vec<u8>>> = None;
     let mut account_update: Option<(String, Instant, mpsc::Sender<Result<(), &'static str>>)> =
@@ -738,6 +899,18 @@ fn supervise(
     loop {
         while let Ok(command) = commands.try_recv() {
             match command {
+                Command::Diagnose(g, id, frame, reply) => {
+                    if g == generation
+                        && ready
+                        && stopping.is_none()
+                        && forcing.is_none()
+                        && diagnostic.is_none()
+                        && account_update.is_none()
+                        && child.send_account(frame).is_ok()
+                    {
+                        diagnostic = Some((id, Instant::now() + Duration::from_secs(5), reply));
+                    }
+                }
                 Command::Account(g, id, frame, timeout, reply) => {
                     if g != generation
                         || !ready
@@ -799,6 +972,15 @@ fn supervise(
                         }
                         Event::AccountUpdatesReady if ready => {
                             update(state, generation, |s| s.account_updates_supported = true);
+                        }
+                        Event::WorkerReport(id, report) => {
+                            if diagnostic
+                                .as_ref()
+                                .is_some_and(|(expected, _, _)| *expected == id)
+                                && let Some((_, _, reply)) = diagnostic.take()
+                            {
+                                let _ = reply.send(report);
+                            }
                         }
                         Event::RuntimeVerified(id, accepted) => {
                             if account_update
@@ -870,13 +1052,15 @@ fn supervise(
                             sequence,
                             counts,
                             workload,
+                            operations,
                         } if ready
                             && failure.is_none()
                             && stopping.is_none()
                             && forcing.is_none() =>
                         {
-                            record_metrics(
+                            record_sample(
                                 state, generation, instance, ready, sequence, counts, workload,
+                                operations,
                             );
                         }
                         _ => {}
@@ -886,6 +1070,12 @@ fn supervise(
             Err(code) => {
                 failure.get_or_insert(code);
             }
+        }
+        if diagnostic
+            .as_ref()
+            .is_some_and(|(_, deadline, _)| Instant::now() >= *deadline)
+        {
+            diagnostic = None;
         }
         if let Some(receive) = &proxy_lookup {
             match receive.try_recv() {
@@ -949,7 +1139,15 @@ fn supervise(
             // Process exit alone is insufficient: the gateway may have left a
             // host/AppServer descendant alive. Reap the owned tree before reuse.
             if !ack {
-                failure.get_or_insert("SERVICE_UNEXPECTED_EXIT");
+                // A nonzero exit after readiness, without a stop or protocol failure,
+                // is distinct from a clean disconnect or an unverifiable shutdown.
+                failure.get_or_insert(
+                    if ready && stopping.is_none() && !child.exit_success() && child.clean() {
+                        "SERVICE_PROCESS_CRASH"
+                    } else {
+                        "SERVICE_UNEXPECTED_EXIT"
+                    },
+                );
             }
             if !child.exit_success() {
                 failure.get_or_insert("SERVICE_EXIT_FAILED");
@@ -1600,6 +1798,7 @@ mod tests {
             sequence,
             counts: sample,
             workload,
+            ..
         }) = parse(&frame)
         else {
             panic!("valid sample missing")
@@ -1725,6 +1924,7 @@ mod tests {
             sequence: 1,
             observed_at: now_ms(),
             workload: None,
+            operations: None,
         });
         for state in [
             State::Starting,
@@ -1859,7 +2059,7 @@ const {spawn} = require('node:child_process');
 let bootstrap;
 let descendant;
 const emit = (event,done) => process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event,listening:true})+'\n',done);
-const metric = (sequence,onlineDevices,instanceId=bootstrap.instanceId) => process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId,event:'metrics',sequence,metrics:{onlineDevices,activeTurns:1,workers:1,readyWorkers:1,startingWorkers:1,stoppingWorkers:1}})+'\n');
+const metric = (sequence,onlineDevices,instanceId=bootstrap.instanceId) => process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId,event:'metrics',sequence,metrics:{onlineDevices,activeTurns:1,workers:1,readyWorkers:1,startingWorkers:1,stoppingWorkers:1},operations:{maintenance:false,idle:false,clients:1,requests:2,failures:0,streams:0,workerFailures:0}})+'\n');
 const keepAlive = setInterval(()=>{},1000);
 readline.createInterface({input:process.stdin}).on('line', line => {
   const message=JSON.parse(line);
@@ -1872,6 +2072,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     if(message.config.mode==='crash') { process.exit(9); return; }
     if(message.config.mode==='ignore-stop') descendant=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});
     emit('ready');
+    if(message.config.mode==='running-crash') { setTimeout(()=>process.exit(8),250); return; }
     emit('accountUpdatesReady');
     emit('runtimeUpdatesReady');
     metric(1,2); metric(1,99); metric(2,3); metric(3,99,'stale-instance');
@@ -1879,10 +2080,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   } else if(message.command==='model-proxy/result') {
     if(message.updateId!=='a'.repeat(32)||message.instanceId!==bootstrap.instanceId||Object.hasOwn(message,'proxy')===Object.hasOwn(message,'errorCode'))process.exit(17);
     metric(3,4); // The native read-only lookup completed through the real private pipe.
+  } else if(message.command==='worker/diagnose') {
+    process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event:'workerReport',updateId:message.updateId,report:{state:'absent',epoch:null,calls:0,queued:0,turns:0,uncertain:0,fault:'WORKER_START_FAILED'}})+'\n');
   } else if(message.command==='account/update') {
     process.stdout.write(JSON.stringify({method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event:'accountUpdated',updateId:message.updateId})+'\n');
-  } else if(['stop/idle','update/verify','update/accept'].includes(message.command)) {
-    const result={method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event:message.command==='stop/idle'?'idleStopResult':'runtimeVerified',updateId:message.updateId,accepted:bootstrap.config.mode==='normal'};
+  } else if(['stop/idle','update/verify','update/accept','maintenance/enter','maintenance/leave'].includes(message.command)) {
+    const result={method:'central/service',protocol:'central-service-host/v1',instanceId:bootstrap.instanceId,event:message.command==='stop/idle'?'idleStopResult':message.command.startsWith('maintenance/')?'maintenanceResult':'runtimeVerified',updateId:message.updateId,accepted:bootstrap.config.mode==='normal'};
     process.stdout.write(JSON.stringify({...result,updateId:'0'.repeat(32),accepted:!result.accepted})+'\n');
     process.stdout.write(JSON.stringify({...result,instanceId:'stale-instance',accepted:!result.accepted})+'\n');
     process.stdout.write(JSON.stringify(result)+'\n');
@@ -1946,6 +2149,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         assert_eq!(running.metrics.as_ref().unwrap().online_devices, 4);
         assert!(running.account_updates_supported);
         assert!(running.runtime_updates_supported);
+        let current = running.instance_id.as_deref().unwrap();
+        assert!(service.maintenance("old", true).is_err());
+        let worker = service.diagnose(current, "example").unwrap();
+        assert_eq!(worker.fault.as_deref(), Some("WORKER_START_FAILED"));
+        service.maintenance(current, true).unwrap();
+        service.maintenance(current, false).unwrap();
         service.verify_runtime(false).unwrap();
         service.verify_runtime(true).unwrap();
         service
@@ -2000,10 +2209,15 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         let crash = wait(&|s| s.cleanup_verified);
         assert_eq!(crash.state, State::Failed);
         assert_eq!(crash.failure_code, Some("SERVICE_UNEXPECTED_EXIT"));
+        service.start(spec("running-crash")).unwrap();
+        wait(&|s| s.state == State::Running);
+        let after = wait(&|s| s.cleanup_verified);
+        assert_eq!(after.failure_code, Some("SERVICE_PROCESS_CRASH"));
+        assert!(!after.forced_stop);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while releases.load(Ordering::SeqCst) != 5 && Instant::now() < deadline {
+        while releases.load(Ordering::SeqCst) != 6 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(releases.load(Ordering::SeqCst), 5); // four sessions + rejected overlap.
+        assert_eq!(releases.load(Ordering::SeqCst), 6); // five sessions + rejected overlap.
     }
 }

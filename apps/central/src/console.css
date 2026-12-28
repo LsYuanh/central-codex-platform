@@ -24,6 +24,13 @@
   --side: 224px;
   --shadow: 0 2px 5px #162d5104, 0 1px 2px #102b5304;
 }
+
+.incident {border-top:1px solid var(--line);padding:18px 0;overflow-wrap:anywhere}
+.incident summary {cursor:pointer; color:var(--accent);padding:8px 0}
+.incident details[open] {background:var(--soft);padding:6px 14px 12px;border-radius:10px}
+.incident small {display:block;margin-top:8px}
+.plot .tip {max-width:95%;white-space:normal;pointer-events:none}
+.panel .number {overflow-wrap:anywhere}
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg: #0f1420;

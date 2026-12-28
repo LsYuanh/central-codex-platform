@@ -27,7 +27,8 @@ const names = [
   "管理授权",
   "系统设置",
 ];
-const click = (page, name) => page.getByRole("button", { name, exact: true }).first().click({ timeout: 6000 });
+const click = (page, name) =>
+  page.getByRole("button", { name, exact: true }).first().click({ timeout: 6000 });
 const heading = (page, name) =>
   page.getByRole("heading", { name, level: 1, exact: true }).waitFor({ timeout: 9000 });
 async function navigate(page, name) {
@@ -169,6 +170,25 @@ export async function verify({ context, local, origin, password, root }) {
     await page.locator("dialog").getByText("管理授权", { exact: true }).click();
     await heading(page, "管理授权");
     await navigate(page, "服务管理");
+    await click(page, "关闭自动恢复");
+    await click(page, "确认关闭自动恢复");
+    await page.getByText("自动恢复已关闭", { exact: true }).waitFor();
+    assert.equal(local("GET", "/snapshot").monitor.recovery.enabled, false);
+    await click(page, "开启自动恢复");
+    await click(page, "确认开启自动恢复");
+    await page.getByRole("button", { name: "关闭自动恢复", exact: true }).waitFor();
+    await page.screenshot({ path: join(output, "recovery.png") });
+    await navigate(page, "资源监控");
+    for (const label of ["24 小时", "7 天", "30 天", "1 小时"]) {
+      await click(page, label);
+      await page.locator(".plot .tip").waitFor();
+    }
+    assert.match(await page.locator(".metric").filter({ hasText: "可用磁盘" }).innerText(), /GiB/);
+    await page.locator(".plot").press("ArrowLeft");
+    await page.screenshot({ path: join(output, "resources.png") });
+    await page.getByLabel("趋势指标").selectOption("model");
+    await page.getByText("所选时段暂无有效样本", { exact: true }).waitFor();
+    await navigate(page, "服务管理");
     await click(page, "启动服务");
     await page
       .getByText(/CONFIG_INVALID/)
@@ -208,7 +228,10 @@ export async function verify({ context, local, origin, password, root }) {
     console.log("Shared UI auth, settings, confirmation, revocation and keyboard checks passed");
   } catch (error) {
     await page
-      .screenshot({ path: join(output, "failure.png"), mask: [page.locator(".proof"), page.locator("input")] })
+      .screenshot({
+        path: join(output, "failure.png"),
+        mask: [page.locator(".proof"), page.locator("input")],
+      })
       .catch(() => {});
     if (app)
       await app.tab

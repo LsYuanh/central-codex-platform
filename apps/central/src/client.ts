@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { nativeAvailable, nativeCall } from "./native";
 import * as web from "./management.js";
-import { readServiceMetrics, serviceMessage, type ServiceMetrics, type ServiceSnapshot } from "./service-client";
+import {
+  readServiceMetrics,
+  serviceMessage,
+  type ServiceMetrics,
+  type ServiceSnapshot,
+} from "./service-client";
 
 export type Device = {
   deviceId: string;
@@ -9,15 +14,90 @@ export type Device = {
   createdAt: number;
   state: "trusted" | "approved" | "pending";
 };
-export type Audit = { seq: number; at: number; actor: string; action: string; result: string; target: string };
-export type Operation = { requestId: string; operationId: string; action: string; state: string; code?: string };
+export type Audit = {
+  seq: number;
+  at: number;
+  actor: string;
+  action: string;
+  result: string;
+  target: string;
+};
+export type Operation = {
+  requestId: string;
+  operationId: string;
+  action: string;
+  state: string;
+  code?: string;
+};
+export type HostSample = {
+  tree?: { instance: string; count: number; cpu: number | null; bytes: number } | null;
+  at: number;
+  cpu: number | null;
+  cores: number;
+  memory: number | null;
+  freeBytes: number | null;
+  network: number | null;
+  totalBytes: number;
+};
+export type Ops = {
+  maintenance: boolean;
+  idle: boolean;
+  clients: number;
+  requests: number;
+  failures: number;
+  streams: number;
+  firstP95: number | null;
+  endP95: number | null;
+  workerFailures: number;
+  workerFault: string | null;
+};
+export type Incident = {
+  id: string;
+  code: string;
+  severity: number;
+  first: number;
+  last: number;
+  occurrences: number;
+  ack: string | null;
+  acknowledged: number | null;
+  resolved: number | null;
+  evidence: {
+    state: string;
+    instance: string | null;
+    generation: number;
+    failure: string | null;
+    age: number | null;
+    operations: Ops | null;
+    workload: ServiceMetrics["workload"];
+    host: HostSample | null;
+    checks: { certificateExpiry?: number; certificateError?: string; renewal?: string } | null;
+    recovery: string | null;
+  };
+};
 type Snapshot = {
+  monitor?: {
+    sequence: number;
+    degraded: boolean;
+    host: HostSample | null;
+    alerts: Incident[];
+    dependencies: Incident["evidence"]["checks"];
+    recovery: {
+      enabled: boolean;
+      due: number | null;
+      locked: boolean;
+      reason: string;
+      attempts: number;
+      maintenance: number | null;
+    };
+  };
+  operations?: Ops;
   managementGeneration: string;
   business: ServiceSnapshot["state"];
   cleanupVerified: boolean;
   instanceId: string | null;
   failureCode: string | null;
   deviceId: string;
+  sampledAt: number;
   sampledAtMs: number;
   metrics: ServiceMetrics | null;
 };
@@ -98,6 +178,13 @@ const errors: Record<string, string> = {
   CONFIG_INVALID: "请在本机完成数据目录、证书和运行包配置。",
   ADMIN_AUTH_REQUIRED: "请在本机首次启动时建立平台管理员。",
   OPERATION_UNKNOWN: "尚未找到原请求。请核对服务状态和审计，避免重复提交。",
+  DISK_RESERVE_REQUIRED: "请确认管理资料卷至少有 5 GiB 可用空间，等待有效采样后再切换。",
+  SERVICE_PROCESS_CRASH: "运行中的网关异常退出，请查看恢复记录。",
+  RECOVERY_LOCKED: "自动恢复已锁定，请先在服务管理核对故障并手动解除。",
+  RECOVERY_STATE_CHANGED: "恢复状态已变化，请刷新后核对。",
+  ALERT_CHANGED: "事项已由他人接手或已经恢复，请刷新。",
+  MAINTENANCE_UNAVAILABLE: "运行包尚未支持维护或缺少有效样本。",
+  MAINTENANCE_UNCONFIRMED: "网关未确认维护变更，请重新读取准入状态。",
   OPERATION_BUSY: "另一项操作尚未完成，请稍后核对。",
   OPERATION_TIMEOUT: "请求超时，请核对原操作。",
   MANAGEMENT_REQUEST_INVALID: "管理接口或请求版本不匹配，请检查版本。",
@@ -132,6 +219,9 @@ export async function sample(): Promise<Dashboard> {
     (!snap.cleanupVerified && caps.serviceInstance !== snap.instanceId)
   )
     throw { code: "MANAGEMENT_GENERATION_CHANGED" };
-  if (snap.metrics) snap.metrics = readServiceMetrics(snap.metrics);
+  if (snap.metrics) {
+    snap.operations = (snap.metrics as ServiceMetrics & { operations?: Ops }).operations;
+    snap.metrics = readServiceMetrics(snap.metrics);
+  }
   return { snap, caps, devices, audit, received };
 }

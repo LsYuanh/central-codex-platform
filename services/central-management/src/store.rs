@@ -52,7 +52,12 @@ pub fn parse<T: serde::de::DeserializeOwned>(data: Value) -> Result<T> {
 }
 
 pub fn open(root: &Path) -> Result<Connection> {
-    let path = root.join("management-owner-v1/control.sqlite");
+    let db = private_db(root, "control.sqlite")?;
+    db.execute_batch(include_str!("schema.sql"))?;
+    Ok(db)
+}
+pub fn private_db(root: &Path, name: &str) -> Result<Connection> {
+    let path = root.join("management-owner-v1").join(name);
     private::prepare_private_database(&path).map_err(|_| STORAGE)?;
     for suffix in ["sqlite-journal", "sqlite-wal", "sqlite-shm"] {
         match path.with_extension(suffix).symlink_metadata() {
@@ -65,7 +70,7 @@ pub fn open(root: &Path) -> Result<Connection> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.execute_batch(include_str!("schema.sql"))?;
+    db.busy_timeout(std::time::Duration::from_millis(500))?;
     Ok(db)
 }
 pub fn audit(db: &Connection, actor: &str, action: &str, result: &str, target: &str) -> Result<()> {

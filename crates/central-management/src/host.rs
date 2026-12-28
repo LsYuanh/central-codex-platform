@@ -265,8 +265,32 @@ impl Host {
         Ok(
             json!({"owner":self.owner,"business":snapshot.state,"instanceId":snapshot.instance_id,
             "cleanupVerified":snapshot.cleanup_verified,"failureCode":snapshot.failure_code,
-            "generation":snapshot.generation,"manualStart":true,"metrics":snapshot.metrics}),
+            "generation":snapshot.generation,"forcedStop":snapshot.forced_stop,"observedAt":snapshot.observed_at,"manualStart":true,"metrics":snapshot.metrics}),
         )
+    }
+    /// Local sampling only. Never include process identifiers in management JSON.
+    pub fn sampling_root(&self) -> Option<(String, u32)> {
+        let s = self.service.snapshot();
+        if s.state != State::Running {
+            return None;
+        }
+        Some((s.instance_id?, s.pid?))
+    }
+    pub fn maintenance(&self, instance: &str, paused: bool) -> Result<()> {
+        self.service.maintenance(instance, paused)
+    }
+    // Read-only local checks. No prompt, network probe or credential leaves the host.
+    pub fn dependencies(&self, account: Option<&str>) -> Value {
+        let cert = config::read(&self.root)
+            .and_then(|v| v.config.ok_or_else(|| failure("CONFIG_INVALID")))
+            .and_then(|cfg| crate::tls::inspect_stored(&self.root, &cfg));
+        let model = account.map(|id| {
+            model_accounts::selected(&self.root, id)
+                .map(|v| v.renewal_state)
+                .unwrap_or("unavailable")
+        });
+        json!({"certificateExpiry":cert.as_ref().ok().map(|v|v.leaf_expires_at),
+          "certificateError":cert.err().map(|e|e.code),"renewal":model})
     }
     pub fn capabilities(&self) -> Value {
         let s = self.service.snapshot();

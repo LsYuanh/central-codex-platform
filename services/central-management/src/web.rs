@@ -320,6 +320,13 @@ async fn handle(
         set_cookie(&mut response, CSRF, &value, 3600)?;
         return Ok(response);
     }
+    if method == "GET" && path == "/events" {
+        let cursor = single(headers, "last-event-id")?.to_owned();
+        if cursor.len() > 64 {
+            return Err(INVALID);
+        }
+        return events(control, cookies, cursor).await;
+    }
     let body = if method == "POST" {
         if csrf.is_empty() || single(headers, "x-yz-csrf")? != csrf {
             return Err(Error("CSRF_DENIED"));
@@ -365,6 +372,39 @@ async fn handle(
         set_cookie(&mut response, REFRESH, &pair.refresh, 34560000)?;
     }
     Ok(response)
+}
+
+// Slow readers never accumulate their own queue. Each poll checks the current
+// session, even without new samples. The HTTP connection has a 65s ceiling.
+async fn events(control: Arc<Control>, cookies: Cookies, cursor: String) -> Result<Response> {
+    use axum::response::{Sse, sse::Event};
+    use futures_util::stream;
+    static SLOTS: Semaphore = Semaphore::const_new(8);
+    let permit = SLOTS.try_acquire().map_err(|_| Error("RATE_LIMITED"))?;
+    let state = tokio::task::spawn_blocking(move || {
+        control.next_event(&cookies, &cursor)?;
+        Ok::<_, Error>((control, cookies, cursor, permit))
+    })
+    .await
+    .map_err(|_| STORAGE)??;
+    let events = stream::unfold(state, |mut state| async move {
+        loop {
+            let (next, mut owned) = tokio::task::spawn_blocking(move || {
+                let next = state.0.next_event(&state.1, &state.2);
+                (next, state)
+            })
+            .await
+            .ok()?;
+            if let Some(v) = next.ok()? {
+                owned.2 = format!("{}.{}", v["managementGeneration"].as_str()?, v["sequence"]);
+                let event = Event::default().id(owned.2.clone()).json_data(v).ok()?;
+                return Some((Ok::<_, std::convert::Infallible>(event), owned));
+            }
+            state = owned;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    Ok(Sse::new(events).into_response())
 }
 
 #[cfg(test)]

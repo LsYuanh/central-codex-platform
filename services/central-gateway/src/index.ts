@@ -57,7 +57,9 @@ import { TASK_CONTROL_MARKER, collaborationMode, goalParams, planToolAllowed } f
 import { ThreadRecoveryCoordinator, knownEmptyThread, missingThreadHistory } from "./thread-recovery.js";
 import { QuestionRecovery, type QuestionScope } from "./question-recovery.js";
 
+import { Operations } from './operations.js';
 const nativeService=await readNativeServiceHost();
+const ops=new Operations();
 
 type JsonObject = Record<string, unknown>;
 type JsonRpcMessage = JsonObject & { id?: number | string; method?: string; params?: unknown; result?: unknown; error?: unknown };
@@ -588,7 +590,7 @@ if(deviceCertificates)auth!.setCertificates(deviceCertificates);
 // Default token mode uses server-authenticated TLS only. Legacy mTLS is explicit;
 // an inherited CA path cannot silently enable it or downgrade a client.
 const tlsOptions = auth ? {cert:nativeService?.tls.cert??readFileSync(process.env.PLATFORM_TLS_CERT ?? ""),key:nativeService?.tls.key??readFileSync(process.env.PLATFORM_TLS_KEY ?? ""),minVersion:"TLSv1.2" as const,...(deviceCertificates?{ca:deviceCertificates.caPem,requestCert:true,rejectUnauthorized:false,secureOptions:cryptoConstants.SSL_OP_NO_TICKET}: {})} : undefined;
-const modelBroker=isolation||windowsWorker?await ModelCredentialBroker.start({configFile:resolve(process.env.PLATFORM_MODEL_BINDINGS!),...(nativeService&&auth?{memorySource:nativeService.modelSource(auth),proxy:nativeService.modelProxy,refreshProxy:()=>nativeService.refreshModelProxy(),proxyStatus:()=>nativeService.modelProxyStatus()}:{}),forbiddenRoots:[workerRoot],onRevoke:userId=>workers.stopUser(userId),onImageFailure:(userId,turnId,code)=>{for(const [threadId,owner]of threadOwnerById)if(owner===userId)outputs.noteGenerationFailure(threadId,turnId,code);},audit:event=>{audit(event.action,event.status,{userId:event.userId,errorCode:event.errorCode,requestId:event.requestId});if(auditFailed)throw Error('AUDIT_STORAGE_UNAVAILABLE');}}):undefined;
+const modelBroker=isolation||windowsWorker?await ModelCredentialBroker.start({configFile:resolve(process.env.PLATFORM_MODEL_BINDINGS!),...(nativeService&&auth?{memorySource:nativeService.modelSource(auth),proxy:nativeService.modelProxy,refreshProxy:()=>nativeService.refreshModelProxy(),proxyStatus:()=>nativeService.modelProxyStatus()}:{}),forbiddenRoots:[workerRoot],onRevoke:userId=>workers.stopUser(userId),onImageFailure:(userId,turnId,code)=>{for(const [threadId,owner]of threadOwnerById)if(owner===userId)outputs.noteGenerationFailure(threadId,turnId,code);},firstResponse:id=>ops.first(id),audit:event=>{audit(event.action,event.status,{userId:event.userId,errorCode:event.errorCode,requestId:event.requestId});if(auditFailed)throw Error('AUDIT_STORAGE_UNAVAILABLE');}}):undefined;
 const skills = new SkillStore(resolve(dirname(stateFile), "personal-skills.json"));
 const skillUsers = new Set<string>();
 const imageUsers = new Set<string>();
@@ -967,7 +969,7 @@ const schedules = new ScheduleCoordinator<ConnectedClient>({
 });
 
 function scanScheduledWork() {
-  if (!auth || auditFailed) return;
+  if (!auth || auditFailed || workers.maintenance || nativeService?.updateBlocked) return;
   try { schedules.tick(); }
   catch { audit("schedule.scan","failed",{errorCode:"SCHEDULE_SCAN_FAILED"}); }
 }
@@ -975,6 +977,7 @@ if (auth) setInterval(scanScheduledWork, 1_000).unref();
 
 function audit(action: string, status: AuditEvent["status"], fields: Omit<AuditEvent, "id" | "at" | "action" | "status"> = {}): void {
   if(auditFailed)return;
+  if(nativeService)ops.observe(action,status,fields.requestId,fields.userId,fields.errorCode);
   let event:AuditEvent={ id: randomUUID(), at: new Date().toISOString(), action, status, ...fields };
   try{if(journal)event=journal.append(event) as AuditEvent;}catch{auditFailed=true;console.error("AUDIT_STORAGE_UNAVAILABLE: execution stopped; repair journal before restart");auth?.failClosed();workers.close();for(const session of agents.values())session.socket.close(1011,"audit unavailable");return;}
   auditEvents.push(event);
@@ -1811,6 +1814,9 @@ async function desktopWorkbench(client:ConnectedClient, message:GatewayRequest) 
 }
 
 async function handleGatewayMessage(client: ConnectedClient, message: GatewayMessage | undefined): Promise<void> {
+  if(workers.maintenance&&message?.type==='request'&&!['conversation.message.cancel','conversation.turn.cancel','conversation.goal.clear','workbench.cancel','conversation.read'].includes(message.operation)){
+    send(client.socket,{type:'response',requestId:message.requestId,ok:false,error:'CENTRAL_MAINTENANCE: 中央维护中，暂不接收新任务'});return;
+  }
   if(nativeService?.updateBlocked){if(message)send(client.socket,{type:'response',requestId:message.requestId,ok:false,error:'CENTRAL_UPDATING: 中央正在验证更新，请稍后重试'});return;}
   if(clientUpdates.locked(client.deviceId)) {
     if(message)send(client.socket,{type:"response",requestId:message.requestId,ok:false,error:"UPDATE_IN_PROGRESS: 客户端正在升级，请稍后重连"});
@@ -3196,7 +3202,7 @@ function isRecord(value: unknown): value is JsonObject {
 
 httpServer.listen(listenPort, listenHost, () => {
   console.log(`Central test gateway listening on ${auth?"wss":"ws"}://${listenHost}:${listenPort}/ws (App Server via stdio; platformAuth=${Boolean(auth)})`);
-  if(nativeService&&!nativeService.isStopping)void nativeService.emit('ready').then(()=>nativeService.startMetrics(()=>collectServiceMetrics(agents.values(),workers.snapshot()),gatewayWorkload)).catch(()=>nativeService.stop());
+  if(nativeService&&!nativeService.isStopping)void nativeService.emit('ready').then(()=>nativeService.startMetrics(()=>collectServiceMetrics(agents.values(),workers.snapshot()),gatewayWorkload,gatewayOperations)).catch(()=>nativeService.stop());
 });
 
 let shutdownPromise:Promise<void>|undefined;
@@ -3237,13 +3243,23 @@ function gatewayWorkload(){
     waitingApprovals:pendingServerRequests.size+pendingDeviceApprovals.size+deviceReviewTickets.size,
     deviceOperations:inFlightIds.size+detached};
 }
-nativeService?.bindIdleStop(()=>{
+nativeService?.bindDiagnostic(user=>({...workers.diagnose(user),fault:ops.workerFault(user)}));
+nativeService?.bindMaintenance(paused=>workers.setMaintenance(paused));
+function otherWorkIdle(){
   const activity=gatewayWorkload();
   return activity.storageHealthy && !activity.waitingApprovals && !activity.deviceOperations &&
     !deviceGatewayCalls.size && !workbenchRequests.size && !taskControlBusy.size &&
     !skillBusy.size && !recheckingSubmissions.size && !childAgents.hasPending() &&
-    !schedules.busy() && !hookQueue.busy && workers.quiesceIfIdle();
-});
+    !schedules.busy() && !hookQueue.busy &&
+    ![...agents.values()].some(a=>!a.ready||!a.hello?.agent.capabilities.includes("activity/v1"));
+}
+function gatewayOperations(){
+  for(const w of workers.snapshot())if(w.ready)ops.workerReady(w.userId);
+  return {...ops.sample(),maintenance:workers.maintenance,idle:otherWorkIdle()&&workers.idleForMaintenance(),
+    clients:[...clients.values()].filter(c=>c.socket.readyState===WebSocket.OPEN&&c.principal).length};
+}
+// This final check and admission lock must stay in the same event-loop turn.
+nativeService?.bindIdleStop(()=>otherWorkIdle()&&workers.quiesceIfIdle());
 nativeService?.bindVerification(async()=>{
   const user=auth?.serviceUsers().find(user=>!user.disabled);
   if(!user||!modelBroker||!nativeService)throw Error('UPDATE_MODEL_UNAVAILABLE');

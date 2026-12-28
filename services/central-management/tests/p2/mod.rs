@@ -276,6 +276,21 @@ fn https_sessions_operations_and_local_recovery() {
     b.call("/sessions/login", login, 401);
     let snapshot = b.get("/snapshot", 200);
     assert_eq!(snapshot["business"], "stopped");
+    assert!(snapshot["monitor"]["host"]["freeBytes"].is_number());
+    // This fixture deliberately provisions a nonexistent model identity.
+    let alerts = b.get("/alerts", 200);
+    let alert = alerts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["code"] == "MODEL_AUTH")
+        .unwrap();
+    let alert_id = alert["id"].as_str().unwrap();
+    assert!(!alerts.to_string().contains(&"a".repeat(32)));
+    let ack = format!("/alerts/{alert_id}/ack");
+    b.call(&ack, json!({}), 200);
+    b.call(&ack, json!({}), 200);
+    assert_eq!(ipc(root, &ack, json!({}), false), "ALERT_CHANGED");
     assert_eq!(
         b.get("/capabilities", 200)["gateway"]["platformAdministration"],
         false
@@ -327,7 +342,45 @@ fn https_sessions_operations_and_local_recovery() {
     let mut remote = Browser::new(&s);
     let login = remote.proof(other_id, &other, "login");
     remote.call("/sessions/login", login, 200);
+    // Real TLS stream, including a stale cursor. Revocation must shut the
+    // stream down without waiting for a page reload or a cookie refresh.
+    use std::io::{BufRead, BufReader, Read};
+    let response = remote
+        .req("/events", Value::Null)
+        .header("last-event-id", "old.40")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut stream = BufReader::new(response);
+    let mut frame = String::new();
+    while !frame.ends_with("\n\n") {
+        assert_ne!(stream.read_line(&mut frame).unwrap(), 0)
+    }
+    assert!(frame.contains("\"type\":\"reset\""));
+    assert!(!frame.contains("accountId"));
+    assert!(
+        remote.get("/metrics/1h", 200)["points"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    );
+    remote.get("/metrics/all", 422);
+    remote.get("/alerts", 200);
+    let toggle = json!({"managementGeneration":snapshot["owner"],"expectedServiceInstance":null,"expectedDue":null});
+    assert_eq!(
+        remote.call("/recovery/disable", toggle.clone(), 200)["enabled"],
+        false
+    );
+    assert_eq!(
+        ipc(root, "/snapshot", Value::Null, true)["monitor"]["recovery"]["enabled"],
+        false
+    );
+    assert_eq!(b.call("/recovery/enable", toggle, 200)["enabled"], true);
     b.call(&format!("/admin-devices/{other_id}/revoke"), json!({}), 200);
+    let started = std::time::Instant::now();
+    stream.read_to_string(&mut String::new()).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    remote.get("/events", 401);
     remote.get("/snapshot", 401);
     b.call("/service/stop",json!({"requestId":"stale","expectedServiceInstance":"old","managementGeneration":snapshot["owner"]}),409);
     let start = json!({"managementGeneration":snapshot["owner"],"expectedServiceInstance":null,
@@ -374,9 +427,27 @@ fn https_sessions_operations_and_local_recovery() {
     {
         let db =
             rusqlite::Connection::open(root.join("management-owner-v1/control.sqlite")).unwrap();
+        db.execute("INSERT INTO attempts VALUES('prior',unixepoch())", [])
+            .unwrap();
+        db.execute(
+            "UPDATE recovery SET due=unixepoch()+2,instance='old',reason='BACKOFF'",
+            [],
+        )
+        .unwrap();
         db.execute("INSERT INTO operations VALUES('lost','local','lost-request','opaque','start','waiting',NULL,NULL,1,1)",[]).unwrap();
     }
     let next = run();
+    let restarted = ipc(root, "/snapshot", Value::Null, true);
+    assert_eq!(restarted["business"], "stopped");
+    assert_eq!(restarted["monitor"]["recovery"]["attempts"], 1);
+    assert!(restarted["monitor"]["recovery"]["due"].is_null());
+    assert!(
+        restarted["monitor"]["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == alert_id && a["ack"] == device && a["resolved"].is_null())
+    );
     let lost = ipc(root, "/operations/lost", Value::Null, true);
     assert_eq!(lost["state"], "needs-review");
     assert_eq!(lost["code"], "OWNER_RESTARTED");

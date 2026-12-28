@@ -21,6 +21,13 @@ enum Local {
     ServiceContext {},
     ServiceStatus {},
     DiagnosticsRead {},
+    ServiceWorker {
+        expected_instance_id: String,
+        user_id: String,
+    },
+    ServiceVerify {
+        expected_revision: u64,
+    },
     ModelLoginStart {},
     ModelLoginPoll {
         login_id: String,
@@ -155,6 +162,41 @@ impl Host {
             } => value(service.save_config(root, request_id, expected_revision, config)?),
             ServiceContext {} => value(service.context(root)?),
             ServiceStatus {} => value(service.snapshot()),
+            ServiceWorker {
+                expected_instance_id,
+                user_id,
+            } => {
+                // Revalidate platform admin authority and user membership on the
+                // exact gateway generation. Never reuse a previous roster.
+                let inventory = people.list(service, root, &expected_instance_id)?;
+                if !inventory.users.iter().any(|u| u.id == user_id) {
+                    return Err(failure("PEOPLE_REQUEST_INVALID"));
+                }
+                value(service.diagnose_worker(&expected_instance_id, &user_id)?)
+            }
+            ServiceVerify { expected_revision } => {
+                let _guard = self
+                    .update_gate
+                    .try_lock()
+                    .map_err(|_| failure("OPERATION_BUSY"))?;
+                let _mutation = service.mutation()?;
+                let cfg = config::read(root)?
+                    .config
+                    .ok_or_else(|| failure("CONFIG_INVALID"))?;
+                if cfg.revision != expected_revision {
+                    return Err(failure("CONFIG_REVISION_CONFLICT"));
+                }
+                if crate::runtime_updates::selection(root)
+                    .map_err(failure)?
+                    .is_some_and(|s| s.pending)
+                {
+                    return Err(failure("RECONCILE_REQUIRED"));
+                }
+                let _pins =
+                    crate::runtime_updates::prepare(root, &self.resources, &cfg.runtime_package_id)
+                        .map_err(failure)?;
+                Ok(json!({"verified":true,"revision":cfg.revision}))
+            }
             DiagnosticsRead {} => value(diagnostics::build_report(root, service.snapshot())),
             ModelLoginStart {} => value(renewal::login_start()?),
             ModelLoginPoll { login_id } => value(renewal::login_poll(root, &login_id)?),

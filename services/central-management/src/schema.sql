@@ -31,4 +31,13 @@ CREATE TABLE IF NOT EXISTS operations (
     UNIQUE(actor,request)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_mutation ON operations((1)) WHERE state IN ('running','waiting');
+-- An intent is valid only in its original management generation. A new
+-- process never infers permission to start from historical evidence.
+CREATE TABLE IF NOT EXISTS recovery (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL DEFAULT 1,
+ locked INTEGER NOT NULL DEFAULT 0, op TEXT, instance TEXT, revision INTEGER,
+ account TEXT, eligible INTEGER, due INTEGER, reason TEXT, maintenance INTEGER
+);
+INSERT OR IGNORE INTO recovery(singleton) VALUES(1);
+CREATE TABLE IF NOT EXISTS attempts (op TEXT PRIMARY KEY, at INTEGER NOT NULL);
 COMMIT;

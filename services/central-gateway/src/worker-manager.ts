@@ -64,6 +64,12 @@ export class WorkerManager {
   private readonly retryAfter=new Map<string,number>();
   private closed=false;
   private updateQuiesced=false;
+  private paused=false;
+  private admissionEpoch=0;
+  setMaintenance(paused:boolean){
+    if(paused!==this.paused){this.paused=paused;this.admissionEpoch++;this.changed();}
+  }
+  get maintenance(){return this.paused;}
   private readonly exitWaiters=new Set<()=>void>();
   private readonly capacityWaiters=new Set<()=>void>();
   private readonly workerAdmissions=new FairAdmission();
@@ -169,6 +175,13 @@ export class WorkerManager {
     return worker;
   }
   forUser(userId:string,workClass:WorkClass='interactive'){return {request:(method:string,params:unknown,guard?:()=>void,beforeDispatch?:BeforeDispatch,tracked=!!beforeDispatch)=>this.request(userId,method,params,guard,beforeDispatch,tracked,workClass)};}
+  // Only used by the private controller after platform authorization.
+  diagnose(userId:string){
+    const worker=this.workers.get(this.key(userId));
+    const state=!worker?'absent':worker.stopping?'stopping':worker.starting?'starting':worker.bridge?.enforcedRuntimeReady?'ready':'initializing';
+    return {state,epoch:worker?.epoch??null,queued:worker?.queued??0,calls:worker?.calls??0,
+      turns:worker?.turns.size??0,uncertain:worker?[...worker.turns.values()].filter(t=>t.unacknowledged).length:0};
+  }
   currentEpoch(userId:string):string|undefined {
     const worker=this.workers.get(this.key(userId));
     return worker&&!worker.stopping&&(worker.starting||worker.bridge?.alive)?worker.epoch:undefined;
@@ -186,11 +199,13 @@ export class WorkerManager {
   async waitForAgentCapacity(userId:string,guard:()=>void):Promise<void>{
     const worker=this.workers.get(this.key(userId));
     if(!worker)throw Error("WORKER_UNAVAILABLE");
+    const epoch=this.admissionEpoch;
     const finished=this.trackWait();
     worker.queued++;
     try{
       while(true){
         guard();
+        if(this.paused||epoch!==this.admissionEpoch)throw Error("CENTRAL_MAINTENANCE");
         if(this.closed||this.updateQuiesced||worker.stopping||worker!==this.workers.get(this.key(userId)))throw Error("WORKER_STOPPING");
         if(worker.turns.size<this.options.perUserTurns&&[...this.workers.values()].reduce((n,w)=>n+w.turns.size,0)<this.options.totalTurns)return;
         await this.waitForCapacity(guard);
@@ -251,6 +266,12 @@ export class WorkerManager {
     const tid=record(params)&&typeof params.threadId==="string"?params.threadId:undefined;
     const activatingGoal=method==="thread/goal/set"&&record(params)&&params.status==="active";
     const control=["turn/interrupt","thread/goal/set","thread/goal/clear"].includes(method);
+    const epoch=this.admissionEpoch;
+    // A queued request can't cross either edge of a maintenance window.
+    const checkAdmission=()=>{
+      if((!control||activatingGoal)&&(this.paused||epoch!==this.admissionEpoch))throw Error("CENTRAL_MAINTENANCE");
+    };
+    checkAdmission();
     const needsWorker=()=>this.needsWorker(owner,control&&!activatingGoal,method==="turn/start"||activatingGoal,tid);
     let waited=false;
     if(needsWorker()){
@@ -258,7 +279,7 @@ export class WorkerManager {
       const ticket=this.workerAdmissions.enter(owner,workClass,()=>!this.workers.has(owner)&&this.workers.size<this.options.maxWorkers);
       try{
         while(needsWorker()){
-          guard?.();
+          checkAdmission();guard?.();
           if(ticket.take())break;
           if(!this.workers.has(owner))this.makeRoom();
           waited=true;
@@ -276,7 +297,7 @@ export class WorkerManager {
     const done=this.trackWait();
     w.queued++;
     const queuedGuard=()=>{
-      guard?.();
+      checkAdmission();guard?.();
       if(this.closed||this.updateQuiesced||w.stopping||this.workers.get(owner)!==w)throw Error("WORKER_STOPPING: queued operation was not sent");
     };
     // Queue ordinary reads too. Otherwise a hot polling loop can repeatedly
@@ -307,7 +328,7 @@ export class WorkerManager {
     let dispatched=false;
     try{
       const bridge=w.bridge??await w.starting!;
-      const assertCurrent=()=>{guard?.();if(this.closed||w.stopping||this.workers.get(this.key(userId))!==w)throw Error("WORKER_STOPPING: operation was not sent");};
+      const assertCurrent=()=>{checkAdmission();guard?.();if(this.closed||w.stopping||this.workers.get(this.key(userId))!==w)throw Error("WORKER_STOPPING: operation was not sent");};
       assertCurrent();
       // Fresh/restarted processes can initialize for read/recovery requests. Never replay the failed request.
       if(this.options.perUser&&method!=="initialize"&&!bridge.enforcedRuntimeReady)await bridge.request("initialize",{clientInfo:{name:"yuan-worker-manager",version:"1"},capabilities:{experimentalApi:true}});
@@ -468,8 +489,11 @@ export class WorkerManager {
   activeTurnId(userId:string,threadId:string){return this.workers.get(this.key(userId))?.turns.get(threadId)?.id;}
   snapshot(){return [...this.workers.values()].map(w=>({userId:w.userId,pid:w.bridge?.pid,ready:!w.stopping&&(w.bridge?.enforcedRuntimeReady??false),alive:w.bridge?.alive??false,starting:!!w.starting,stopping:w.stopping,pendingRequests:w.calls,activeTurns:w.turns.size}));}
   /** Check and close admission in one event-loop turn; polling metrics is insufficient. */
+  idleForMaintenance(){
+    return !this.closed&&!this.waitingSince.size&&![...this.workers.values()].some(w=>w.starting||w.stopping||w.calls||w.queued||w.turns.size||w.goals.size||w.pendingGoals.size);
+  }
   quiesceIfIdle(){
-    if(this.closed||this.waitingSince.size||[...this.workers.values()].some(w=>w.starting||w.stopping||w.calls||w.queued||w.turns.size))return false;
+    if(!this.idleForMaintenance())return false;
     this.updateQuiesced=true;return true;
   }
   get enforcedRuntimeReady(){const entries=[...this.workers.values()];return entries.length>0&&entries.every(w=>!w.stopping&&w.bridge?.enforcedRuntimeReady);}

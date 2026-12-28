@@ -17,6 +17,23 @@ const options={root,perUser:true,maxWorkers:1,perUserTurns:1,totalTurns:1,maxReq
 const managers=[];
 const manager=create=>{const m=new WorkerManager({...options,create});managers.push(m);return m;};
 try{
+  const active=bridge(),gate=deferred(),paused=manager(()=>active);
+  let launched=0;
+  active.request=async()=>{launched++;await gate.promise;};
+  const running=paused.forUser('maint').request('initialize',{});
+  await wait(10);
+  const queued=paused.forUser('queued').request('initialize',{});
+  assert.equal(paused.idleForMaintenance(),false);
+  paused.setMaintenance(true);
+  await assert.rejects(queued,/CENTRAL_MAINTENANCE/);
+  await assert.rejects(paused.forUser('new').request('initialize',{}),/CENTRAL_MAINTENANCE/);
+  gate.resolve();await running;assert.equal(paused.idleForMaintenance(),true);
+  paused.setMaintenance(false);
+  await paused.forUser('maint').request('initialize',{});
+  assert.equal(launched,2);
+  active.exit.resolve();await paused.drain(1000);
+  pass('maintenance keeps a dispatched call, rejects queued and new work, and never replays after resume');
+
   const first=bridge(),m=manager(()=>first);
   await m.forUser('alice').request('initialize',{});
   let drained=false;

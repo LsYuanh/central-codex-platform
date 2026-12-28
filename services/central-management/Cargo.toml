@@ -25,9 +25,11 @@ base64 = "0.22"
 ipnet = "2"
 url = "2"
 rand = "0.8"
+futures-util = "0.3"
+sysinfo = { version = "0.36", default-features = false, features = ["system", "network"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Services", "Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Services", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

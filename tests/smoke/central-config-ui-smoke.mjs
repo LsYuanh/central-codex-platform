@@ -41,7 +41,11 @@ try {
         if(command==='desktop')return {ok:true,result:await window.__TAURI_INTERNALS__.invoke('central_'+payload.action,payload)};
         const running=window.fixture.state==='running';
         const managementGeneration='test-owner';
-        if(path==='/snapshot')return {ok:true,result:{managementGeneration,business:running?'running':'stopped',
+        if(path==='/alerts/example/ack'){window.fixture.ack=true;return {ok:true,result:{ack:'local'}};}
+        const monitor=window.fixture.incident?{alerts:[{id:'example',code:'WORKER_LAUNCHER_CHANGED',severity:3,first:Math.floor(Date.now()/1000)-122,last:Math.floor(Date.now()/1000),occurrences:2,
+          ack:window.fixture.ack?'local':null,evidence:{instance:'sample',generation:4,state:'running',age:1,workload:metrics().workload}}],
+          recovery:{enabled:true,attempts:0},degraded:false}:undefined;
+        if(path==='/snapshot')return {ok:true,result:{managementGeneration,monitor,business:running?'running':'stopped',
           instanceId:running?'test-instance':null,cleanupVerified:!running,deviceId:'local',sampledAtMs:Date.now(),metrics:running?metrics():null}};
         if(path==='/capabilities')return {ok:true,result:{managementGeneration,serviceInstance:running?'test-instance':null,version:1,
           setup:{needsAdmin:false,configRevision:config.revision,updates:{state:'unsupported'}},management:{startProfile:'approved-default'}}};
@@ -87,7 +91,18 @@ try {
   assert.match(rendered,/请勿重复发送/);
   assert.doesNotMatch(rendered,/SYNTHETIC_CANARY/);
   await live.screenshot({path:path.join(output,'workload-live.png')});
-  await page.evaluate(()=>{window.fixture.probe='legacy';});
+  await page.evaluate(()=>{window.fixture.incident=true;});
+  await page.getByRole('button',{name:'刷新',exact:true}).first().click();
+  await page.locator('nav').getByRole('button',{name:'告警中心',exact:true}).click();
+  await page.locator('.incident summary').click();
+  await page.getByText(/实例 sample/).waitFor();
+  await page.screenshot({path:path.join(output,'p4-incident.png')});
+  await page.getByRole('button',{name:'确认收到'}).click();
+  await page.getByText('暂无尚未接手的告警').waitFor();
+  await page.getByRole('button',{name:'全部 1',exact:true}).click();
+  await page.getByText(/本机 已接手/).waitFor();
+  await page.evaluate(()=>{window.fixture.incident=false;window.fixture.probe='legacy';});
+  await page.getByRole('button',{name:'Worker 与任务',exact:true}).click();
   await page.locator('.native-panel .runtime-workload-missing').waitFor();
   assert.equal(await page.locator('.stats .metric strong').first().innerText(),'3');
   await page.evaluate(()=>{window.fixture.probe='fresh';});

@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
+mod recovery;
 pub struct Control {
+    monitor: Mutex<crate::monitor::Monitor>,
     pub host: Host,
     db: Mutex<Connection>,
     profile: Option<String>,
@@ -87,6 +89,11 @@ fn reserve(db: &Connection, actor: &str, request: &str, fp: &str, action: &str) 
     if !valid_id(request) {
         return Err(INVALID);
     }
+    if matches!(action, "start" | "initialize" | "recover")
+        && recovery::status(db, now())?["locked"] == true
+    {
+        return Err(Error("RECOVERY_LOCKED"));
+    }
     let op = id();
     if db.execute(
         "INSERT OR IGNORE INTO operations VALUES(?,?,?,?,?,'running',NULL,NULL,?,?)",
@@ -94,6 +101,9 @@ fn reserve(db: &Connection, actor: &str, request: &str, fp: &str, action: &str) 
     )? != 1
     {
         return Err(Error("OPERATION_BUSY"));
+    }
+    if matches!(action, "stop" | "activate") {
+        db.execute("UPDATE recovery SET op=NULL,instance=NULL,eligible=NULL,due=NULL,reason='MANUAL_REQUIRED'",[])?;
     }
     audit(db, actor, action, "running", &op)?;
     Ok(op)
@@ -105,6 +115,7 @@ impl Control {
         // The host owns the OS lease. A prior host cannot still finish these.
         db.execute_batch(
             "BEGIN IMMEDIATE; DELETE FROM challenges;
+            UPDATE recovery SET op=NULL,instance=NULL,account=NULL,eligible=NULL,due=NULL,maintenance=NULL,reason='MANUAL_REQUIRED';
             UPDATE operations SET state='needs-review',code='OWNER_RESTARTED',updated=unixepoch()
               WHERE state IN ('running','waiting');
             COMMIT;",
@@ -113,10 +124,16 @@ impl Control {
         Ok(Self {
             host,
             db: Mutex::new(db),
+            monitor: Mutex::new(crate::monitor::Monitor::open(root)),
             profile,
             https: std::sync::atomic::AtomicBool::new(https),
             stopping: Mutex::new(false),
         })
+    }
+    pub fn next_event(&self, cookies: &Cookies, cursor: &str) -> Result<Option<Value>> {
+        let db = self.db.lock().map_err(|_| STORAGE)?;
+        auth::actor(&db, cookies)?;
+        Ok(self.monitor.lock().map_err(|_| STORAGE)?.event(cursor))
     }
     pub fn web_failed(&self) {
         self.https
@@ -176,6 +193,7 @@ impl Control {
             return Ok(result);
         }
         let op = reserve(&tx, "local", &v.request_id, &fp, "initialize")?;
+        recovery::prepare(&tx, &op, v.expected_revision, &account_id)?;
         tx.commit()?;
         drop(db);
         let guard = self.stopping.lock().map_err(|_| STORAGE)?;
@@ -211,6 +229,8 @@ impl Control {
                 let logged = matches!(
                     action.as_str(),
                     "config_save"
+                        | "service_worker"
+                        | "service_verify"
                         | "relay_save"
                         | "people_login"
                         | "people_logout"
@@ -263,6 +283,14 @@ impl Control {
                     return Ok(op);
                 }
                 let op = reserve(&tx, "local", &request, &fp, action)?;
+                if action == "start" {
+                    recovery::prepare(
+                        &tx,
+                        &op,
+                        data["expectedRevision"].as_u64().ok_or(INVALID)?,
+                        data["accountId"].as_str().ok_or(INVALID)?,
+                    )?;
+                }
                 tx.commit()?;
                 drop(db);
                 let value = self.execute(&data);
@@ -317,6 +345,11 @@ impl Control {
             let response = match (method, segments.as_slice()) {
                 ("GET", ["", "snapshot"]) => {
                     let mut snapshot = self.snapshot()?;
+                    let m = self.monitor.lock().map_err(|_| STORAGE)?;
+                    let alerts = m.alerts();
+                    snapshot["monitor"] = json!({"sequence":m.sequence,"degraded":m.degraded||alerts.is_err(),
+                        "host":m.machine,"dependencies":m.dependencies,"alerts":alerts.unwrap_or_else(|_|json!([])),
+                        "recovery":recovery::status(&tx,now())?});
                     snapshot["sampledAt"] = json!(now());
                     snapshot["managementGeneration"] = snapshot["owner"].clone();
                     snapshot["deviceId"] = json!(actor);
@@ -349,7 +382,7 @@ impl Control {
                         [],
                         |r| r.get::<_, bool>(0)
                     )?);
-                    caps["management"] = json!({"devices":true,"audit":true,"operations":true,"events":false,
+                    caps["management"] = json!({"devices":true,"audit":true,"operations":true,"events":true,
                         "startProfile":profile.as_ref().map(|_|"approved-default"),"stop":caps["gateway"]["runtimeUpdates"]});
                     caps
                 }
@@ -380,6 +413,16 @@ impl Control {
                     if self.host.candidate()["id"] != args.target {
                         return Err(Error("UPDATE_CANDIDATE_CHANGED"));
                     }
+                    let monitor = self.monitor.lock().map_err(|_| STORAGE)?;
+                    if !monitor.machine["freeBytes"]
+                        .as_u64()
+                        .is_some_and(|v| v >= 5 * 1024 * 1024 * 1024)
+                        || !monitor.machine["at"]
+                            .as_i64()
+                            .is_some_and(|v| (0..=15).contains(&(now() - v)))
+                    {
+                        return Err(Error("DISK_RESERVE_REQUIRED"));
+                    }
                     let op = reserve(&tx, "local", &args.request_id, &fp, event)?;
                     task = Some((
                         op.clone(),
@@ -399,9 +442,67 @@ impl Control {
                     event = "revoke";
                     auth::revoke(&tx, &actor, device)?
                 }
+                ("GET", ["", "metrics", range]) => self
+                    .monitor
+                    .lock()
+                    .map_err(|_| STORAGE)?
+                    .history(range, now())?,
+                ("GET", ["", "alerts"]) => self.monitor.lock().map_err(|_| STORAGE)?.alerts()?,
+                ("POST", ["", "alerts", alert, "ack"]) if valid_id(alert) && body == json!({}) => {
+                    event = "ack";
+                    audit(&tx, &actor, event, "requested", alert)?;
+                    let result = self
+                        .monitor
+                        .lock()
+                        .map_err(|_| STORAGE)?
+                        .acknowledge(alert, &actor)?;
+                    audit(&tx, &actor, event, "ok", alert)?;
+                    result
+                }
+                ("POST", ["", "recovery", mode]) => {
+                    event = "recovery-policy";
+                    let s = self.snapshot()?;
+                    if body
+                        != json!({"managementGeneration":s["owner"],"expectedServiceInstance":s["instanceId"],"expectedDue":recovery::status(&tx,now())?["due"]})
+                    {
+                        return Err(Error("RECOVERY_STATE_CHANGED"));
+                    }
+                    if tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE state IN ('running','waiting'))",[],|r|r.get::<_,bool>(0))?{return Err(Error("OPERATION_BUSY"))}
+                    recovery::policy(&tx, &actor, mode, &s)?
+                }
+                ("POST", ["", "maintenance", mode @ ("enter" | "leave")]) => {
+                    event = if *mode == "enter" { "pause" } else { "resume" };
+                    let fp = hash(&format!("{event}/{body}"));
+                    let args: Stop = parse(body)?;
+                    if let Some((old, op)) = lookup(&tx, &actor, true, &args.request_id)? {
+                        if old != fp {
+                            return Err(Error("REQUEST_CONFLICT"));
+                        }
+                        return Ok(op.into());
+                    }
+                    let s = self.snapshot()?;
+                    if s["owner"] != args.management_generation
+                        || s["instanceId"] != args.expected_service_instance
+                        || s["business"] != "running"
+                    {
+                        return Err(Error("SERVICE_INSTANCE_MISMATCH"));
+                    }
+                    if !crate::monitor::fresh(&s, now()) || !s["metrics"]["operations"].is_object()
+                    {
+                        return Err(Error("MAINTENANCE_UNAVAILABLE"));
+                    }
+                    let op = reserve(&tx, &actor, &args.request_id, &fp, event)?;
+                    tx.execute("UPDATE recovery SET maintenance=coalesce(maintenance,?),eligible=NULL,due=NULL,reason='MAINTENANCE'",[now()])?;
+                    task = Some((
+                        op.clone(),
+                        event.into(),
+                        json!({"command":event,"instance":s["instanceId"]}),
+                    ));
+                    lookup(&tx, &actor, false, &op)?.ok_or(STORAGE)?.1
+                }
                 ("GET", ["", "audit"]) => rows(
                     &tx,
-                    "SELECT seq,at,actor,action,result,target FROM audit ORDER BY seq DESC LIMIT 24",
+                    "SELECT seq,at,actor,action,result,target FROM audit ORDER BY seq DESC LIMIT 100",
                     [],
                     |r| {
                         Ok(
@@ -432,6 +533,7 @@ impl Control {
                         "INSERT OR REPLACE INTO launch_profile VALUES(1,?)",
                         [account],
                     )?;
+                    tx.execute("UPDATE recovery SET op=NULL,instance=NULL,due=NULL,eligible=NULL,reason='MANUAL_REQUIRED'",[])?;
                     audit(&tx, "local", "profile", "ok", "")?;
                     json!({"saved":true})
                 }
@@ -482,6 +584,12 @@ impl Control {
                     }
                     let op = reserve(&tx, &actor, &request, &fp, action)?;
                     if *action == "start" {
+                        recovery::prepare(
+                            &tx,
+                            &op,
+                            native["expectedRevision"].as_u64().ok_or(INVALID)?,
+                            native["accountId"].as_str().ok_or(INVALID)?,
+                        )?;
                         native["requestId"] = json!(op)
                     }
                     task = Some((op.clone(), action.to_string(), native));
@@ -520,6 +628,15 @@ impl Control {
         if *stopping {
             return Err(Error("MANAGEMENT_STOPPING"));
         }
+        if matches!(data["command"].as_str(), Some("pause" | "resume")) {
+            self.host
+                .maintenance(
+                    data["instance"].as_str().ok_or(INVALID)?,
+                    data["command"] == "pause",
+                )
+                .map_err(|e| Error(e.code))?;
+            return self.snapshot();
+        }
         if data["command"] == "activate" {
             return self
                 .host
@@ -536,7 +653,8 @@ impl Control {
             Err(Error(code)) => ("failed", Some(*code), None),
             Ok(s) => {
                 let state = match (action, s["business"].as_str()) {
-                    ("start" | "activate", Some("running")) | ("stop", Some("stopped"))
+                    ("start" | "recover" | "activate" | "pause" | "resume", Some("running"))
+                    | ("stop", Some("stopped"))
                         if action != "stop" || s["cleanupVerified"] == true =>
                     {
                         "succeeded"
@@ -552,6 +670,12 @@ impl Control {
         let tx = db.transaction()?;
         let actor:String=tx.query_row("UPDATE operations SET state=?,code=?,instance=coalesce(?,instance),updated=? WHERE id=? RETURNING actor",
             params![state,code,instance,now(),op],|r|r.get(0))?;
+        if matches!(action, "start" | "recover") {
+            recovery::completed(&tx, op, state, instance)?;
+        }
+        if state == "succeeded" && matches!(action, "resume" | "stop") {
+            tx.execute("UPDATE recovery SET maintenance=NULL", [])?;
+        }
         audit(&tx, &actor, action, code.unwrap_or(state), op)?;
         tx.commit()?;
         Ok(())
@@ -577,7 +701,7 @@ impl Control {
                     continue;
                 }
                 let result = current.map(|mut s| {
-                    if action == "start"
+                    if matches!(action.as_str(), "start" | "recover")
                         && s["business"] == "running"
                         && s["instanceId"] != instance
                     {

@@ -35,8 +35,14 @@ try {
     });
     assert.equal(response.socket.authorized,true);
     const chunks = [];
-    for await (const chunk of response) chunks.push(chunk);
+    // Playwright route.fulfill buffers the body. Deliver one real SSE frame
+    // per reconnect here; the independent Rust test holds a live stream open.
+    for await (const chunk of response) {
+      chunks.push(chunk);
+      if(url.pathname.endsWith('/events')&&Buffer.concat(chunks).includes('\n\n'))break;
+    }
     const out = {...response.headers};
+    delete out['transfer-encoding'];
     if (out['set-cookie']) out['set-cookie'] = out['set-cookie'].join('\n');
     await route.fulfill({status:response.statusCode,headers:out,body:Buffer.concat(chunks)});
   });

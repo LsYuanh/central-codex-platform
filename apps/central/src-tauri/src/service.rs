@@ -200,6 +200,16 @@ impl Service {
             ..Self::new()
         }
     }
+    pub fn diagnose_worker(
+        &self,
+        instance: &str,
+        user: &str,
+    ) -> Result<crate::service_process::WorkerReport> {
+        self.process.diagnose(instance, user).map_err(failure)
+    }
+    pub fn maintenance(&self, instance: &str, paused: bool) -> Result<()> {
+        self.process.maintenance(instance, paused).map_err(failure)
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.process.snapshot()
     }

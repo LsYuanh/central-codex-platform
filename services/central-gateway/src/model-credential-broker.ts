@@ -34,6 +34,7 @@ export type ModelCredentialBrokerOptions = {
   /** Protocol fixtures only: never enabled from process.env. */
   allowLoopbackTestProviders?:boolean;
   maxBodyBytes?:number;maxConcurrent?:number;maxConcurrentPerUser?:number;timeoutMs?:number;
+  firstResponse?:(requestId:string)=>void;
   audit?:(event:{action:string;userId?:string;status:"started"|"succeeded"|"failed";errorCode?:string;requestId?:string})=>void;
   /** Stop the user's Worker when an automatic binding reload invalidates its capability. */
   onRevoke?:(userId:string)=>void;
@@ -578,6 +579,7 @@ export class ModelCredentialBroker {
             filter.once("error",error=>reject(error));
             let forwarded=0;
             filter.on("data",(chunk:Buffer)=>{
+              if(!forwarded)this.options.firstResponse?.(requestId);
               const end=forwarded+=chunk.length;
               const accepted=response.write(chunk,error=>{
                 if(error){reject(new SafeError("MODEL_DOWNSTREAM_WRITE_FAILED",502));return;}
@@ -591,7 +593,7 @@ export class ModelCredentialBroker {
           }else{
             const result:Buffer[]=[];let bytes=0;
             incoming.on("data",chunk=>{bytes+=chunk.length;result.push(Buffer.from(chunk));});
-            incoming.once("end",()=>{try{const body=Buffer.concat(result);const value=JSON.parse(body.toString("utf8"));if(responseFailed(value))throw new SafeError("MODEL_PROVIDER_UNAVAILABLE",502);const output=image?Buffer.from(JSON.stringify(sanitizeImageResponse(value))):body;response.writeHead(status,{"content-type":contentType,"cache-control":"no-store"});response.once("finish",done);response.end(output);}catch(error){reject(error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_JSON_INVALID",502));}});
+            incoming.once("end",()=>{try{const body=Buffer.concat(result);const value=JSON.parse(body.toString("utf8"));if(responseFailed(value))throw new SafeError("MODEL_PROVIDER_UNAVAILABLE",502);const output=image?Buffer.from(JSON.stringify(sanitizeImageResponse(value))):body;this.options.firstResponse?.(requestId);response.writeHead(status,{"content-type":contentType,"cache-control":"no-store"});response.once("finish",done);response.end(output);}catch(error){reject(error instanceof SafeError?error:new SafeError("MODEL_PROVIDER_JSON_INVALID",502));}});
           }
         });
         const outgoing=upstream;

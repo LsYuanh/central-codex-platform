@@ -98,11 +98,11 @@ export class NativeServiceHost {
     const connection=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'connectionUpdatesReady'})+'\n':'';
     return new Promise<void>((done,reject)=>process.stdout.write(frame+capability+updates+connection,error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done()));
   }
-  startMetrics(read:()=>ServiceMetrics,readWorkload?:()=>ServiceWorkload){
+  startMetrics(read:()=>ServiceMetrics,readWorkload?:()=>ServiceWorkload,operations?:()=>object){
     if(this.stopRequested||this.metricsStopped||this.metricsEmitter)return;
     this.metricsEmitter=new ServiceMetricsEmitter(read,(sequence,metrics)=>new Promise<void>((done,reject)=>{
       const workload=sampleServiceWorkload(readWorkload,metrics.onlineDevices);
-      process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'metrics',sequence,metrics,workload})+'\n',error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done());
+      process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'metrics',sequence,metrics,workload,operations:operations?.()})+'\n',error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done());
     }),async code=>{
       // Invalid counts never become a false zero sample.
       try{if(code==='SERVICE_METRICS_INVALID')await this.emit('failed',code);}finally{this.stop();}
@@ -126,6 +126,10 @@ export class NativeServiceHost {
     };
   }
   bindStop(handler:()=>void){this.stopHandler=handler;if(this.stopRequested)handler();}
+  private diagnosticHandler?: (user:string)=>object;
+  bindDiagnostic(handler:(user:string)=>object){this.diagnosticHandler=handler;}
+  private maintenanceHandler?: (paused:boolean)=>void;
+  bindMaintenance(handler:(paused:boolean)=>void){this.maintenanceHandler=handler;}
   bindIdleStop(handler:()=>boolean){this.idleStopHandler=handler;}
   bindVerification(handler:()=>Promise<void>){this.verificationHandler=handler;}
   get updateBlocked(){return this.validating||this.quiesced;}
@@ -145,6 +149,20 @@ export class NativeServiceHost {
       if(this.stopRequested||!fields(value,['method','protocol','instanceId','command','updateId','relay'])||typeof value.updateId!=='string'||!/^[a-f0-9]{32}$/.test(value.updateId))throw Error('SERVICE_CONNECTION_INVALID');
       this.connection=validateRelayTarget(value.relay);
       process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'accountUpdated',updateId:value.updateId})+'\n');
+      return;
+    }
+    if(value.command==='worker/diagnose'){
+      if(!fields(value,['method','protocol','instanceId','command','updateId','user'])||typeof value.updateId!=='string'||!/^[a-f0-9]{32}$/.test(value.updateId)
+          ||typeof value.user!=='string'||!/^[a-zA-Z0-9._-]{1,128}$/.test(value.user))throw Error('SERVICE_CONTROL_INVALID');
+      if(!this.stopRequested&&this.diagnosticHandler)process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,
+        event:'workerReport',updateId:value.updateId,report:this.diagnosticHandler(value.user)})+'\n');
+      return;
+    }
+    if(value.command==='maintenance/enter'||value.command==='maintenance/leave'){
+      if(!fields(value,['method','protocol','instanceId','command','updateId'])||typeof value.updateId!=='string'||!/^[a-f0-9]{32}$/.test(value.updateId))throw Error('SERVICE_CONTROL_INVALID');
+      const accepted=!this.stopRequested&&!this.updateBlocked&&!!this.maintenanceHandler;
+      if(accepted)this.maintenanceHandler!(value.command==='maintenance/enter');
+      process.stdout.write(JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'maintenanceResult',updateId:value.updateId,accepted})+'\n');
       return;
     }
     if(value.command==='stop/idle'){

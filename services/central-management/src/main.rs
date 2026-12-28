@@ -2,6 +2,7 @@
 mod auth;
 mod control;
 mod ipc;
+mod monitor;
 #[cfg(windows)]
 mod scm;
 mod store;
@@ -187,13 +188,15 @@ async fn serve(
         println!("MANAGEMENT_READY")
     }
     let stop = wait_stop(system);
+    let sampling = host.clone().supervise(root.clone());
     let monitor = host.host.monitor();
     let https = web::run(web, host.clone());
-    tokio::pin!(stop, monitor, https);
+    tokio::pin!(stop, monitor, https, sampling);
     let mut web_failed = false;
     let result = loop {
         tokio::select! {
             r=&mut stop=>break r,
+            _=&mut sampling=>break Err("SAMPLING_FAILED"),
             _=&mut monitor=>break Err("MONITOR_FAILED"),
             _=&mut https,if !web_failed=>{web_failed=true;host.web_failed();eprintln!("HTTPS_DISABLED ACCEPT_FAILED");},
             next=listener.accept()=>{

@@ -68,6 +68,7 @@ fn public_code(code: &str) -> &'static str {
         "SERVICE_ENV_INVALID" => "SERVICE_ENV_INVALID",
         "SERVICE_FORCED_STOP" => "SERVICE_FORCED_STOP",
         "SERVICE_START_TIMEOUT" => "SERVICE_START_TIMEOUT",
+        "SERVICE_PROCESS_CRASH" => "SERVICE_PROCESS_CRASH",
         "SERVICE_UNEXPECTED_EXIT" => "SERVICE_UNEXPECTED_EXIT",
         "SERVICE_GATEWAY_FAILED" => "SERVICE_GATEWAY_FAILED",
         "SERVICE_STOP_TIMEOUT" => "SERVICE_STOP_TIMEOUT",
@@ -242,6 +243,7 @@ mod tests {
             forced_stop: false,
             failure_code: None,
             metrics: Some(RuntimeMetrics {
+                operations: None,
                 online_devices: 1,
                 active_turns: 1,
                 workers: 1,

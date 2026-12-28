@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { useEffect, useState } from "react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { WorkerDiagnostics, Alerts, History, Recovery, Resources, useUpdates } from "./Operations";
 import { Access } from "./Access";
 import { Brand, Icon, groups, pages, pageName, go, type Page } from "./visual";
 import { client, explain, key, labels, sample, signedOut, type Dashboard } from "./client";
@@ -22,10 +23,10 @@ const local = nativeAvailable;
 const queries = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnReconnect: true } } });
 const headings: Record<Page, string> = {
   home: "查看中央服务、工作设备和任务状态",
-  alert: "根据当前采样与配置生成的巡检事项",
+  alert: "接手告警、查看故障证据与恢复进展",
   server: "独立管理进程常驻，业务服务按需启动",
   chip: "查看运行实例、队列和设备执行情况",
-  chart: "当前窗口的运行统计与采样趋势",
+  chart: "查看中央主机、网关和模型请求的历史采样",
   users: "管理团队接入、设备配对与平台权限",
   box: "管理中央专用登录与授权续期",
   globe: "分开配置业务连接和管理访问",
@@ -71,6 +72,7 @@ function Console() {
     queryFn: sample,
     refetchInterval: (q) => (q.state.error ? false : 4000),
     refetchOnWindowFocus: true,
+    refetchIntervalInBackground: typeof Notification !== "undefined" && Notification.permission === "granted",
     gcTime: 0,
   });
   const [theme, choose] = usePreference("theme", "auto");
@@ -155,9 +157,16 @@ function Workspace({
   const [saving, lock] = useState(false);
   const { snap: s, caps: c, devices, audit } = data;
   const r = useReadings(data);
+  const live = useUpdates(data, reload, say);
+  const pendingAlerts = s.monitor?.alerts.filter((a) => !a.ack && !a.resolved) ?? [];
+  const total = r.issues.length + pendingAlerts.length;
   const guide = !c.setup.configRevision || !c.management.startProfile || c.setup.needsAdmin === true;
   const started = s.business === "running",
-    canStart = ["stopped", "failed"].includes(s.business) && s.cleanupVerified;
+    canStart =
+      ["stopped", "failed"].includes(s.business) &&
+      s.cleanupVerified &&
+      !s.monitor?.recovery.locked &&
+      !s.monitor?.recovery.due;
   const available = !r.expired && (started || canStart);
   const close = () => show("");
   function jump(id: Page) {
@@ -173,7 +182,11 @@ function Workspace({
       window.scrollTo(0, 0);
     };
     const shortcuts = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !document.querySelector("dialog[open]")) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "k" &&
+        !document.querySelector("dialog[open]")
+      ) {
         e.preventDefault();
         type("");
         show("search");
@@ -335,7 +348,7 @@ function Workspace({
                 >
                   <Icon name={id} size={18} />
                   <span>{label}</span>
-                  {id === "alert" && r.issues.length > 0 && <span className="count">{r.issues.length}</span>}
+                  {id === "alert" && total > 0 && <span className="count">{total}</span>}
                 </button>
               ))}
             </div>
@@ -356,7 +369,9 @@ function Workspace({
             className="icon"
             aria-label="切换导航"
             onClick={() =>
-              matchMedia("(max-width:1030px)").matches ? open(!menu) : collapse(slim === "yes" ? "off" : "yes")
+              matchMedia("(max-width:1030px)").matches
+                ? open(!menu)
+                : collapse(slim === "yes" ? "off" : "yes")
             }
           >
             <Icon name="menu" size={19} />
@@ -381,13 +396,13 @@ function Workspace({
             <span className="grow">搜索</span>
             <kbd>Ctrl K</kbd>
           </button>
-          <span className="pill good wide">管理在线</span>
+          <span className="pill good wide">{local ? "管理在线" : live ? "事件流在线" : "轮询同步"}</span>
           <button className="icon" aria-label="切换主题" onClick={toggle}>
             <Icon name={light ? "moon" : "sun"} size={19} />
           </button>
           <button className="icon" aria-label="待处理事项" onClick={() => jump("alert")}>
             <Icon name="bell" size={19} />
-            {r.issues.length > 0 && <i className="notice" />}
+            {total > 0 && <i className="notice" />}
           </button>
         </header>
         <main>
@@ -420,7 +435,23 @@ function Workspace({
             </div>
           </div>
           <div className="stack">
-            {operation && <Receipt key={operation} id={operation} done={() => remember("")} reload={reload} />}
+            {s.monitor?.degraded && (
+              <div className="banner warning" role="alert">
+                监控写入受限，历史可能缺失。请检查管理资料卷空间、权限和指标库。
+              </div>
+            )}
+            {page !== "alert" && pendingAlerts.length > 0 && (
+              <div className="banner warning" role="status">
+                <Icon name="bell" />
+                <b className="grow">有 {pendingAlerts.length} 条告警待确认</b>
+                <button className="link" onClick={() => jump("alert")}>
+                  查看告警
+                </button>
+              </div>
+            )}
+            {operation && (
+              <Receipt key={operation} id={operation} done={() => remember("")} reload={reload} />
+            )}
             {(r.stale || r.expired) && (
               <div className="banner warning" role="alert">
                 <Icon name="alert" />
@@ -456,7 +487,7 @@ function Workspace({
                 )}
                 <Stats readings={r} />
                 <div className="grid">
-                  <Trend readings={r} />
+                  {s.monitor ? <History data={data} /> : <Trend readings={r} />}
                   <Services data={data} />
                 </div>
                 {layout === "all" && (
@@ -469,8 +500,8 @@ function Workspace({
             )}
             {page === "alert" && (
               <>
+                {s.monitor && <Alerts data={data} reload={reload} />}
                 <Issues items={r.issues} all />
-                {hint("巡检范围", "此页根据实时状态列出需要跟进的情况。历史告警、通知和自动恢复尚未启用。", "log")}
               </>
             )}
             {page === "server" && (
@@ -479,6 +510,7 @@ function Workspace({
                   {details}
                   <Services data={data} />
                 </div>
+                <Recovery data={data} r={r} reload={reload} remember={remember} />
                 <section className="panel pad">
                   <h2>服务归属</h2>
                   <p className="mt">
@@ -487,16 +519,39 @@ function Workspace({
                   <p>
                     业务实例 · <code>{s.instanceId || "无活动实例"}</code>
                   </p>
-                  <p className="mt">系统启动后由管理员手动启动业务。停止需网关确认空闲，当前不提供强制排空。</p>
+                  <p className="mt">
+                    系统启动后由管理员手动启动业务。停止需网关确认空闲，当前不提供强制排空。
+                  </p>
                   {s.failureCode && <p className="error">{explain(s.failureCode)}</p>}
                 </section>
-                <Events items={audit.filter((a) => ["initialize", "start", "stop", "check"].includes(a.action))} />
+                <Events
+                  items={audit.filter((a) =>
+                    [
+                      "initialize",
+                      "start",
+                      "stop",
+                      "check",
+                      "pause",
+                      "resume",
+                      "recover",
+                      "recovery",
+                      "recovery-policy",
+                    ].includes(a.action),
+                  )}
+                />
               </>
             )}
             {page === "chip" && (
               <>
                 <Stats readings={r} />
                 {worker}
+                {s.monitor && (
+                  <WorkerDiagnostics
+                    key={s.managementGeneration + s.instanceId + c.setup.configRevision}
+                    data={data}
+                    r={r}
+                  />
+                )}
                 {r.metrics &&
                   hint(
                     "Worker 分布",
@@ -506,18 +561,14 @@ function Workspace({
                       r.metrics.startingWorkers +
                       " · 停止中 " +
                       r.metrics.stoppingWorkers +
-                      "。当前运行包仅提供汇总。",
+                      (s.operations ? " · 在线客户端 " + s.operations.clients : "。当前运行包仅提供汇总。"),
                   )}
               </>
             )}
             {page === "chart" && (
               <>
                 <Stats readings={r} />
-                <Trend readings={r} />
-                {hint(
-                  "采样范围",
-                  "数据来自中央网关。断流时保留已有样本，不连线填补缺测。当前未采集主机 CPU、磁盘和内存历史。",
-                )}
+                {s.monitor ? <Resources data={data} r={r} /> : <Trend readings={r} />}
               </>
             )}
             {page === "users" &&
@@ -579,7 +630,9 @@ function Workspace({
                 )}
                 {hint(
                   "管理服务与业务包",
-                  "管理协议 v" + c.version + "。运行包的签名和文件核验在中央机进行。独立宿主暂不自动切换版本。",
+                  "管理协议 v" +
+                    c.version +
+                    "。运行包的签名和文件核验在中央机进行。独立宿主暂不自动切换版本。",
                   "globe",
                 )}
               </>
