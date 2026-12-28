@@ -421,7 +421,7 @@ impl Control {
                         [],
                         |r| r.get::<_, bool>(0)
                     )?);
-                    caps["management"] = json!({"devices":true,"audit":true,"operations":true,"events":true,
+                    caps["management"] = json!({"macLogin":self.host.mac_login(),"devices":true,"audit":true,"operations":true,"events":true,
                         "startProfile":profile.as_ref().map(|_|"approved-default"),"stop":caps["gateway"]["runtimeUpdates"]});
                     caps
                 }
@@ -624,7 +624,9 @@ impl Control {
                     {
                         return Err(INVALID);
                     }
-                    self.host.dedicated(account).map_err(|e| Error(e.code))?;
+                    self.host
+                        .account_source(account)
+                        .map_err(|e| Error(e.code))?;
                     tx.execute(
                         "INSERT OR REPLACE INTO launch_profile VALUES(1,?)",
                         [account],

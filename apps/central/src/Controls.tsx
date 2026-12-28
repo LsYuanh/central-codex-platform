@@ -366,10 +366,10 @@ export function Lifecycle({
                   onChange={(e) => pass(e.target.value)}
                 />
               </label>
-              {!c.management.startProfile && <p>请先选择中央专用模型账号。</p>}
+              {!c.management.startProfile && <p>请先选择可续期的模型账号。</p>}
             </>
           ) : check.isPending ? (
-            <p role="status">正在核对专用账号和业务配置…</p>
+            <p role="status">正在核对模型账号和业务配置…</p>
           ) : check.isError ? (
             <p className="error" role="alert">
               {explain(check.error)}

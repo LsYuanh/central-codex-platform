@@ -35,7 +35,12 @@ export function useReadings(data: Dashboard) {
   if (!s.cleanupVerified && ["failed", "stopped"].includes(s.business))
     issues.push(["进程清理未确认", "请核对原实例，暂缓启动", "server"]);
   if (!c.setup.configRevision) issues.push(["业务尚未配置", "在本机设置目录、证书和运行包", "globe"]);
-  if (!c.management.startProfile) issues.push(["未选择专用账号", "在本机完成独立模型授权", "box"]);
+  if (!c.management.startProfile)
+    issues.push([
+      "未选择模型账号",
+      c.management.macLogin ? "在本机选择 Codex 登录或专用账号" : "在本机完成独立模型授权",
+      "box",
+    ]);
   if (!c.ownerEnabled || !c.httpsListening)
     issues.push(["远程管理尚未就绪", "检查管理身份与 HTTPS 监听", "shield"]);
   const pending = data.devices.filter((d) => d.state === "pending").length;

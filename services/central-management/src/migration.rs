@@ -155,7 +155,7 @@ pub fn run(
             verify(&db, &host, &cfg)?
         }
         return Ok(
-            json!({"revision":cfg.revision,"identity":"dedicated","migration":state,"remoteVerified":false}),
+            json!({"revision":cfg.revision,"identity":host.account_source(profile.as_deref().ok_or(BLOCKED)?).map_err(|e|Error(e.code))?,"migration":state,"remoteVerified":false}),
         );
     }
     if !matches!(phase, Some("prepared" | "ready")) {

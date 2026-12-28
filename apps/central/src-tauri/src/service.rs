@@ -25,6 +25,8 @@ const MAX_OPERATIONS: usize = 4096;
 
 pub struct Service {
     headless: bool,
+    // Explicit per-user macOS LaunchAgent only. System owners stay isolated.
+    pub(crate) mac_login: bool,
     pub updates: runtime_updates::Updater,
     process: ServiceProcess,
     mutation: AtomicBool,
@@ -179,6 +181,7 @@ impl Service {
     pub fn new() -> Self {
         Self {
             headless: false,
+            mac_login: false,
             updates: runtime_updates::Updater::new(),
             process: ServiceProcess::new(),
             mutation: AtomicBool::new(false),
@@ -730,7 +733,7 @@ impl Service {
         // Dedicated sessions may still use an unexpired token after a transient failure.
         self.auth_cancel.store(false, Ordering::SeqCst);
         if model_accounts::shared::is_link(app_data, &request.account_id)? {
-            if self.headless {
+            if self.headless && !self.mac_login {
                 return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
             }
             model_accounts::shared::renew(

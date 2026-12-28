@@ -1,0 +1,69 @@
+{
+  "date": "2026-12-28",
+  "scope": "macOS arm64, existing user, in-place upgrade",
+  "sourceBase": "7574ed7",
+  "includesMacLoginChanges": true,
+  "app": "0.1.12",
+  "appServer": "0.177.4",
+  "distribution": "local debug app, ad hoc signature, not notarized",
+  "runtime": {
+    "previous": "macos-arm64-node24-qa1-b66d2e486d24f936",
+    "current": "macos-arm64-node24-qa1-7576fb6629b96dc2",
+    "files": 894,
+    "revisionBefore": 27,
+    "revisionAfter": 28,
+    "otherConfigUnchanged": true
+  },
+  "preservation": {
+    "activeTurnsBefore": 0,
+    "cloneFiles": 4105,
+    "cloneBytes": 4888540651,
+    "encryptedSnapshotReadBack": true,
+    "sameVolume": true,
+    "phase": "opened"
+  },
+  "management": {
+    "launchAgent": true,
+    "startAfterGuiLogin": true,
+    "businessAutoStart": false,
+    "localIpc": true,
+    "managementHttps": false,
+    "window": [
+      1280,
+      860
+    ],
+    "modelSource": "codex-shared",
+    "newLogin": false
+  },
+  "observed": {
+    "renewal": "ready",
+    "readyWorkers": 1,
+    "devices": 1,
+    "clients": 1,
+    "business": "running",
+    "relay": "connected",
+    "degraded": false,
+    "alerts": 0
+  },
+  "windowsLan": {
+    "originalCa": true,
+    "healthz": 200,
+    "enforcedRuntimeReady": true,
+    "unauthenticatedWorkers": 404,
+    "unauthenticatedModelAccess": 401
+  },
+  "macRustTests": {
+    "passed": 192,
+    "ignored": 18,
+    "failed": 0
+  },
+  "offlineAlternatePath": "RESTORE_MISSING_INDEX_ENTRY",
+  "pending": [
+    "reboot and GUI login",
+    "trusted browser on LAN and VPN",
+    "new model turn and historical continuation",
+    "client tool round trip",
+    "cross-host restore",
+    "long soak and failure drills"
+  ]
+}

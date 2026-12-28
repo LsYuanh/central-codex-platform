@@ -93,6 +93,19 @@ enum Request {
     },
 }
 
+fn approved_source(mac_login: bool, source: &str) -> bool {
+    source == "dedicated" || (mac_login && source == "codex-shared")
+}
+#[test]
+fn only_login_agent_accepts_shared_references() {
+    assert!(!approved_source(false, "codex-shared"));
+    assert!(approved_source(true, "codex-shared"));
+    for mode in [false, true] {
+        assert!(!approved_source(mode, "snapshot"));
+        assert!(approved_source(mode, "dedicated"));
+    }
+}
+
 pub struct Host {
     root: PathBuf,
     resources: PathBuf,
@@ -130,13 +143,29 @@ impl Host {
         let private = config::resource_root(&root, true)?;
         let lease = store::lock_runtime_root(&private.join("management-owner-v1"))
             .map_err(|_| failure("MANAGEMENT_LOCK_UNAVAILABLE"))?;
-        install_network_policy(&root, network_id)?;
+        #[allow(unused_mut)]
+        let mut service = Service::headless();
+        if network_id == "mac-login" {
+            #[cfg(target_os = "macos")]
+            {
+                if unsafe { libc::geteuid() == 0 || libc::geteuid() != libc::getuid() }
+                    || model_proxy::SERVICE_POLICY.get().is_some()
+                {
+                    return Err(failure("MANAGEMENT_POLICY_CONFLICT"));
+                }
+                service.mac_login = true;
+            }
+            #[cfg(not(target_os = "macos"))]
+            return Err(failure("MANAGEMENT_NETWORK_INVALID"));
+        } else {
+            install_network_policy(&root, network_id)?;
+        }
         Ok(Self {
             root,
             resources,
             owner: service_process::random_control_id().map_err(failure)?,
             management_origin: None,
-            service: Arc::new(Service::headless()),
+            service: Arc::new(service),
             relay: Arc::new(relay::Manager::new()),
             people: crate::people::People::new(),
             update_gate: Arc::new(std::sync::Mutex::new(())),
@@ -193,6 +222,23 @@ impl Host {
         }
         Ok(())
     }
+    pub fn mac_login(&self) -> bool {
+        self.service.mac_login
+    }
+    pub fn account_source(&self, account: &str) -> Result<&'static str> {
+        // Never read the desktop credential file in a system service.
+        if model_accounts::shared::is_link(&self.root, account)? && !self.mac_login() {
+            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
+        }
+        let report = model_accounts::selected(&self.root, account)?;
+        if !approved_source(self.mac_login(), report.credential_source)
+            || !report.refresh_supported
+            || report.renewal_state == "reauth-required"
+        {
+            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
+        }
+        Ok(report.credential_source)
+    }
     /// Offline verification uses exactly the same identity and signed package as start.
     pub fn verify_migration(&self, account: &str) -> Result<()> {
         self.preflight(account, false)?;
@@ -226,18 +272,8 @@ impl Host {
         if !ctx.needs_admin && initialize {
             return Err(failure("ADMIN_ALREADY_INITIALIZED"));
         }
-        load_network()?;
-        // Never even resolve a shared reference through the desktop user's HOME.
-        if model_accounts::shared::is_link(&self.root, account)? {
-            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
-        }
-        let report = model_accounts::selected(&self.root, account)?;
-        if report.credential_source != "dedicated"
-            || !report.refresh_supported
-            || report.renewal_state == "reauth-required"
-        {
-            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
-        }
+        model_proxy::resolve()?;
+        self.account_source(account)?;
         Ok(ctx.config_revision)
     }
     pub fn execute(&self, input: &[u8]) -> Result<Value> {
@@ -248,7 +284,7 @@ impl Host {
             Request::Check { account_id } => {
                 let revision = self.preflight(&account_id, false)?;
                 return Ok(
-                    json!({"owner":self.owner,"configRevision":revision,"identity":"dedicated","remoteVerified":false}),
+                    json!({"owner":self.owner,"configRevision":revision,"identity":self.account_source(&account_id)?,"remoteVerified":false}),
                 );
             }
             Request::Start {

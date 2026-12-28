@@ -151,14 +151,6 @@ impl Host {
         self.people.clear_session();
         self.execute(br#"{"command":"status"}"#)
     }
-    pub fn dedicated(&self, account: &str) -> Result<()> {
-        if model_accounts::shared::is_link(&self.root, account)?
-            || model_accounts::selected(&self.root, account)?.credential_source != "dedicated"
-        {
-            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
-        }
-        Ok(())
-    }
     // Initial platform credentials go straight to the existing gateway bootstrap.
     // They never become management credentials or journal fields.
     pub fn initialize(&self, owner: &str, request: StartRequest) -> Result<Value> {

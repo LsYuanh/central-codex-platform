@@ -193,6 +193,9 @@ async fn serve(
     web_id: Option<&str>,
     system: bool,
 ) -> Outcome {
+    if system && network_id == "mac-login" {
+        return Err("MANAGEMENT_NETWORK_INVALID");
+    }
     let mut host = Host::open(root.clone(), resources, network_id).map_err(|e| e.code)?;
     let web = if let Some(id) = web_id {
         match web::bind(&root, id, &mut host).await {

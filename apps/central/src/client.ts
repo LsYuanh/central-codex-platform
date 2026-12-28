@@ -151,7 +151,7 @@ type Capabilities = {
   profilePinned?: boolean;
   canInitializeOwner?: boolean;
   candidate?: { rollback?: boolean; version: string; id: string } | null;
-  management: { startProfile: string | null; stop: boolean };
+  management: { macLogin?: boolean; startProfile: string | null; stop: boolean };
   setup: {
     configRevision: number | null;
     configError: string | null;
@@ -213,7 +213,7 @@ const errors: Record<string, string> = {
   SECURE_BROWSER_REQUIRED: "请使用支持 Web Crypto 和 Web Locks 的浏览器。",
   KEY_STORE_UNAVAILABLE: "无法访问浏览器安全存储。",
   RATE_LIMITED: "请求过于频繁，请一分钟后重试。",
-  PROFILE_UNAVAILABLE: "请先在本机选择中央专用模型账号。",
+  PROFILE_UNAVAILABLE: "请先在本机选择可续期的模型账号。",
   MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED: "此账号不能独立续期，请在本机完成中央专用登录。",
   MANAGEMENT_GENERATION_CHANGED: "管理服务已重启，请刷新后重新核对。",
   SERVICE_INSTANCE_MISMATCH: "业务实例已变化，请重新检查状态。",

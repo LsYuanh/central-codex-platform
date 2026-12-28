@@ -221,7 +221,7 @@ function Workspace({
     lock(true);
     try {
       await client.change("/local/profile", { accountId: id });
-      say("已保存专用模型账号，下次启动时生效。");
+      say("已保存启动账号，下次启动时生效。");
       reload();
     } catch (e) {
       say(explain(e));
@@ -284,7 +284,7 @@ function Workspace({
             "globe",
           ],
           ["管理身份与受信设备", c.ownerEnabled ? "已建立" : "仅本机身份", "shield"],
-          ["专用模型与网络策略", c.management.startProfile ? "启动前核验" : "待选择", "box"],
+          ["模型账号与网络策略", c.management.startProfile ? "启动前核验" : "待选择", "box"],
           [
             "业务平台管理员",
             c.setup.needsAdmin === null ? "未知" : c.setup.needsAdmin ? "需在本机首次建立" : "已建立",
@@ -496,7 +496,7 @@ function Workspace({
                       </b>
                       <p>
                         {guide
-                          ? "核对业务连接、专用账号和平台身份。配置不会触发自动启动。"
+                          ? "核对业务连接、模型账号和平台身份。配置不会触发自动启动。"
                           : "关闭管理窗口不影响后台服务。"}
                       </p>
                     </div>
@@ -613,12 +613,17 @@ function Workspace({
             {page === "box" &&
               (local ? (
                 <div className="native-panel">
-                  <ModelAccounts selectedId={c.accountId || ""} onSelect={selectAccount} disabled={saving} />
+                  <ModelAccounts
+                    macLogin={c.management.macLogin}
+                    selectedId={c.accountId || ""}
+                    onSelect={selectAccount}
+                    disabled={saving}
+                  />
                 </div>
               ) : (
                 hint(
-                  c.management.startProfile ? "已绑定专用启动账号" : "尚未绑定模型账号",
-                  "专用模型登录与代理由本机配置。浏览器启动使用已批准的账号，实际可用性由启动前检查确认。",
+                  c.management.startProfile ? "已绑定启动账号" : "尚未绑定模型账号",
+                  "模型登录与代理由本机配置。浏览器启动使用已批准的账号，实际可用性由启动前检查确认。",
                   "server",
                 )
               ))}
@@ -670,7 +675,8 @@ function Workspace({
                 <section className="panel pad stack">
                   <h2>后台服务与救援</h2>
                   <p>
-                    管理服务在线 · {c.httpsListening ? "内网管理已监听" : "本机管理"} · 业务重启后等待手动启动
+                    管理服务在线 · {c.management.macLogin ? "Mac 登录后自启 · " : ""}{" "}
+                    {c.httpsListening ? "内网管理已监听" : "本机管理"} · 业务重启后等待手动启动
                   </p>
                   {c.migration && <p>迁移保全编号 {c.migration.archive}</p>}
                   <p className="sub">
