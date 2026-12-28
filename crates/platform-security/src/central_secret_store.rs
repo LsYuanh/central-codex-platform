@@ -6,6 +6,27 @@ use std::{fmt, path::Path};
 use zeroize::Zeroizing;
 
 pub const MAX_SECRET_BYTES: usize = 2 * 1024 * 1024;
+
+/// Apply the same current-user-only DACL as the native private store. The
+/// descriptor is owned for the duration of the synchronous pipe creation.
+#[cfg(windows)]
+pub fn owner_only_pipe(
+    options: &tokio::net::windows::named_pipe::ServerOptions,
+    name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let owner = crate::device_token::secure::descriptor().map_err(std::io::Error::other)?;
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: owner.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: attributes and owner outlive CreateNamedPipeW and are not retained.
+    unsafe {
+        options
+            .create_with_security_attributes_raw(name, std::ptr::from_mut(&mut attributes).cast())
+    }
+}
 const MAX_RECORDS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

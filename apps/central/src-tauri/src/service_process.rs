@@ -1918,7 +1918,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
             force_timeout: Duration::from_secs(5),
             owner_guard: Some(Box::new(Guard(Arc::clone(&releases)))),
         };
-        let service = ServiceProcess::new();
+        let owner = crate::service::Service::headless();
+        let service = owner.test_process();
         let wait = |predicate: &dyn Fn(&Snapshot) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(12);
             loop {
@@ -1960,7 +1961,15 @@ readline.createInterface({input:process.stdin}).on('line', line => {
             service.start(spec("normal")).unwrap_err(),
             "SERVICE_ALREADY_ACTIVE"
         );
-        service.stop_if_idle().unwrap();
+        assert_eq!(
+            owner.stop_when_idle("previous").unwrap_err().code,
+            "SERVICE_INSTANCE_MISMATCH"
+        );
+        let result = owner
+            .stop_when_idle(running.instance_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(result.state, State::Stopped);
+        assert!(result.cleanup_verified);
         let stopped = wait(&|s| s.cleanup_verified);
         assert_eq!(stopped.state, State::Stopped);
         assert!(!stopped.forced_stop);
@@ -1969,7 +1978,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         assert!(next.generation > first.generation);
         assert_ne!(next.instance_id, first.instance_id);
         wait(&|s| s.state == State::Running);
-        assert_eq!(service.stop_if_idle(), Err("SERVICE_UPDATE_BUSY"));
+        assert_eq!(
+            owner
+                .stop_when_idle(next.instance_id.as_deref().unwrap())
+                .unwrap_err()
+                .code,
+            "SERVICE_UPDATE_BUSY"
+        );
         assert_eq!(service.snapshot().state, State::Running);
         assert!(service.verify_runtime(false).is_err());
         service.stop().unwrap();

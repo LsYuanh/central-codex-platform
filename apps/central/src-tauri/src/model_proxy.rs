@@ -48,7 +48,7 @@ fn read_enabled(path: &Path) -> Result<bool> {
 }
 
 impl ModelProxy {
-    fn validate(mut self) -> Result<Self> {
+    pub(crate) fn validate(mut self) -> Result<Self> {
         for raw in [&self.http_proxy, &self.https_proxy].into_iter().flatten() {
             let url = url::Url::parse(raw).map_err(|_| failure("MODEL_PROXY_URL_INVALID"))?;
             if !matches!(url.scheme(), "http" | "https") {
@@ -179,7 +179,15 @@ fn resolve_with(
     result.validate()
 }
 
+// Only the headless owner installs this provider, before creating any workers.
+// A missing or unreadable service policy must never fall back to desktop settings.
+pub(crate) static SERVICE_POLICY: std::sync::OnceLock<fn() -> Result<ModelProxy>> =
+    std::sync::OnceLock::new();
+
 pub(crate) fn resolve() -> Result<ModelProxy> {
+    if let Some(provider) = SERVICE_POLICY.get() {
+        return provider();
+    }
     let enabled = read_enabled(&crate::model_accounts::codex_config_path()?)?;
     let env = [
         "HTTP_PROXY",

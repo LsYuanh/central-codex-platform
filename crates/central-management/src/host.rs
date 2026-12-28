@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+//! One headless owner per private configuration. No GUI context or ambient login.
+use crate::{
+    config::{self, Result, failure},
+    model_accounts,
+    model_proxy::{self, ModelProxy},
+    relay,
+    service::{Service, StartRequest},
+    service_process::{self, State},
+};
+use platform_security::central_secret_store as store;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+const NETWORK: &str = "management-network-v1";
+static POLICY: OnceLock<(PathBuf, String)> = OnceLock::new();
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+enum Network {
+    Direct {},
+    Proxy { url: String },
+}
+fn parse_network(input: &[u8]) -> Result<ModelProxy> {
+    match serde_json::from_slice(input).map_err(|_| failure("MANAGEMENT_NETWORK_INVALID"))? {
+        Network::Direct {} => Ok(ModelProxy::default()),
+        Network::Proxy { url } => {
+            let parsed =
+                url::Url::parse(&url).map_err(|_| failure("MANAGEMENT_NETWORK_INVALID"))?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(failure("MANAGEMENT_NETWORK_INVALID"));
+            }
+            ModelProxy {
+                http_proxy: Some(url.clone()),
+                https_proxy: Some(url),
+                no_proxy: None,
+            }
+            .validate()
+        }
+    }
+}
+/// Provisioning is local only. The service manager sees the opaque record ID.
+pub fn provision_network_policy(root: &Path, input: &[u8]) -> Result<String> {
+    parse_network(input)?;
+    let root = config::resource_root(root, true)?;
+    store::create(&root, NETWORK, input).map_err(|_| failure("MANAGEMENT_NETWORK_STORAGE"))
+}
+fn load_network() -> Result<ModelProxy> {
+    let (root, id) = POLICY
+        .get()
+        .ok_or_else(|| failure("MANAGEMENT_NETWORK_REQUIRED"))?;
+    let data =
+        store::load(root, NETWORK, id).map_err(|_| failure("MANAGEMENT_NETWORK_UNAVAILABLE"))?;
+    parse_network(&data)
+}
+pub fn install_network_policy(root: &Path, id: String) -> Result<()> {
+    POLICY
+        .set((config::resource_root(root, true)?, id))
+        .map_err(|_| failure("MANAGEMENT_POLICY_CONFLICT"))?;
+    model_proxy::SERVICE_POLICY
+        .set(load_network)
+        .map_err(|_| failure("MANAGEMENT_POLICY_CONFLICT"))
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "command",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Request {
+    Status {},
+    Check {
+        account_id: String,
+    },
+    Start {
+        owner: String,
+        request_id: String,
+        expected_revision: u64,
+        account_id: String,
+    },
+    Stop {
+        owner: String,
+        instance_id: String,
+    },
+}
+
+pub struct Host {
+    root: PathBuf,
+    resources: PathBuf,
+    owner: String,
+    service: Arc<Service>,
+    relay: Arc<relay::Manager>,
+    _lease: (Vec<File>, File),
+}
+impl Host {
+    pub fn open(root: PathBuf, resources: PathBuf, network_id: String) -> Result<Self> {
+        if !root.is_absolute() || !resources.is_absolute() {
+            return Err(failure("MANAGEMENT_PATH_INVALID"));
+        }
+        let private = config::resource_root(&root, true)?;
+        let lease = store::lock_runtime_root(&private.join("management-owner-v1"))
+            .map_err(|_| failure("MANAGEMENT_LOCK_UNAVAILABLE"))?;
+        install_network_policy(&root, network_id)?;
+        Ok(Self {
+            root,
+            resources,
+            owner: service_process::random_control_id().map_err(failure)?,
+            service: Arc::new(Service::headless()),
+            relay: Arc::new(relay::Manager::new()),
+            _lease: lease,
+        })
+    }
+    // Background jobs belong to the host, never the lifetime of a connected UI.
+    pub async fn monitor(&self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let relay = relay::monitor(
+            Arc::downgrade(&self.relay),
+            Arc::downgrade(&self.service),
+            self.root.clone(),
+        );
+        tokio::pin!(relay);
+        loop {
+            tokio::select! {
+                _ = &mut relay => return,
+                _ = interval.tick() => {},
+            }
+            if self.service.snapshot().state != State::Running {
+                continue;
+            }
+            let controller = self.service.clone();
+            let root = self.root.clone();
+            let renew = tokio::task::spawn_blocking(move || controller.renew_account(&root));
+            tokio::select! {
+                _ = &mut relay => return,
+                _ = renew => {},
+            }
+        }
+    }
+    fn check_owner(&self, owner: &str) -> Result<()> {
+        if owner != self.owner {
+            return Err(failure("MANAGEMENT_GENERATION_CHANGED"));
+        }
+        Ok(())
+    }
+    fn preflight(&self, account: &str) -> Result<u64> {
+        let ctx = self.service.context(&self.root)?;
+        if ctx.config_revision == 0 {
+            return Err(failure("CONFIG_INVALID"));
+        }
+        if ctx.needs_admin {
+            return Err(failure("ADMIN_AUTH_REQUIRED"));
+        }
+        load_network()?;
+        // Never even resolve a shared reference through the desktop user's HOME.
+        if model_accounts::shared::is_link(&self.root, account)? {
+            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
+        }
+        let report = model_accounts::selected(&self.root, account)?;
+        if report.credential_source != "dedicated"
+            || !report.refresh_supported
+            || report.renewal_state == "reauth-required"
+        {
+            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
+        }
+        Ok(ctx.config_revision)
+    }
+    pub fn execute(&self, input: &[u8]) -> Result<Value> {
+        let req: Request =
+            serde_json::from_slice(input).map_err(|_| failure("MANAGEMENT_REQUEST_INVALID"))?;
+        let snapshot = match req {
+            Request::Status {} => self.service.snapshot(),
+            Request::Check { account_id } => {
+                let revision = self.preflight(&account_id)?;
+                return Ok(
+                    json!({"owner":self.owner,"configRevision":revision,"identity":"dedicated","remoteVerified":false}),
+                );
+            }
+            Request::Start {
+                owner,
+                request_id,
+                expected_revision,
+                account_id,
+            } => {
+                self.check_owner(&owner)?;
+                if self.preflight(&account_id)? != expected_revision {
+                    return Err(failure("CONFIG_REVISION_CONFLICT"));
+                }
+                self.service.start(
+                    &self.root,
+                    &self.resources,
+                    StartRequest {
+                        request_id,
+                        expected_revision,
+                        account_id,
+                        admin_username: None,
+                        admin_password: None,
+                    },
+                )?
+            }
+            Request::Stop { owner, instance_id } => {
+                self.check_owner(&owner)?;
+                self.service.stop_when_idle(&instance_id)?
+            }
+        };
+        // No PID, paths, account IDs, command output or credentials on this channel.
+        Ok(
+            json!({"owner":self.owner,"business":snapshot.state,"instanceId":snapshot.instance_id,
+            "cleanupVerified":snapshot.cleanup_verified,"failureCode":snapshot.failure_code,
+            "generation":snapshot.generation,"manualStart":true}),
+        )
+    }
+    pub fn shutdown(&self) -> bool {
+        self.service.shutdown()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn service_proxy_is_explicit_and_never_uses_ambient_settings() {
+        assert!(
+            parse_network(br#"{"mode":"direct"}"#)
+                .unwrap()
+                .https_proxy
+                .is_none()
+        );
+        let proxy = parse_network(br#"{"mode":"proxy","url":"http://127.0.0.1:10080"}"#).unwrap();
+        assert_eq!(proxy.http_proxy, proxy.https_proxy);
+        assert!(proxy.https_proxy.is_some());
+        for bad in [
+            r#"{}"#,
+            r#"{"mode":"direct","url":"http://localhost"}"#,
+            r#"{"mode":"proxy","url":"http://user:pw@example.invalid"}"#,
+            r#"{"mode":"proxy","url":"file:///bad"}"#,
+        ] {
+            assert!(parse_network(bad.as_bytes()).is_err());
+        }
+    }
+}

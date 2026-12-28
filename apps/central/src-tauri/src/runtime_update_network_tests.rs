@@ -28,7 +28,13 @@ fn native_update_downloads_use_proxy_with_tls_redirect_and_bypass_checks() {
             let _ = self.0.wait();
         }
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|path| {
+            path.join("tests/support/runtime-update-proxy-fixture.mjs")
+                .is_file()
+        })
+        .expect("workspace fixture");
     let mut fixture = Fixture(
         Command::new(std::env::var_os("CENTRAL_SERVICE_QA_NODE").unwrap())
             .arg(root.join("tests/support/runtime-update-proxy-fixture.mjs"))

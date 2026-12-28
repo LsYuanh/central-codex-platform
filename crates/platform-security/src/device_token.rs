@@ -619,7 +619,7 @@ pub(crate) mod secure {
         Storage::FileSystem::*,
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
-    struct Local(*mut c_void);
+    pub(crate) struct Local(pub(crate) *mut c_void);
     impl Drop for Local {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -684,7 +684,7 @@ pub(crate) mod secure {
             Ok(std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec())
         }
     }
-    fn descriptor() -> Result<Local, String> {
+    pub(crate) fn descriptor() -> Result<Local, String> {
         unsafe {
             let sid = user_sid()?;
             let mut text = null_mut();

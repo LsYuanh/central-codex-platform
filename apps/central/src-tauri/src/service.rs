@@ -24,6 +24,7 @@ const OPERATIONS: &str = "service-operations-v1";
 const MAX_OPERATIONS: usize = 4096;
 
 pub struct Service {
+    headless: bool,
     pub updates: runtime_updates::Updater,
     process: ServiceProcess,
     mutation: AtomicBool,
@@ -177,6 +178,7 @@ impl Service {
     }
     pub fn new() -> Self {
         Self {
+            headless: false,
             updates: runtime_updates::Updater::new(),
             process: ServiceProcess::new(),
             mutation: AtomicBool::new(false),
@@ -191,8 +193,19 @@ impl Service {
             auth_cancel: AtomicBool::new(false),
         }
     }
+    #[allow(dead_code)] // The desktop still owns its legacy instance until cutover.
+    pub(crate) fn headless() -> Self {
+        Self {
+            headless: true,
+            ..Self::new()
+        }
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.process.snapshot()
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_process(&self) -> &ServiceProcess {
+        &self.process
     }
     fn wait_update_state(&self, running: bool) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(55);
@@ -594,7 +607,15 @@ impl Service {
         if config.revision != request.expected_revision {
             return Err(failure("CONFIG_REVISION_CONFLICT"));
         }
-        if !update_validation {
+        if self.headless {
+            // A candidate owner must not implicitly restore a legacy host's data.
+            if runtime_updates::selection(app_data)
+                .map_err(failure)?
+                .is_some_and(|s| s.pending)
+            {
+                return Err(failure("RECONCILE_REQUIRED"));
+            }
+        } else if !update_validation {
             runtime_updates::recover(app_data, Path::new(&config.data_directory))
                 .map_err(failure)?;
         }
@@ -640,6 +661,9 @@ impl Service {
         // Dedicated sessions may still use an unexpired token after a transient failure.
         self.auth_cancel.store(false, Ordering::SeqCst);
         if model_accounts::shared::is_link(app_data, &request.account_id)? {
+            if self.headless {
+                return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
+            }
             model_accounts::shared::renew(
                 app_data,
                 &request.account_id,
@@ -763,6 +787,29 @@ impl Service {
                 )
             });
         Ok(snapshot)
+    }
+    /// The headless owner never treats a sample of zero tasks as an idle lease.
+    /// The gateway closes admission before the process actor sends its stop frame.
+    #[allow(dead_code)] // Called only by the headless host during the migration.
+    pub fn stop_when_idle(&self, instance: &str) -> Result<Snapshot> {
+        let _gate = self.mutation()?;
+        if self.snapshot().instance_id.as_deref() != Some(instance) {
+            return Err(failure("SERVICE_INSTANCE_MISMATCH"));
+        }
+        self.process.stop_if_idle().map_err(failure)?;
+        self.auth_cancel.store(true, Ordering::SeqCst);
+        *self
+            .auth_package
+            .lock()
+            .map_err(|_| failure("SERVICE_STATE_FAILED"))? = None;
+        self.wait_update_state(false)?;
+        let state = self.snapshot();
+        if state.state != State::Stopped || state.forced_stop || !state.cleanup_verified {
+            return Err(failure(
+                state.failure_code.unwrap_or("SERVICE_CLEANUP_UNVERIFIED"),
+            ));
+        }
+        Ok(state)
     }
     pub fn stop(
         &self,

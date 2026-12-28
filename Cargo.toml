@@ -8,6 +8,8 @@ members = [
   "crates/local-agent",
   "crates/platform-security",
   "crates/central-native-helper",
+  "crates/central-management",
+  "services/central-management",
   "crates/peer-transport",
 ]
 
