@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 //! One bounded request per local connection. There is intentionally no TCP fallback.
-use central_management::Host;
+use crate::control::Control;
 use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -52,7 +52,11 @@ mod native {
                 Err(e) if e.raw_os_error() == Some(231) => {
                     tokio::time::sleep(Duration::from_millis(25)).await
                 }
-                r => return r,
+                r => {
+                    let peer = r?;
+                    platform_security::central_secret_store::verify_pipe_owner(&peer)?;
+                    return Ok(peer);
+                }
             }
         }
     }
@@ -125,14 +129,14 @@ pub async fn request(root: &Path, data: &[u8]) -> io::Result<serde_json::Value> 
 }
 pub async fn handle(
     mut client: impl AsyncRead + AsyncWrite + Unpin,
-    host: Arc<Host>,
+    host: Arc<Control>,
 ) -> io::Result<()> {
     let data = timeout(Duration::from_secs(3), read(&mut client)).await??;
     // A lost UI connection must not interrupt a dispatched operation.
-    let result = tokio::task::spawn_blocking(move || host.execute(&data)).await?;
+    let result = tokio::task::spawn_blocking(move || host.local(&data)).await?;
     let reply = match result {
         Ok(value) => serde_json::json!({"ok":true,"result":value}),
-        Err(e) => serde_json::json!({"ok":false,"code":e.code}),
+        Err(e) => serde_json::json!({"ok":false,"code":e.0}),
     };
     timeout(
         Duration::from_secs(3),

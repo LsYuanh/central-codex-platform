@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+mod auth;
+mod control;
 mod ipc;
 #[cfg(windows)]
 mod scm;
+mod store;
+mod web;
 
 use central_management::{Host, model_accounts::renewal};
 use std::{
@@ -30,13 +34,13 @@ fn main() {
     }
 }
 
-fn input() -> Result<Zeroizing<Vec<u8>>, &'static str> {
+fn input(limit: usize) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let mut bytes = Zeroizing::new(Vec::new());
     io::stdin()
-        .take(ipc::LIMIT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "INPUT_FAILED")?;
-    if bytes.is_empty() || bytes.len() > ipc::LIMIT {
+    if bytes.is_empty() || bytes.len() > limit {
         return Err("INVALID_INPUT_SIZE");
     }
     Ok(bytes)
@@ -55,9 +59,24 @@ fn command() -> Outcome {
     }
     match (arg(0)?, args.len()) {
         ("network", 2) => {
-            let id = central_management::provision_network_policy(&root, &input()?)
+            let id = central_management::provision_network_policy(&root, &input(ipc::LIMIT)?)
                 .map_err(|e| e.code)?;
             println!("{id}");
+            return Ok(());
+        }
+        ("web-config", 2) => {
+            let id = web::provision(&root, &input(131072)?).map_err(|e| e.0)?;
+            println!("{id}");
+            return Ok(());
+        }
+        (mode @ ("owner-init" | "owner-reset" | "owner-disable"), 2) => {
+            let data = if mode == "owner-disable" {
+                Zeroizing::new(vec![])
+            } else {
+                input(ipc::LIMIT)?
+            };
+            store::provision(&root, mode, &data).map_err(|e| e.0)?;
+            println!("OWNER_UPDATED");
             return Ok(());
         }
         ("authorize", 3) => {
@@ -78,7 +97,7 @@ fn command() -> Outcome {
     let result = match (arg(0)?, args.len()) {
         ("request", 2) => {
             let response = runtime
-                .block_on(ipc::request(&root, &input()?))
+                .block_on(ipc::request(&root, &input(ipc::LIMIT)?))
                 .map_err(|_| "IPC_UNAVAILABLE_OR_RESULT_UNKNOWN")?;
             println!("{response}");
             if response["ok"] == true {
@@ -87,10 +106,11 @@ fn command() -> Outcome {
                 Err("REQUEST_REJECTED")
             }
         }
-        (mode @ ("serve" | "system"), 4) => runtime.block_on(serve(
+        (mode @ ("serve" | "system"), 4 | 5) => runtime.block_on(serve(
             root,
             PathBuf::from(&args[2]),
             arg(3)?.to_string(),
+            if args.len() == 5 { Some(arg(4)?) } else { None },
             mode == "system",
         )),
         _ => Err("INVALID_ARGUMENT"),
@@ -135,8 +155,28 @@ async fn wait_stop(system: bool) -> Outcome {
     tokio::signal::ctrl_c().await.map_err(|_| "SIGNAL_FAILED")
 }
 
-async fn serve(root: PathBuf, resources: PathBuf, network_id: String, system: bool) -> Outcome {
-    let host = Arc::new(Host::open(root.clone(), resources, network_id).map_err(|e| e.code)?);
+async fn serve(
+    root: PathBuf,
+    resources: PathBuf,
+    network_id: String,
+    web_id: Option<&str>,
+    system: bool,
+) -> Outcome {
+    let mut host = Host::open(root.clone(), resources, network_id).map_err(|e| e.code)?;
+    let web = if let Some(id) = web_id {
+        match web::bind(&root, id, &mut host).await {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                eprintln!("HTTPS_DISABLED {}", e.0);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let profile = web.as_ref().and_then(|(_, w)| w.account.clone());
+    let host =
+        Arc::new(control::Control::open(host, &root, profile, web.is_some()).map_err(|e| e.0)?);
     let mut listener = ipc::Listener::bind(&root).map_err(|_| "MANAGEMENT_BIND_FAILED")?;
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     #[cfg(windows)]
@@ -147,12 +187,15 @@ async fn serve(root: PathBuf, resources: PathBuf, network_id: String, system: bo
         println!("MANAGEMENT_READY")
     }
     let stop = wait_stop(system);
-    let monitor = host.monitor();
-    tokio::pin!(stop, monitor);
+    let monitor = host.host.monitor();
+    let https = web::run(web, host.clone());
+    tokio::pin!(stop, monitor, https);
+    let mut web_failed = false;
     let result = loop {
         tokio::select! {
             r=&mut stop=>break r,
             _=&mut monitor=>break Err("MONITOR_FAILED"),
+            _=&mut https,if !web_failed=>{web_failed=true;host.web_failed();eprintln!("HTTPS_DISABLED ACCEPT_FAILED");},
             next=listener.accept()=>{
                 let Ok(peer)=next else {break Err("MANAGEMENT_IPC_FAILED")};
                 let Ok(permit)=permits.clone().try_acquire_owned() else {continue};

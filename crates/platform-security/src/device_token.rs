@@ -542,7 +542,7 @@ pub async fn agent_socket(
 }
 
 #[cfg(unix)]
-mod secure {
+pub(crate) mod secure {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     fn check(meta: &fs::Metadata, directory: bool) -> Result<(), String> {
@@ -727,6 +727,13 @@ pub(crate) mod secure {
             {
                 return Err(UNSAFE.into());
             }
+            check_owner_acl(handle)
+        }
+    }
+    pub(crate) fn check_owner_acl(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Result<(), String> {
+        unsafe {
             let sid = user_sid()?;
             let mut owner = null_mut();
             let mut acl = null_mut();

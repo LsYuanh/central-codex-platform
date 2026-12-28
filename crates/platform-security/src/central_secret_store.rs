@@ -29,6 +29,32 @@ pub fn owner_only_pipe(
 }
 const MAX_RECORDS: usize = 4096;
 
+/// The caller holds the private directory lease. SQLite reopens this file by
+/// name, so require the same no-links and owner-only permissions as our records.
+#[cfg(any(unix, windows))]
+pub fn prepare_private_database(path: &Path) -> Result<()> {
+    use crate::device_token::secure;
+    if path
+        .try_exists()
+        .map_err(|_| SecretStoreError::UnsafeStore)?
+    {
+        secure::open_read(path)
+    } else {
+        secure::create_file(path)
+    }
+    .map(|_| ())
+    .map_err(|_| SecretStoreError::UnsafeStore)
+}
+
+#[cfg(windows)]
+pub fn verify_pipe_owner(
+    peer: &tokio::net::windows::named_pipe::NamedPipeClient,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    crate::device_token::secure::check_owner_acl(peer.as_raw_handle())
+        .map_err(std::io::Error::other)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretStoreError {
     Unsupported,

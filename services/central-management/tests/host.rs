@@ -44,7 +44,10 @@ fn command(root: &Path, id: &str) -> Command {
     cmd
 }
 fn start(root: &Path, id: &str) -> Running {
-    let mut child = Running(command(root, id).spawn().unwrap());
+    launch(&mut command(root, id))
+}
+fn launch(cmd: &mut Command) -> Running {
+    let mut child = Running(cmd.spawn().unwrap());
     let out = child.0.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -58,6 +61,7 @@ fn start(root: &Path, id: &str) -> Running {
     );
     child
 }
+mod p2;
 fn request(root: &Path, body: Value, ok: bool) -> Value {
     let (exit, line) = invoke("request", root, body);
     assert_eq!(exit, ok, "{line}");

@@ -96,11 +96,30 @@ pub struct Host {
     root: PathBuf,
     resources: PathBuf,
     owner: String,
+    management_origin: Option<(String, u16)>,
     service: Arc<Service>,
     relay: Arc<relay::Manager>,
     _lease: (Vec<File>, File),
 }
 impl Host {
+    pub fn reserve_management_origin(&mut self, host: &str, port: u16) -> Result<()> {
+        self.verify_management_origin(host, port)?;
+        self.management_origin = Some((host.into(), port));
+        Ok(())
+    }
+    fn verify_management_origin(&self, host: &str, port: u16) -> Result<()> {
+        if let Some(config) = config::read(&self.root)?.config {
+            let url = url::Url::parse(&config.client_url).map_err(|_| failure("CONFIG_INVALID"))?;
+            if url
+                .host_str()
+                .is_some_and(|name| name.trim_end_matches('.') == host)
+                || url.port_or_known_default() == Some(port)
+            {
+                return Err(failure("MANAGEMENT_ORIGIN_CONFLICT"));
+            }
+        }
+        Ok(())
+    }
     pub fn open(root: PathBuf, resources: PathBuf, network_id: String) -> Result<Self> {
         if !root.is_absolute() || !resources.is_absolute() {
             return Err(failure("MANAGEMENT_PATH_INVALID"));
@@ -113,6 +132,7 @@ impl Host {
             root,
             resources,
             owner: service_process::random_control_id().map_err(failure)?,
+            management_origin: None,
             service: Arc::new(Service::headless()),
             relay: Arc::new(relay::Manager::new()),
             _lease: lease,
@@ -153,6 +173,9 @@ impl Host {
     }
     fn preflight(&self, account: &str) -> Result<u64> {
         let ctx = self.service.context(&self.root)?;
+        if let Some((host, port)) = &self.management_origin {
+            self.verify_management_origin(host, *port)?;
+        }
         if ctx.config_revision == 0 {
             return Err(failure("CONFIG_INVALID"));
         }
@@ -217,6 +240,15 @@ impl Host {
             "cleanupVerified":snapshot.cleanup_verified,"failureCode":snapshot.failure_code,
             "generation":snapshot.generation,"manualStart":true}),
         )
+    }
+    pub fn capabilities(&self) -> Value {
+        let s = self.service.snapshot();
+        let live = s.state == State::Running;
+        json!({"managementGeneration":self.owner,"serviceInstance":s.instance_id,
+            "gateway":{"online":live,"runtimeUpdates":live && s.runtime_updates_supported,
+            "connectionUpdates":live && s.connection_updates_supported,
+            "accountUpdates":live && s.account_updates_supported,
+            "platformAdministration":false}})
     }
     pub fn shutdown(&self) -> bool {
         self.service.shutdown()
