@@ -42,6 +42,9 @@ enum Local {
         access: Option<peer_transport::relay::Access>,
     },
     PeopleStatus {},
+    PeopleInventory {
+        expected_instance_id: String,
+    },
     PeopleLogin {
         expected_instance_id: String,
         username: String,
@@ -265,6 +268,13 @@ impl Host {
             RelayStatus {} => value(self.relay.status()?),
             RelaySave { access } => value(self.relay.save(service, root, access)?),
             PeopleStatus {} => value(people.status(service, root)?),
+            PeopleInventory {
+                expected_instance_id,
+            } => value(crate::people::People::inventory(
+                service,
+                root,
+                &expected_instance_id,
+            )?),
             PeopleLogin {
                 expected_instance_id,
                 username,

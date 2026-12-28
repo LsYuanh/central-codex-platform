@@ -201,6 +201,11 @@ struct Users {
     users: Vec<PublicUser>,
 }
 #[derive(Deserialize)]
+struct ReadOnlyInventory {
+    users: Vec<PublicUser>,
+    devices: Vec<PublicDevice>,
+}
+#[derive(Deserialize)]
 struct Devices {
     devices: Vec<PublicDevice>,
 }
@@ -649,6 +654,49 @@ impl People {
         result?;
         Ok(public_status(&session, service.snapshot()))
     }
+    fn validated_inventory(
+        expected: &str,
+        users: Vec<PublicUser>,
+        devices: Vec<PublicDevice>,
+    ) -> Result<Inventory> {
+        if users.len() > 10000
+            || devices.len() > 10000
+            || users.iter().any(|u| !valid_user(u))
+            || devices
+                .iter()
+                .any(|d| !identifier(&d.id) || !identifier(&d.user_id) || !bounded(&d.name, 128))
+        {
+            return Err(failure("PEOPLE_PROTOCOL_INVALID"));
+        }
+        Ok(Inventory {
+            instance_id: expected.into(),
+            users,
+            devices,
+        })
+    }
+
+    // The local desktop can view the current instance without creating an admin session.
+    #[allow(dead_code)] // Used by the independent management host.
+    pub(crate) fn inventory(service: &Service, root: &Path, expected: &str) -> Result<Inventory> {
+        if checked(service, expected)?.authority.is_none() {
+            return Err(failure("INVENTORY_UNAVAILABLE"));
+        }
+        let transport = Transport::new(service.management_target(root, expected)?)?;
+        let data: ReadOnlyInventory = transport
+            .post(
+                service,
+                "/auth/admin/inventory",
+                &serde_json::json!({}),
+                None,
+                false,
+            )
+            .map_err(|e| match e.code {
+                "NOT_FOUND" | "ADMIN_AUTH_REQUIRED" => failure("INVENTORY_UNAVAILABLE"),
+                _ => e,
+            })?;
+        Self::validated_inventory(expected, data.users, data.devices)
+    }
+
     pub fn list(&self, service: &Service, app_data: &Path, expected: &str) -> Result<Inventory> {
         let mut session = self.lock(service)?;
         let result = (|| {
@@ -668,20 +716,7 @@ impl People {
                 Some(access),
                 false,
             )?;
-            if users.users.len() > 10000
-                || devices.devices.len() > 10000
-                || users.users.iter().any(|u| !valid_user(u))
-                || devices.devices.iter().any(|d| {
-                    !identifier(&d.id) || !identifier(&d.user_id) || !bounded(&d.name, 128)
-                })
-            {
-                return Err(failure("PEOPLE_PROTOCOL_INVALID"));
-            }
-            Ok(Inventory {
-                instance_id: expected.into(),
-                users: users.users,
-                devices: devices.devices,
-            })
+            Self::validated_inventory(expected, users.users, devices.devices)
         })();
         if result.as_ref().is_err_and(|e| {
             matches!(

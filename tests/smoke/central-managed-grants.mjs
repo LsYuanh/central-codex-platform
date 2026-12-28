@@ -17,7 +17,7 @@ async function call(path, input = {}, controller = true, header = bearer(admin.i
   let response;
   const request = Object.assign(Readable.from([JSON.stringify(input)]), {
     url: "/auth/" + path,
-    headers: { authorization: header, "content-type": "application/json" },
+    headers: { ...(header === null ? {} : {authorization: header}), "content-type": "application/json" },
     method: "POST",
     socket: { remoteAddress: "127.0.0.1" },
   });
@@ -47,6 +47,17 @@ try {
   const pair = await call("admin/pair-code", { requestId: "pair", userId: member.id });
   const device = await call("device/pair", { code: pair.data.code, name: "test" }, false, "");
   assert.ok(device.data.deviceToken);
+  const read = (controller, header, body = {}) => call("admin/inventory", body, controller, header);
+  assert.equal((await read(false, null)).ok, false);
+  assert.equal((await read(true, bearer(admin.id))).ok, false);
+  assert.equal((await read(false, "Bearer " + device.data.deviceToken)).ok, false);
+  assert.equal((await read(true, null, { userId: admin.id })).ok, false);
+  const listing = (await read(true, null)).data;
+  assert.equal(listing.users.length, 4);
+  assert.equal(listing.devices[0].id, device.data.deviceId);
+  assert.deepEqual(Object.keys(listing.devices[0]).sort(), ["authMode","createdAt","id","lastSeenAt","name","online","revoked","userId"]);
+  assert.deepEqual(Object.keys(listing.users[0]).sort(), ["disabled","id","loginMode","role","username"]);
+  assert.equal((await call("admin/pair-code", {requestId:"no-admin",userId:member.id}, true, null)).ok, false);
   const revoke = { deviceId: device.data.deviceId, requestId: "revoke" };
   assert.equal((await call("device/revoke", revoke, false)).ok, false);
   assert.equal((await call("device/revoke", revoke)).data.revoked, true);

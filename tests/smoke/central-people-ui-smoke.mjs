@@ -20,6 +20,8 @@ const inventory={instanceId:instance,users:[admin,user],devices:[device]};
 dto.responses.push(status,inventory);
 assert.equal((await dto.peopleStatus()).admin.id,admin.id);
 assert.equal((await dto.peopleList(instance)).devices[0].id,device.id);
+await assert.rejects(dto.peopleInventory(instance),{code:'MAPPING_REQUIRED'});
+assert.equal(dto.peopleInventoryFresh({...status,authenticated:false,admin:null,expiresAt:null},inventory,now,now),false);
 await assert.rejects(dto.peopleLogin(instance,'never','sent'),{code:'MAPPING_REQUIRED'});
 assert.deepEqual(dto.sent,[['/people/status',{}],['/people/list',{expectedInstanceId:instance}]]);
 let count=0;

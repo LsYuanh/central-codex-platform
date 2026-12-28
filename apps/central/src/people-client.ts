@@ -67,6 +67,7 @@ export const peopleLogin = async (expectedInstanceId: string, username: string, 
 export const peopleLogout = async (expectedInstanceId: string) => readPeopleStatus(await nativeCall<unknown>('central_people_logout', 40000, { expectedInstanceId }));
 // authorize refresh + users + devices are serialized native HTTP calls (15s
 // each), so a read-only inventory may need more time than a single mutation.
+export const peopleInventory = async (expectedInstanceId: string) => readPeopleInventory(await nativeCall<unknown>('central_people_inventory', 20000, { expectedInstanceId }), expectedInstanceId);
 export const peopleList = async (expectedInstanceId: string) => readPeopleInventory(await nativeCall<unknown>('central_people_list', 50000, { expectedInstanceId }), expectedInstanceId);
 export async function peopleMutation(command: Mutation, expectedInstanceId: string, requestId: string, target: { username?: string; userId?: string; deviceId?: string }): Promise<MutationResult> {
   return readMutationResult(await nativeCall<unknown>(`central_people_${command}`, 40000, { expectedInstanceId, requestId, ...target }), expectedInstanceId, requestId);
@@ -77,6 +78,7 @@ export function peopleCode(cause: unknown): string {
 export function peopleOutcomeUnknown(cause: unknown) { return ['OUTCOME_UNKNOWN', 'OPERATION_TIMEOUT', 'PEOPLE_PROTOCOL_INVALID', 'PEOPLE_REQUEST_FAILED', 'REQUEST_ID_CONFLICT', 'REQUEST_EXPIRED'].includes(peopleCode(cause)); }
 export function peopleMessage(cause: unknown): string {
   const messages: Record<string, string> = {
+    INVENTORY_UNAVAILABLE: '当前网关不支持本机直接查看。请更新受管网关或验证管理员身份。',
     MAPPING_REQUIRED:'请在中央机的管理授权中为此浏览器关联平台管理员。',
     MAPPING_UNAVAILABLE:'运行包或配置已变化。请核对平台权限与当前业务版本。',
     MAPPING_DISABLED:'平台管理员已失效，需重新授权。',

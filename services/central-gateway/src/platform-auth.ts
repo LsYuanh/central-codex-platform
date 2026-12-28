@@ -286,7 +286,7 @@ export class PlatformAuth {
   public async http(request:IncomingMessage,response:ServerResponse,controller?:boolean):Promise<void>{
     response.setHeader("Cache-Control","no-store");response.setHeader("X-Content-Type-Options","nosniff");
     const route=new URL(request.url??"/","https://gateway.invalid").pathname;
-    const known=["login","admin/login","refresh","device/challenge","device/prove","device/renew","device/pair","device/status","device/disconnect","me","logout","pair-code","pair","devices","device/revoke","admin/users","admin/user/create","admin/user/create-pairing","admin/user/disable","admin/pair-code","admin/devices"];
+    const known=["login","admin/login","refresh","device/challenge","device/prove","device/renew","device/pair","device/status","device/disconnect","me","logout","pair-code","pair","devices","device/revoke","admin/inventory","admin/users","admin/user/create","admin/user/create-pairing","admin/user/disable","admin/pair-code","admin/devices"];
     const action=known.includes(route.slice(6))?`auth.${route.slice(6).replaceAll("/",".")}`:"auth.unknown";
     let auditUser:string|undefined;
     try{
@@ -299,7 +299,16 @@ export class PlatformAuth {
       let bytes=0,body="";for await(const chunk of request){bytes+=chunk.length;if(bytes>16*1024)throw Error("INVALID_INPUT");body+=chunk.toString();}
       const input:unknown=JSON.parse(body);if(!obj(input))throw Error("INVALID_INPUT");let result:unknown;
       const only=(keys:string[])=>{if(Object.keys(input).some(k=>!keys.includes(k))||new URL(request.url??"/","https://gateway.invalid").search)throw Error("INVALID_INPUT");};
-      if(route==="/auth/login"||route==="/auth/admin/login"){only(["username","password"]);result=await this.login(text(input.username,64),text(input.password,256),request.socket.remoteAddress??"unknown",route==="/auth/admin/login");}
+      // Only the current native controller can read this projection. It cannot mint a session.
+      if(route==="/auth/admin/inventory"){
+        if(controller!==true || request.headers.authorization!==undefined)throw Error("NOT_FOUND");
+        only([]);
+        result={users:this.serviceUsers(), devices:this.state.devices.map(d=>({
+          id:d.id,userId:d.userId,name:d.name,revoked:d.revoked,createdAt:d.createdAt,
+          authMode:d.authMode??"legacy-mtls-v1",...this.devicePresence(d)
+        }))};
+      }
+      else if(route==="/auth/login"||route==="/auth/admin/login"){only(["username","password"]);result=await this.login(text(input.username,64),text(input.password,256),request.socket.remoteAddress??"unknown",route==="/auth/admin/login");}
       else if(route==="/auth/refresh"){only(["refreshToken"]);result=this.refresh(text(input.refreshToken));}
       else if(route==="/auth/device/pair"){only(["code","name"]);if(request.headers.authorization)throw Error("INVALID_INPUT");result=this.pairDeviceToken(text(input.code),text(input.name,128));}
       else if(route==="/auth/device/challenge"){this.requireLegacy();only(["sessionId","deviceId"]);result=this.challenge(text(input.sessionId),text(input.deviceId));}
