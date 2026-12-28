@@ -92,7 +92,9 @@ export function Devices({ data, reload }: { data: Dashboard; reload: () => void 
             </button>
           </div>
         ))}
-        {!data.devices.length && <div className="empty">暂无设备。请在目标浏览器打开独立管理域名并申请授权。</div>}
+        {!data.devices.length && (
+          <div className="empty">暂无设备。请在目标浏览器打开独立管理域名并申请授权。</div>
+        )}
       </section>
       <section className="panel pad">
         <h2>应急恢复</h2>
@@ -101,7 +103,10 @@ export function Devices({ data, reload }: { data: Dashboard; reload: () => void 
         </p>
       </section>
       {target && (
-        <Modal title={target.state === "pending" ? "核对授权申请" : "管理设备授权"} close={() => set(undefined)}>
+        <Modal
+          title={target.state === "pending" ? "核对授权申请" : "管理设备授权"}
+          close={() => set(undefined)}
+        >
           <p>浏览器 ID · {target.deviceId}</p>
           {target.state === "pending" ? (
             <>
@@ -120,7 +125,11 @@ export function Devices({ data, reload }: { data: Dashboard; reload: () => void 
                 <button className="btn" disabled={busy} onClick={() => act("reject")}>
                   拒绝申请
                 </button>
-                <button className="btn primary" disabled={busy || !phrase.trim()} onClick={() => act("approve")}>
+                <button
+                  className="btn primary"
+                  disabled={busy || !phrase.trim()}
+                  onClick={() => act("approve")}
+                >
                   批准授权
                 </button>
               </div>
@@ -261,11 +270,15 @@ export function Lifecycle({
           <p>
             只允许空闲停服，网关将再次核对任务。停止后客户端断开，管理服务保持在线。需人工重新启动，耗时取决于进程清理。
           </p>
-          {(!c.management.stop || r.stale) && <p className="error">当前运行包不支持安全停止或缺少有效统计。</p>}
+          {(!c.management.stop || r.stale) && (
+            <p className="error">当前运行包不支持安全停止或缺少有效统计。</p>
+          )}
         </>
       ) : (
         <>
-          <p>按已保存配置启动网关，配对设备可以重新连接。此操作不会重放历史任务。需要撤回时可在空闲后停止服务。</p>
+          <p>
+            按已保存配置启动网关，配对设备可以重新连接。此操作不会重放历史任务。需要撤回时可在空闲后停止服务。
+          </p>
           {init ? (
             <>
               <p>首次启动需另设业务平台管理员，管理端登录口令不会复用。</p>
@@ -337,7 +350,9 @@ export function Receipt({ id, done, reload }: { id: string; done: () => void; re
     queryFn: () => client.read("/operations/by-request/" + id) as Promise<Operation>,
     retry: false,
     refetchInterval: (q) =>
-      Date.now() - since < 125000 && ["waiting", "running"].includes(q.state.data?.state || "") ? 1500 : false,
+      Date.now() - since < 125000 && ["waiting", "running"].includes(q.state.data?.state || "")
+        ? 1500
+        : false,
   });
   const state = q.data?.state;
   useEffect(() => {
@@ -453,7 +468,14 @@ export function Activate({
     [busy, work] = useState(false);
   const target = frozen?.caps.candidate;
   const ready =
-    data.snap.business === "running" && data.caps.management.stop && !readings.stale && !readings.expired;
+    data.snap.business === "running" &&
+    data.caps.management.stop &&
+    !readings.stale &&
+    !readings.expired &&
+    data.caps.backups?.configured &&
+    data.snap.operations?.idle &&
+    data.snap.operations.maintenance &&
+    readings.metrics?.workload?.storageHealthy === true;
   async function apply() {
     if (!frozen || !target || busy) return;
     const requestId = crypto.randomUUID();
@@ -478,7 +500,9 @@ export function Activate({
   return (
     <section className="panel pad">
       <h2>已校验候选版本 · {data.caps.candidate?.version}</h2>
-      <p className="mt">需在业务运行、统计有效且网关支持安全停止时切换。</p>
+      <p className="mt">
+        请先配置快照目标，再到服务管理暂停准入，等待网关确认空闲。切换前将创建并回读加密快照。
+      </p>
       <button className="btn mt" disabled={!ready} onClick={() => show(data)}>
         核对切换影响
       </button>
@@ -492,7 +516,8 @@ export function Activate({
           <p>实例 · {frozen.snap.instanceId}</p>
           <p>
             在线设备 {readings.metrics?.onlineDevices ?? "未知"} · 活跃任务{" "}
-            {readings.metrics?.activeTurns ?? "未知"}。仅在网关确认空闲后断开连接，重启耗时取决于备份和启动验证。
+            {readings.metrics?.activeTurns ?? "未知"}
+            。仅在网关确认空闲后断开连接，重启耗时取决于备份和启动验证。
           </p>
           <p>开放新连接前验证失败会尝试回退。开放后不会自动覆盖新数据。</p>
           {error && (

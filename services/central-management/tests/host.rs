@@ -62,6 +62,8 @@ fn launch(cmd: &mut Command) -> Running {
     child
 }
 mod p2;
+mod p5;
+mod p6;
 fn request(root: &Path, body: Value, ok: bool) -> Value {
     let (exit, line) = invoke("request", root, body);
     assert_eq!(exit, ok, "{line}");

@@ -11,6 +11,34 @@ fn sample(t: i64) -> Value {
         "onlineDevices":2,"activeTurns":1,"workload":{"oldestWaitMs":60000,"storageHealthy":true,"unconfirmedTurns":0}}})
 }
 #[test]
+fn missed_window_and_failed_backup_are_independent() {
+    let mut m = log();
+    m.collect(
+        &sample(100),
+        &json!({"backupOverdue":true,"backupFailed":true}),
+        100,
+    )
+    .unwrap();
+    assert_eq!(m.alerts().unwrap().as_array().unwrap().len(), 2);
+    for i in [102, 104, 106] {
+        m.collect(
+            &sample(i),
+            &json!({"backupOverdue":true,"backupFailed":false}),
+            i,
+        )
+        .unwrap();
+    }
+    let list = m.alerts().unwrap();
+    let active: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["resolved"].is_null())
+        .collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["code"], "BACKUP_OVERDUE");
+}
+#[test]
 fn alerts_require_evidence_deduplicate_and_survive_ack() {
     let mut m = log();
     let mut s = sample(100);

@@ -95,7 +95,40 @@ impl Host {
         };
         json!({"id":format!("{}-{}",descriptor.sequence,descriptor.archive_sha256),"version":descriptor.version})
     }
-    pub fn activate(&self, instance: &str, target: &str) -> Result<Value> {
+    pub fn versions(&self) -> Value {
+        let config = self.backup_config().ok();
+        let Ok(selected) = crate::runtime_updates::selection(&self.root) else {
+            return json!({"pending":true,"error":"RECONCILE_REQUIRED"});
+        };
+        let active = selected
+            .as_ref()
+            .filter(|s| {
+                !s.pending && Some(&s.baseline_id) == config.as_ref().map(|c| &c.runtime_package_id)
+            })
+            .and_then(|s| crate::runtime_updates::authenticate(&s.active).ok());
+        json!({"baseline":config.map(|c|c.runtime_package_id),"selected":active.as_ref().map(|a|&a.package["id"]),
+            "sequence":active.map(|a|a.sequence),"appServer":self.service.updates.status().current_version,
+            "pending":selected.is_some_and(|s|s.pending)})
+    }
+    pub fn backup_config(&self) -> Result<crate::config::CentralConfig> {
+        crate::config::read(&self.root)?
+            .config
+            .ok_or_else(|| failure("CONFIG_INVALID"))
+    }
+    pub fn stopped_guard(&self) -> Result<crate::service::Mutation<'_>> {
+        let guard = self.service.mutation()?;
+        let s = self.service.snapshot();
+        if s.state != State::Stopped || !s.cleanup_verified || s.forced_stop {
+            return Err(failure("SERVICE_CLEANUP_UNVERIFIED"));
+        }
+        Ok(guard)
+    }
+    pub fn activate(
+        &self,
+        instance: &str,
+        target: &str,
+        checkpoint: impl FnOnce(&crate::config::CentralConfig) -> Result<()>,
+    ) -> Result<Value> {
         let _guard = self
             .update_gate
             .try_lock()
@@ -110,7 +143,7 @@ impl Host {
         // The existing updater checks the signed package again and closes
         // admission only after an atomic idle check. A busy result isn't success.
         self.service
-            .apply_pending_update(&self.root, &self.resources)?;
+            .apply_pending_update(&self.root, &self.resources, checkpoint)?;
         if self.service.updates.status().state != "updated" {
             return Err(failure("SERVICE_UPDATE_BUSY"));
         }

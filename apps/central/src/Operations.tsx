@@ -32,6 +32,8 @@ const rules: Record<string, [string, string, Page]> = {
   MODEL_AUTH: ["专用账号授权异常", "核对中央专用登录与续期状态，必要时重新授权。", "box"],
   CERTIFICATE_INVALID: ["业务证书校验异常", "检查证书时效、主机名、私钥和信任链。", "globe"],
   CERTIFICATE_EXPIRING: ["业务证书即将到期", "在到期前安排更换并验证客户端信任链。", "globe"],
+  BACKUP_FAILED: ["备份或恢复操作未完成", "核对原操作回执、数据锁、密钥和空间，检查业务是否已停止。", "db"],
+  BACKUP_OVERDUE: ["日备窗口已过", "请在空闲时补做快照，再检查下一次计划。", "db"],
   DISK_LOW: ["管理资料卷可用空间不足", "核对剩余空间，低于 1 GiB 时暂停指标写入。", "chart"],
   CPU_HIGH: ["中央 CPU 持续偏高", "检查最近五分钟并发与排队趋势。", "chart"],
   MEMORY_HIGH: ["中央内存持续偏高", "检查主机内存、Worker 总数和近期负载。", "chart"],

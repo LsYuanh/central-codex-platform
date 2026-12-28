@@ -266,7 +266,15 @@ impl Control {
             at,
             rand::random::<u8>() as i64 % 3,
         )?;
-        let recovery = status(&tx, at)?;
+        let mut recovery = status(&tx, at)?;
+        let (overdue, failed) = tx
+            .query_row("SELECT overdue,failed FROM backup_plan", [], |r| {
+                Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+            })
+            .optional()?
+            .unwrap_or_default();
+        recovery["backupOverdue"] = json!(overdue);
+        recovery["backupFailed"] = json!(failed);
         log.degraded = log.collect(&s, &recovery, at).is_err();
         log.publish(&s, &recovery, at);
         if task.is_some() && log.degraded {
@@ -275,6 +283,9 @@ impl Control {
         tx.commit()?;
         drop(log);
         drop(db);
+        if task.is_none() && i % 5 == 0 {
+            self.daily(at)?;
+        }
         if let Some((op, data)) = task {
             let owner = self.clone();
             tokio::task::spawn_blocking(move || {

@@ -53,6 +53,8 @@ pub(crate) struct Selection {
     pub previous: Option<Envelope>,
     pub pending: bool,
     pub backup_id: String,
+    #[serde(default)]
+    pub backup_digest: Option<String>,
     pub data_directory: PathBuf,
 }
 #[derive(Clone, Serialize)]
@@ -349,6 +351,52 @@ fn sync_directory(path: &Path) -> Result<()> {
 pub(crate) fn data_identity(data: &Path) -> Result<PathBuf> {
     config::resource_root(data, false).map_err(|_| "UPDATE_BACKUP_UNSAFE")
 }
+// Bind entry boundaries, names, types and lengths to the rollback journal.
+pub(crate) fn tree_digest(dir: &Path) -> Result<String> {
+    fn visit(dir: &Path, hash: &mut Sha256, depth: usize) -> Result<()> {
+        if depth > 64 {
+            return Err("UPDATE_BACKUP_UNSAFE");
+        }
+        let mut files = fs::read_dir(dir)
+            .map_err(|_| "UPDATE_BACKUP_FAILED")?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|_| "UPDATE_BACKUP_FAILED")?;
+        files.sort_by_key(|f| f.file_name());
+        hash.update((files.len() as u64).to_le_bytes());
+        for f in files {
+            let name = f
+                .file_name()
+                .into_string()
+                .map_err(|_| "UPDATE_BACKUP_UNSAFE")?;
+            let meta = fs::symlink_metadata(f.path()).map_err(|_| "UPDATE_BACKUP_FAILED")?;
+            if meta.is_symlink() || (!meta.is_dir() && !meta.is_file()) {
+                return Err("UPDATE_BACKUP_UNSAFE");
+            }
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update([meta.is_dir() as u8]);
+            if meta.is_dir() {
+                visit(&f.path(), hash, depth + 1)?
+            } else {
+                hash.update(meta.len().to_le_bytes());
+                let mut file = fs::File::open(f.path()).map_err(|_| "UPDATE_BACKUP_FAILED")?;
+                let mut buf = [0; 65536];
+                loop {
+                    let n = file.read(&mut buf).map_err(|_| "UPDATE_BACKUP_FAILED")?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut hash = Sha256::new();
+    visit(dir, &mut hash, 0)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn validate_data_identity(selected: &Selection, data: &Path) -> Result<()> {
     if data_identity(data)? != selected.data_directory {
         return Err("UPDATE_DATA_DIRECTORY_CHANGED");
@@ -386,7 +434,7 @@ pub(crate) fn selection(app_data: &Path) -> Result<Option<Selection>> {
 fn copy_tree(source: &Path, destination: &Path, total: &mut u64) -> Result<()> {
     copy_tree_inner(source, destination, total, None)
 }
-fn worker_launch_cache(relative: &Path) -> bool {
+pub fn worker_launch_cache(relative: &Path) -> bool {
     let Some(parts): Option<Vec<_>> = relative.iter().map(|p| p.to_str()).collect() else {
         return false;
     };
@@ -497,7 +545,10 @@ pub(crate) fn recover(app_data: &Path, data: &Path) -> Result<()> {
     if root.starts_with(data) || data.starts_with(&root) {
         return Err("UPDATE_BACKUP_UNSAFE");
     }
-    restore_data(&root, data, &selected.backup_id)?;
+    // Crash recovery must quarantine the candidate before changing any data.
+    let failed = authenticate(&selected.active)?;
+    save_json(&root, "failed-sequence.json", &failed.sequence)?;
+    rollback_pending(&root, data, &selected)?;
     if let Some(previous) = selected.previous {
         save_json(
             &root,
@@ -515,7 +566,17 @@ pub(crate) fn recover(app_data: &Path, data: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn restore_data(root: &Path, data: &Path, backup_id: &str) -> Result<()> {
+fn rollback_pending(root: &Path, data: &Path, selected: &Selection) -> Result<()> {
+    // The admission decision is terminal even when the reply was lost.
+    if !selected.pending {
+        return Err("UPDATE_NEW_WRITES_POSSIBLE");
+    }
+    validate_data_identity(selected, data)?;
+    let backup_id = &selected.backup_id;
+    let digest = selected
+        .backup_digest
+        .as_deref()
+        .ok_or("UPDATE_ROLLBACK_UNVERIFIED")?;
     let backup = root.join(backup_id);
     if !backup.is_dir() {
         return Err("UPDATE_ROLLBACK_MISSING");
@@ -526,6 +587,9 @@ fn restore_data(root: &Path, data: &Path, backup_id: &str) -> Result<()> {
         .map_err(|_| "UPDATE_DATA_BUSY")?;
     let restored = parent.join(format!(".runtime-restore-{}", now()));
     copy_tree(&backup, &restored, &mut 0)?;
+    if tree_digest(&restored)? != digest {
+        return Err("UPDATE_ROLLBACK_UNVERIFIED");
+    }
     // Keep the failed attempt's data for diagnosis; never merge incompatible histories.
     let failed = parent.join(format!(".runtime-failed-{}", now()));
     fs::create_dir(&failed).map_err(|_| "UPDATE_ROLLBACK_FAILED")?;
@@ -622,46 +686,17 @@ fn unpack(bytes: &[u8], destination: &Path) -> Result<()> {
     Ok(())
 }
 pub(crate) fn prune(app_data: &Path, selected: &Selection) -> Result<()> {
-    let root = root(app_data)?;
-    let current = authenticate(&selected.active)?;
-    let previous = selected.previous.as_ref().map(authenticate).transpose()?;
-    let keep = [
-        current.package["id"].as_str(),
-        previous.as_ref().and_then(|d| d.package["id"].as_str()),
-    ];
-    for folder in [root.clone(), root.join("central-service")] {
-        if !folder.exists() {
-            continue;
-        }
-        config::resource_root(&folder, false).map_err(|_| "UPDATE_STORAGE_UNSAFE")?;
-        for entry in fs::read_dir(&folder).map_err(|_| "UPDATE_STORAGE_FAILED")? {
-            let entry = entry.map_err(|_| "UPDATE_STORAGE_FAILED")?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let remove = if folder == root {
-                name.starts_with("backup-") && name != selected.backup_id
-            } else {
-                !keep.contains(&Some(name.as_str()))
-            };
-            if remove
-                && entry
-                    .file_type()
-                    .map_err(|_| "UPDATE_STORAGE_FAILED")?
-                    .is_dir()
-            {
-                // Only immediate children of the fixed native update directory are eligible.
-                if !entry.path().starts_with(&root) {
-                    return Err("UPDATE_STORAGE_UNSAFE");
-                }
-                fs::remove_dir_all(entry.path()).map_err(|_| "UPDATE_CLEANUP_FAILED")?;
-            }
-        }
-    }
+    // Never prune the only usable rollback set by name or by count.
+    // A verified archive and a compatible signed package are separate evidence.
+    root(app_data)?;
+    authenticate(&selected.active)?;
+    selected.previous.as_ref().map(authenticate).transpose()?;
     Ok(())
 }
 
 // A signed rebuild may keep the upstream version while changing gateway/Harness
 // behavior. Its monotonic sequence, rather than only SemVer, identifies it.
-fn newer_release(
+pub(crate) fn newer_release(
     d: &Descriptor,
     current: &str,
     sequence: Option<u64>,
@@ -833,6 +868,7 @@ mod tests {
             previous: None,
             pending: true,
             backup_id: "backup-qa".into(),
+            backup_digest: None,
             data_directory: data_identity(&original).unwrap(),
         };
         assert!(validate_data_identity(&selected, &original).is_ok());
@@ -946,15 +982,49 @@ mod tests {
         drop(platform_security::central_secret_store::lock_runtime_root(&data).unwrap());
         fs::write(data.join("history.json"), b"old history").unwrap();
         let backup_id = backup(&app, &data).unwrap();
+        let root = root(&app).unwrap();
+        let mut selected = Selection {
+            active: Envelope {
+                payload: String::new(),
+                signature: String::new(),
+            },
+            baseline_id: "test".into(),
+            data_directory: data_identity(&data).unwrap(),
+            previous: None,
+            pending: true,
+            backup_digest: Some(tree_digest(&root.join(&backup_id)).unwrap()),
+            backup_id,
+        };
         fs::write(data.join("history.json"), b"failed migration").unwrap();
         fs::write(data.join("new-schema.json"), b"new schema").unwrap();
-        restore_data(&root(&app).unwrap(), &data, &backup_id).unwrap();
+        rollback_pending(&root, &data, &selected).unwrap();
         assert_eq!(fs::read(data.join("history.json")).unwrap(), b"old history");
         assert!(!data.join("new-schema.json").exists());
         std::thread::sleep(Duration::from_millis(2));
         fs::write(data.join("history.json"), b"interrupted retry").unwrap();
-        restore_data(&root(&app).unwrap(), &data, &backup_id).unwrap();
+        rollback_pending(&root, &data, &selected).unwrap();
         assert_eq!(fs::read(data.join("history.json")).unwrap(), b"old history");
+        fs::write(data.join("history.json"), b"new conversation").unwrap();
+        selected.pending = false;
+        assert_eq!(
+            rollback_pending(&root, &data, &selected),
+            Err("UPDATE_NEW_WRITES_POSSIBLE")
+        );
+        selected.pending = true;
+        fs::write(
+            root.join(&selected.backup_id).join("history.json"),
+            b"corrupted",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(
+            rollback_pending(&root, &data, &selected),
+            Err("UPDATE_ROLLBACK_UNVERIFIED")
+        );
+        assert_eq!(
+            fs::read(data.join("history.json")).unwrap(),
+            b"new conversation"
+        );
         assert!(temp.path().read_dir().unwrap().any(|entry| {
             entry
                 .unwrap()

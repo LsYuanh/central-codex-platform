@@ -15,7 +15,7 @@ use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 // Ask the OS about the directory directly. Extended Windows paths and
 // mounted subdirectories can't reliably be matched to a list of drive letters.
 #[cfg(windows)]
-fn free_bytes(root: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(root: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
@@ -32,7 +32,7 @@ fn free_bytes(root: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 #[cfg(unix)]
-fn free_bytes(root: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(root: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
     let mut out = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -296,6 +296,8 @@ impl Monitor {
                 .then_some(true)
                 .or_else(|| (stopped || valid).then_some(false)),
         );
+        rule("BACKUP_OVERDUE", 2, recovery["backupOverdue"].as_bool());
+        rule("BACKUP_FAILED", 3, recovery["backupFailed"].as_bool());
         rule("RECOVERY_LOCKED", 3, recovery["locked"].as_bool());
         rule(
             "METRICS_STALE",

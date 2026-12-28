@@ -101,7 +101,36 @@ type Snapshot = {
   sampledAtMs: number;
   metrics: ServiceMetrics | null;
 };
+export type Archive = {
+  id: string;
+  kind: string;
+  created: number;
+  revision: number;
+  files: number;
+  bytes: number;
+  drilled: number | null;
+  invalid: boolean;
+};
 type Capabilities = {
+  versions?: {
+    client?: string | null;
+    host: string;
+    baseline: string | null;
+    selected: string | null;
+    sequence: number | null;
+    pending: boolean;
+    appServer: string;
+  };
+  backups?: {
+    active?: string | null;
+    stayStopped?: boolean;
+    freeBytes?: number | null;
+    configured: boolean;
+    due?: number | null;
+    failed?: boolean;
+    overdue?: boolean;
+    items: Archive[];
+  };
   version: number;
   managementGeneration: string;
   serviceInstance: string | null;
@@ -178,6 +207,16 @@ const errors: Record<string, string> = {
   CONFIG_INVALID: "请在本机完成数据目录、证书和运行包配置。",
   ADMIN_AUTH_REQUIRED: "请在本机首次启动时建立平台管理员。",
   OPERATION_UNKNOWN: "尚未找到原请求。请核对服务状态和审计，避免重复提交。",
+  BACKUP_NOT_CONFIGURED: "请由中央机管理员预置独立的私有备份目录。",
+  BACKUP_STOP_FIRST: "请先安全停止业务，核对进程清理结果后再试。",
+  BACKUP_NOT_IDLE: "准入、空闲或存储状态不符合要求，请核对服务管理。",
+  BACKUP_DATA_BUSY: "业务目录仍由其他进程持有。请核对实例，禁止强制解除锁。",
+  BACKUP_UNSAFE: "请核对备份卷、私有权限、目录重叠与链接。",
+  BACKUP_REVIEW_REQUIRED: "请核对配置、配对库、历史与索引，保留原件并重新演练。",
+  BACKUP_KEY_UNAVAILABLE: "当前系统身份无法读取备份密钥，请核对原身份和密钥库。",
+  BACKUP_SPACE: "空间不足或无法读取容量，需另留至少 1 GiB。",
+  BACKUP_IO: "备份读写失败。核对磁盘和业务状态后再操作。",
+  BACKUP_CORRUPT: "快照读取或完整性校验失败，请保留原件并核对其他副本。",
   DISK_RESERVE_REQUIRED: "请确认管理资料卷至少有 5 GiB 可用空间，等待有效采样后再切换。",
   SERVICE_PROCESS_CRASH: "运行中的网关异常退出，请查看恢复记录。",
   RECOVERY_LOCKED: "自动恢复已锁定，请先在服务管理核对故障并手动解除。",

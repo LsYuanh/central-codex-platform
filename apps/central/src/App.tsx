@@ -12,6 +12,7 @@ import { logout } from "./management.js";
 import { Setup } from "./Setup";
 import { Diagnostics } from "./Diagnostics";
 import { ModelAccounts } from "./ModelAccounts";
+import { Backups, Versions } from "./Backups";
 import { RuntimeUpdates } from "./RuntimeUpdates";
 import { RuntimeWorkload } from "./RuntimeWorkload";
 import { RelaySettings } from "./RelaySettings";
@@ -32,7 +33,7 @@ const headings: Record<Page, string> = {
   globe: "分开配置业务连接和管理访问",
   log: "核对操作记录与处理结果",
   up: "检查运行组件及兼容性",
-  db: "评估维护前的备份条件",
+  db: "管理停写快照、隔离演练和本机恢复预检",
   shield: "批准、检查或撤销浏览器访问权限",
   settings: "调整外观、首页和本机诊断偏好",
 };
@@ -628,28 +629,10 @@ function Workspace({
                       : "请在本机检查更新。",
                   )
                 )}
-                {hint(
-                  "管理服务与业务包",
-                  "管理协议 v" +
-                    c.version +
-                    "。运行包的签名和文件核验在中央机进行。独立宿主暂不自动切换版本。",
-                  "globe",
-                )}
+                <Versions data={data} />
               </>
             )}
-            {page === "db" && (
-              <>
-                {hint(
-                  "备份前检查",
-                  r.stopped ? "业务已停止，进程清理已确认。" : "业务未确认停止，不能执行覆盖恢复。",
-                  "server",
-                )}
-                {hint(
-                  "快照与恢复演练",
-                  "尚未启用快照服务，无法确认是否存在可用备份。覆盖恢复仅允许在中央机进行。",
-                )}
-              </>
-            )}
+            {page === "db" && <Backups data={data} r={r} remember={remember} reload={reload} />}
             {page === "shield" && (
               <>
                 {auth}

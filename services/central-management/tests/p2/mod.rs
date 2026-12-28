@@ -145,6 +145,13 @@ fn browser_key_and_tabs() {
     let root = &temp.path().canonicalize().unwrap().join("web");
     let s = settings();
     let (network, web) = provision(root, &s);
+    if std::env::var_os("CENTRAL_P5_UI").is_some() {
+        #[cfg(target_os = "macos")]
+        let base = root.parent().unwrap();
+        #[cfg(windows)]
+        let base = temp.path();
+        super::p5::fixture(root, &base.join("business"), &base.join("vault"));
+    }
     let _server = launch(command(root, &network).arg(&web));
     let mut node = Command::new(std::env::var_os("CENTRAL_SERVICE_QA_NODE").unwrap())
         .arg("../../tests/smoke/central-management-auth.mjs")
@@ -301,6 +308,8 @@ fn https_sessions_operations_and_local_recovery() {
         "/local/owner",
         "/local/profile",
         "/local/activate",
+        "/backups/stage",
+        "/backups/schedule",
         "/desktop",
         "/initialize",
     ] {

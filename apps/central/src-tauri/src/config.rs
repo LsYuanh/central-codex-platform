@@ -248,7 +248,7 @@ dto!(Store { store_version: u64, config: CentralConfig, receipts: Vec<Receipt> }
 #[derive(Serialize)]
 pub struct ReadResponse {
     initialized: bool,
-    pub(crate) config: Option<CentralConfig>,
+    pub config: Option<CentralConfig>,
 }
 #[derive(Serialize)]
 pub struct SaveResponse {

@@ -59,6 +59,17 @@ main,
 dialog {
   overflow-wrap: anywhere;
 }
+.restore-confirm {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+.restore-confirm input {
+  width: 100%;
+  min-height: 42px;
+  font: 16px ui-monospace, monospace;
+  letter-spacing: .14em;
+}
 .positive {
   color: var(--ok);
 }

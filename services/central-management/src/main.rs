@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+mod archive;
 mod auth;
 mod control;
 mod ipc;
@@ -59,6 +60,11 @@ fn command() -> Outcome {
         return Err("ABSOLUTE_ROOT_REQUIRED");
     }
     match (arg(0)?, args.len()) {
+        ("backup-target", 3) => {
+            archive::provision(&root, Path::new(arg(2)?)).map_err(|e| e.0)?;
+            println!("BACKUP_TARGET_READY");
+            return Ok(());
+        }
         ("network", 2) => {
             let id = central_management::provision_network_policy(&root, &input(ipc::LIMIT)?)
                 .map_err(|e| e.code)?;

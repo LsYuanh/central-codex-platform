@@ -238,18 +238,12 @@ impl Service {
         }
         Err(failure("SERVICE_UPDATE_TIMEOUT"))
     }
-    pub fn apply_pending_update(&self, app_data: &Path, resources: &Path) -> Result<()> {
-        if self.updates.status().state == "activation-unconfirmed"
-            && self.snapshot().state == State::Running
-        {
-            let _gate = self.mutation()?;
-            self.process.verify_runtime(true).map_err(failure)?;
-            self.updates.set("updated", None);
-            if let Some(selected) = runtime_updates::selection(app_data).map_err(failure)? {
-                runtime_updates::prune(app_data, &selected).map_err(failure)?;
-            }
-            return Ok(());
-        }
+    pub fn apply_pending_update(
+        &self,
+        app_data: &Path,
+        resources: &Path,
+        checkpoint: impl FnOnce(&config::CentralConfig) -> Result<()>,
+    ) -> Result<()> {
         let Some(candidate) = self
             .updates
             .candidate
@@ -290,6 +284,25 @@ impl Service {
         let descriptor = runtime_updates::authenticate(&candidate).map_err(failure)?;
         runtime_updates::require_proxy_protocol(&descriptor).map_err(failure)?;
         let root = runtime_updates::root(app_data).map_err(failure)?;
+        let current = runtime_updates::selection(app_data).map_err(failure)?;
+        if current.as_ref().is_some_and(|s| s.pending) {
+            return Err(failure("RECONCILE_REQUIRED"));
+        }
+        let previous_sequence = current
+            .as_ref()
+            .map(|s| runtime_updates::authenticate(&s.active).map(|d| d.sequence))
+            .transpose()
+            .map_err(failure)?;
+        if !runtime_updates::newer_release(
+            &descriptor,
+            &self.updates.status().current_version,
+            previous_sequence,
+            runtime_package::service_update_sequence_floor(&config.runtime_package_id),
+        )
+        .map_err(failure)?
+        {
+            return Err(failure("UPDATE_REPLAY_DENIED"));
+        }
         let _candidate_guard =
             runtime_package::prepare_authenticated_update(&root, descriptor.package)
                 .map_err(failure)?;
@@ -309,7 +322,13 @@ impl Service {
             .map_err(|_| failure("SERVICE_STATE_FAILED"))? = None;
         self.wait_update_state(false)?;
         let data = Path::new(&config.data_directory);
+        let mut candidate_started = false;
         let validation = (|| {
+            let stopped = self.snapshot();
+            if stopped.state != State::Stopped || !stopped.cleanup_verified || stopped.forced_stop {
+                return Err(failure("SERVICE_CLEANUP_UNVERIFIED"));
+            }
+            checkpoint(&config)?;
             let previous = runtime_updates::selection(app_data).map_err(failure)?;
             let backup = runtime_updates::backup(app_data, data).map_err(failure)?;
             let mut selected = runtime_updates::Selection {
@@ -319,10 +338,14 @@ impl Service {
                     .filter(|s| s.baseline_id == config.runtime_package_id)
                     .map(|s| s.active),
                 pending: true,
+                backup_digest: Some(
+                    runtime_updates::tree_digest(&root.join(&backup)).map_err(failure)?,
+                ),
                 backup_id: backup,
                 data_directory: runtime_updates::data_identity(data).map_err(failure)?,
             };
             runtime_updates::save_json(&root, "selection.json", &selected).map_err(failure)?;
+            candidate_started = true;
             self.start_inner(app_data, resources, request(), true)?;
             self.wait_update_state(true)?;
             self.process.verify_runtime(false).map_err(failure)?;
@@ -334,21 +357,62 @@ impl Service {
         let selected = match validation {
             Ok(selected) => selected,
             Err(error) => {
+                // Failure to establish a checkpoint is not a failed candidate.
+                // Keep maintenance closed and require a fresh operator decision.
+                if !candidate_started {
+                    self.updates.set("failed", Some(error.code));
+                    return Err(error);
+                }
                 self.updates.set("rolling-back", Some(error.code));
                 self.process.stop().map_err(failure)?;
                 self.wait_update_state(false)?;
+                if self.snapshot().forced_stop {
+                    return Err(failure("SERVICE_CLEANUP_UNVERIFIED"));
+                }
+                // Atomic rename can succeed even if the following directory
+                // sync fails. Never infer permission to restore from an I/O error.
+                if !runtime_updates::selection(app_data)
+                    .map_err(failure)?
+                    .is_some_and(|s| s.pending)
+                {
+                    self.updates.set("failed", Some("RECONCILE_REQUIRED"));
+                    return Err(failure("RECONCILE_REQUIRED"));
+                }
                 runtime_updates::recover(app_data, data).map_err(failure)?;
-                self.start_inner(app_data, resources, request(), false)?;
+                // Validate the restored runtime before admitting new work too.
+                self.start_inner(app_data, resources, request(), true)?;
                 self.wait_update_state(true)?;
-                runtime_updates::save_json(&root, "failed-sequence.json", &descriptor.sequence)
-                    .map_err(failure)?;
+                if let Err(code) = self.process.verify_runtime(false) {
+                    self.process.stop().map_err(failure)?;
+                    self.wait_update_state(false)?;
+                    self.updates.set("failed", Some(code));
+                    return Err(failure(code));
+                }
+                if let Err(code) = self.process.verify_runtime(true) {
+                    self.updates.set("activation-unconfirmed", Some(code));
+                    return Err(failure(code));
+                }
                 self.updates.set("rolled-back", Some(error.code));
                 return Err(error);
             }
         };
         // Commit recovery state before opening admission. Never restore a backup
         // after clients could have submitted new work to the validated runtime.
-        if let Err(code) = self.process.verify_runtime(true) {
+        let verified = self.snapshot();
+        let admission = self.process.verify_runtime(true).or_else(|code| {
+            // update/accept is idempotent for this verified generation only.
+            let current = self.snapshot();
+            if current.state == State::Running
+                && current.instance_id.is_some()
+                && current.instance_id == verified.instance_id
+                && current.generation == verified.generation
+            {
+                self.process.verify_runtime(true)
+            } else {
+                Err(code)
+            }
+        });
+        if let Err(code) = admission {
             self.updates.current(descriptor.version);
             self.updates.set("activation-unconfirmed", Some(code));
             return Err(failure(code));

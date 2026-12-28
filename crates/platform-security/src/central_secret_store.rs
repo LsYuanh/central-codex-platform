@@ -29,6 +29,17 @@ pub fn owner_only_pipe(
 }
 const MAX_RECORDS: usize = 4096;
 
+/// Exclusive creation for offline archives. Callers hold the parent directory lease.
+pub fn create_private_file(path: &Path) -> Result<std::fs::File> {
+    crate::device_token::secure::create_file(path).map_err(|_| SecretStoreError::UnsafeStore)
+}
+pub fn open_private_file(path: &Path) -> Result<std::fs::File> {
+    crate::device_token::secure::open_read(path).map_err(|_| SecretStoreError::UnsafeStore)
+}
+pub fn create_private_directory(path: &Path) -> Result<()> {
+    crate::device_token::secure::create_directory(path).map_err(|_| SecretStoreError::UnsafeStore)
+}
+
 /// The caller holds the private directory lease. SQLite reopens this file by
 /// name, so require the same no-links and owner-only permissions as our records.
 #[cfg(any(unix, windows))]

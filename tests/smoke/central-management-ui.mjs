@@ -152,6 +152,87 @@ export async function verify({ context, local, origin, password, root }) {
     await page.getByLabel("管理口令").fill(password);
     await click(page, "登录并记住");
     await heading(page, "运行总览");
+    if (process.env.CENTRAL_P5_UI) {
+      // The Rust harness provisioned these two siblings of its temporary web root.
+      const { PlatformAuth } = await import("../../services/central-gateway/dist/platform-auth.js");
+      const { randomBytes } = await import("node:crypto");
+      const { DatabaseSync } = await import("node:sqlite");
+      const business = join(dirname(root), "business");
+      const fixture = new PlatformAuth(join(business, "platform-auth.json"));
+      const pass = randomBytes(32).toString("hex");
+      await fixture.createUser("testowner", pass, "admin");
+      const user = await fixture.createUser("testmember", pass);
+      const login = await fixture.login("testowner", pass, "local");
+      const admin = fixture.bearer("Bearer " + login.accessToken);
+      const pair = (name) => fixture.pairDeviceToken(fixture.adminPairCode(admin, user.id).code, name);
+      const keep = pair("active"),
+        revoke = pair("to-revoke");
+      const history = new DatabaseSync(join(business, "sample.sqlite"));
+      history.exec("CREATE TABLE messages(content TEXT); INSERT INTO messages VALUES('before')");
+      history.close();
+      await navigate(page, "备份与恢复");
+      await click(page, "创建备份");
+      await click(page, "确认创建备份");
+      await page.getByText("完整性通过", { exact: true }).waitFor({ timeout: 15000 });
+      fixture.revokeDevice(admin, revoke.deviceId);
+      fixture.close();
+      await click(page, "隔离演练");
+      await click(page, "确认隔离演练");
+      await page.getByText("离线检查通过", { exact: true }).waitFor({ timeout: 15000 });
+      assert.equal(await page.getByRole("button", { name: "恢复预检" }).count(), 0);
+      await page.getByText("已完成", { exact: true }).first().waitFor({ timeout: 10000 });
+      await page.screenshot({ path: join(output, "backups.png") });
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 391));
+      if (app) {
+        await navigate(app.tab, "备份与恢复");
+        await click(app.tab, "恢复预检");
+        const submit = app.tab.getByRole("button", { name: "保全并恢复到新目录" });
+        assert.ok(await submit.isDisabled());
+        const id = local("GET", "/capabilities").backups.items[0].id;
+        await app.tab.getByLabel(/输入快照编号末六位/).fill(id.slice(-6));
+        await app.tab.screenshot({ path: join(output, "restore.png") });
+        await submit.click();
+        await app.tab
+          .getByText(/恢复前保全/)
+          .first()
+          .waitFor({ timeout: 15000 });
+        await app.tab.getByText("已完成", { exact: true }).first().waitFor({ timeout: 15000 });
+        const review = local("GET", "/audit").find((e) => e.result === "review-only");
+        assert.match(review.target, /^review-[0-9a-f]{32}$/);
+        const dir = join(dirname(root), "vault", review.target);
+        const restored = new PlatformAuth(join(dir, "platform-auth.json"));
+        assert.equal(restored.bearer("Bearer " + keep.deviceToken).userId, user.id);
+        assert.throws(() => restored.bearer("Bearer " + revoke.deviceToken), /DEVICE_REVOKED/);
+        assert.throws(() => restored.refresh(login.refreshToken), /AUTH_REQUIRED/);
+        restored.close();
+        const index = join(dir, "sample.sqlite");
+        const copy = new DatabaseSync(index);
+        assert.equal(copy.prepare("SELECT content FROM messages").get().content, "before");
+        copy.exec("INSERT INTO messages VALUES('after')");
+        copy.close();
+        const cold = spawnSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            "import {DatabaseSync} from 'node:sqlite'; const db=new DatabaseSync(process.argv[1], {readOnly:true}); if(db.prepare('SELECT count(*) n FROM messages').get().n!==2)process.exit(1); db.close()",
+            index,
+          ],
+          { windowsHide: true, timeout: 10000 },
+        );
+        assert.equal(cold.status, 0);
+        const original = new DatabaseSync(join(business, "sample.sqlite"), { readOnly: true });
+        assert.equal(original.prepare("SELECT count(*) n FROM messages").get().n, 1);
+        original.close();
+        console.log("P5 real PlatformAuth active/revoked pair and isolated SQLite process readback passed");
+        await app.exit();
+      }
+      assert.equal(local("GET", "/snapshot").business, "stopped");
+      assert.deepEqual(errors, []);
+      console.log("P5 encrypted snapshot, drill and native review passed");
+      return;
+    }
     for (const width of [1440, 1024, 768, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 940 });
       await navigate(page, "运行总览");

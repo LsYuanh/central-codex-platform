@@ -14,9 +14,11 @@ use std::{
     time::Duration,
 };
 
+mod backups;
 mod recovery;
 pub struct Control {
     monitor: Mutex<crate::monitor::Monitor>,
+    root: std::path::PathBuf,
     pub host: Host,
     db: Mutex<Connection>,
     profile: Option<String>,
@@ -116,6 +118,7 @@ impl Control {
         db.execute_batch(
             "BEGIN IMMEDIATE; DELETE FROM challenges;
             UPDATE recovery SET op=NULL,instance=NULL,account=NULL,eligible=NULL,due=NULL,maintenance=NULL,reason='MANUAL_REQUIRED';
+            UPDATE backup_plan SET failed=1 WHERE EXISTS(SELECT 1 FROM operations WHERE action IN ('backup','stage','drill','daily') AND state IN ('running','waiting'));
             UPDATE operations SET state='needs-review',code='OWNER_RESTARTED',updated=unixepoch()
               WHERE state IN ('running','waiting');
             COMMIT;",
@@ -123,6 +126,7 @@ impl Control {
         audit(&db, "local", "management-start", "ok", "")?;
         Ok(Self {
             host,
+            root: root.into(),
             db: Mutex::new(db),
             monitor: Mutex::new(crate::monitor::Monitor::open(root)),
             profile,
@@ -365,6 +369,8 @@ impl Control {
                     let mut caps = self.host.capabilities();
                     caps["version"] = json!(1);
                     caps["setup"] = self.host.summary();
+                    caps["backups"] = backups::status(&tx)?;
+                    caps["versions"] = self.versions();
                     if actor == "local" {
                         caps["accountId"] = json!(profile);
                         caps["profilePinned"] = json!(self.profile.is_some());
@@ -385,6 +391,54 @@ impl Control {
                     caps["management"] = json!({"devices":true,"audit":true,"operations":true,"events":true,
                         "startProfile":profile.as_ref().map(|_|"approved-default"),"stop":caps["gateway"]["runtimeUpdates"]});
                     caps
+                }
+                ("POST", ["", "updates", "check"]) if body == json!({}) => {
+                    event = "update-check";
+                    self.host
+                        .desktop(json!({"action":"runtime_update_check"}))
+                        .map_err(|e| Error(e.code))?;
+                    audit(&tx, &actor, event, "requested", "")?;
+                    json!({"requested":true})
+                }
+                ("POST", ["", "backups", op, "hold"]) if valid_id(op) && body == json!({}) => {
+                    event = "backup-hold";
+                    // Linearized with resume preparation. Never acknowledge a hold
+                    // after the start intent was committed.
+                    if tx.execute("UPDATE backup_plan SET hold=? WHERE EXISTS(SELECT 1 FROM operations WHERE id=? AND action IN ('backup','daily') AND state='running') AND NOT EXISTS(SELECT 1 FROM recovery WHERE op=?)",params![op,op,op])?!=1{return Err(Error("RECOVERY_STATE_CHANGED"))}
+                    audit(&tx, &actor, event, "ok", op)?;
+                    json!({"held":true})
+                }
+                ("POST", ["", "backups", "schedule"]) if actor == "local" => {
+                    event = "backup-schedule";
+                    let active = body["enabled"].as_bool().ok_or(INVALID)?;
+                    if body
+                        != json!({"enabled":active,"managementGeneration":self.snapshot()?["owner"]})
+                    {
+                        return Err(INVALID);
+                    }
+                    let next = active.then(|| backups::next_day(now()));
+                    if tx.execute("UPDATE backup_plan SET due=?,overdue=0", [next])? != 1 {
+                        return Err(Error("BACKUP_NOT_CONFIGURED"));
+                    }
+                    audit(&tx, &actor, event, if active { "on" } else { "off" }, "")?;
+                    backups::status(&tx)?
+                }
+                ("POST", ["", "backups", action @ ("backup" | "drill" | "stage")])
+                    if *action != "stage" || actor == "local" =>
+                {
+                    event = action;
+                    let fp = hash(&format!("{action}/{body}"));
+                    let args: backups::Job = parse(body)?;
+                    if let Some((old, op)) = lookup(&tx, &actor, true, &args.request_id)? {
+                        if old != fp {
+                            return Err(Error("REQUEST_CONFLICT"));
+                        }
+                        return Ok(op.into());
+                    }
+                    let native = self.backup_job(&tx, action, &args)?;
+                    let op = reserve(&tx, &actor, &args.request_id, &fp, action)?;
+                    task = Some((op.clone(), action.to_string(), native));
+                    lookup(&tx, &actor, false, &op)?.ok_or(STORAGE)?.1
                 }
                 ("POST", ["", "local", "owner"]) if actor == "local" => {
                     event = "owner-init";
@@ -412,6 +466,10 @@ impl Control {
                     }
                     if self.host.candidate()["id"] != args.target {
                         return Err(Error("UPDATE_CANDIDATE_CHANGED"));
+                    }
+                    backups::idle(&snapshot, true)?;
+                    if backups::status(&tx)?["configured"] != true {
+                        return Err(Error("BACKUP_NOT_CONFIGURED"));
                     }
                     let monitor = self.monitor.lock().map_err(|_| STORAGE)?;
                     if !monitor.machine["freeBytes"]
@@ -637,12 +695,27 @@ impl Control {
                 .map_err(|e| Error(e.code))?;
             return self.snapshot();
         }
+        if matches!(
+            data["command"].as_str(),
+            Some("backup" | "daily" | "stage" | "drill")
+        ) {
+            return self.run_backup(data);
+        }
         if data["command"] == "activate" {
+            let config = self.host.backup_config().map_err(|e| Error(e.code))?;
+            let vault = self.vault(&config)?;
+            backups::idle(&self.snapshot()?, true)?;
             return self
                 .host
                 .activate(
                     data["instance"].as_str().ok_or(INVALID)?,
                     data["target"].as_str().ok_or(INVALID)?,
+                    |cfg| {
+                        vault
+                            .capture(&self.db, "update", cfg, self.versions())
+                            .map(|_| ())
+                            .map_err(|e| central_management::config::failure(e.0))
+                    },
                 )
                 .map_err(|e| Error(e.code));
         }
@@ -653,6 +726,8 @@ impl Control {
             Err(Error(code)) => ("failed", Some(*code), None),
             Ok(s) => {
                 let state = match (action, s["business"].as_str()) {
+                    ("drill", _) if s["offlineVerified"] == true => "succeeded",
+                    ("backup" | "stage" | "daily", Some("running" | "stopped")) => "succeeded",
                     ("start" | "recover" | "activate" | "pause" | "resume", Some("running"))
                     | ("stop", Some("stopped"))
                         if action != "stop" || s["cleanupVerified"] == true =>
@@ -670,7 +745,16 @@ impl Control {
         let tx = db.transaction()?;
         let actor:String=tx.query_row("UPDATE operations SET state=?,code=?,instance=coalesce(?,instance),updated=? WHERE id=? RETURNING actor",
             params![state,code,instance,now(),op],|r|r.get(0))?;
-        if matches!(action, "start" | "recover") {
+        if matches!(action, "backup" | "daily" | "stage" | "drill") {
+            tx.execute(
+                "UPDATE backup_plan SET failed=?",
+                [state == "failed" || state == "needs-review"],
+            )?;
+            if state == "succeeded" && matches!(action, "daily" | "backup") {
+                tx.execute("UPDATE backup_plan SET overdue=0", [])?;
+            }
+        }
+        if matches!(action, "start" | "recover" | "backup" | "daily") {
             recovery::completed(&tx, op, state, instance)?;
         }
         if state == "succeeded" && matches!(action, "resume" | "stop") {
