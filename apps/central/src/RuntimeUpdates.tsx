@@ -2,7 +2,7 @@
 import {useEffect, useState} from 'react';
 import {nativeAvailable, nativeCall} from './native';
 type Status={state:string;currentVersion:string;latestVersion:string|null;checkedAt:number|null;code:string|null};
-const labels:Record<string,string>={idle:'等待自动检查',checking:'正在检查',downloading:'正在下载并校验',
+const labels:Record<string,string>={idle:'等待检查',checking:'正在检查',downloading:'正在下载并校验',
   'waiting-for-package':'等待兼容运行包','waiting-for-idle':'等待任务结束',applying:'正在切换',
   'rolling-back':'正在恢复上一版','rolled-back':'已恢复上一版',updated:'更新已生效',
   'up-to-date':'已是最新兼容版本',failed:'检查或更新失败','activation-unconfirmed':'更新验证通过，开放连接尚未确认',unsupported:'此平台暂不支持自动更新'};
@@ -35,7 +35,7 @@ export function RuntimeUpdates(){
   }
   return <section className="card inspection-panel">
     <div className="section-title"><h2>App Server 更新</h2><button className="button secondary" disabled={!nativeAvailable||pending||status?.state==='unsupported'} onClick={()=>void check()}>{pending?'正在安排':'检查更新'}</button></div>
-    <p className="section-description">每天检查官方稳定版，兼容验证通过后在任务结束时自动切换；保留上一版及必要的数据备份。</p>
+    <p className="section-description">由管理服务检查兼容的稳定版本。候选包验证通过后，需本机确认且业务空闲才能切换。</p>
     <p role="status">{!nativeAvailable?'请在中央管理应用中查看。':status?labels[status.state]??'状态暂不可用':error?'更新状态暂不可用':'正在读取更新状态…'}</p>
     {status&&<dl className="diagnostics-values"><div><dt>当前版本</dt><dd>{status.currentVersion}</dd></div><div><dt>官方稳定版</dt><dd>{status.latestVersion??'尚未检查'}</dd></div><div><dt>上次检查</dt><dd>{status.checkedAt?new Date(status.checkedAt).toLocaleString('zh-CN'):'尚未检查'}</dd></div></dl>}
     {status?.code&&<p className="field-hint">{reasons[status.code]??'更新未完成，现有版本会保留。'} <code>{status.code}</code></p>}

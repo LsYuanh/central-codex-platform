@@ -46,6 +46,23 @@ struct Stop {
     management_generation: String,
     expected_service_instance: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Initialize {
+    request_id: String,
+    management_generation: String,
+    expected_revision: u64,
+    username: String,
+    password: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Activation {
+    request_id: String,
+    management_generation: String,
+    expected_service_instance: String,
+    target: String,
+}
 
 pub enum Source<'a> {
     Local,
@@ -126,12 +143,99 @@ impl Control {
         }
         Ok(s)
     }
-    fn check(&self) -> Result<Value> {
-        self.native(&json!({"command":"check","accountId":self.profile.as_ref().ok_or(Error("PROFILE_UNAVAILABLE"))?}))
+    fn profile(&self, db: &Connection) -> Result<Option<String>> {
+        if self.profile.is_some() {
+            return Ok(self.profile.clone());
+        }
+        Ok(db
+            .query_row("SELECT account FROM launch_profile", [], |r| r.get(0))
+            .optional()?)
+    }
+    fn initialize(self: &Arc<Self>, input: Value) -> Result<Value> {
+        let v: Initialize = parse(input)?;
+        let password = zeroize::Zeroizing::new(v.password);
+        let mut db = self.db.lock().map_err(|_| STORAGE)?;
+        let tx = db.transaction()?;
+        let account_id = self.profile(&tx)?.ok_or(Error("PROFILE_UNAVAILABLE"))?;
+        // Never store a password-derived fingerprint. An existing bootstrap
+        // can only be queried, even if a caller supplies a new password.
+        let fp = hash(
+            &json!([
+                "bootstrap",
+                v.management_generation,
+                v.expected_revision,
+                v.username,
+                account_id
+            ])
+            .to_string(),
+        );
+        if let Some((old, result)) = lookup(&tx, "local", true, &v.request_id)? {
+            if old != fp {
+                return Err(Error("REQUEST_CONFLICT"));
+            }
+            return Ok(result);
+        }
+        let op = reserve(&tx, "local", &v.request_id, &fp, "initialize")?;
+        tx.commit()?;
+        drop(db);
+        let guard = self.stopping.lock().map_err(|_| STORAGE)?;
+        if *guard {
+            return Err(Error("MANAGEMENT_STOPPING"));
+        }
+        let result = self
+            .host
+            .initialize(
+                &v.management_generation,
+                central_management::service::StartRequest {
+                    request_id: op.clone(),
+                    expected_revision: v.expected_revision,
+                    account_id,
+                    admin_username: Some(v.username),
+                    admin_password: Some(password),
+                },
+            )
+            .map_err(|e| Error(e.code));
+        drop(guard);
+        self.record(&op, "start", &result)?;
+        if let Ok(s) = result {
+            self.watch(&op, "start", &s)
+        }
+        Ok(json!({"operationId":op,"requestId":v.request_id}))
     }
     pub fn local(self: &Arc<Self>, input: &[u8]) -> Result<Value> {
-        let data: Value = serde_json::from_slice(input).map_err(|_| INVALID)?;
+        let mut data: Value = serde_json::from_slice(input).map_err(|_| INVALID)?;
         match data["command"].as_str() {
+            Some("desktop") => {
+                let payload = data["payload"].take();
+                let action = payload["action"].as_str().ok_or(INVALID)?.to_string();
+                let logged = matches!(
+                    action.as_str(),
+                    "config_save"
+                        | "relay_save"
+                        | "people_login"
+                        | "people_logout"
+                        | "people_create_user"
+                        | "people_disable_user"
+                        | "people_pair_code"
+                        | "people_revoke_device"
+                        | "runtime_update_check"
+                        | "model_login_start"
+                        | "model_login_cancel"
+                );
+                let log = |status: &str| {
+                    let db = self.db.lock().map_err(|_| STORAGE)?;
+                    audit(&db, "local", &action, status, "")
+                };
+                if logged {
+                    log("requested")?
+                }
+                let result = self.host.desktop(payload).map_err(|e| Error(e.code));
+                if logged {
+                    log(result.as_ref().err().map_or("ok", |e| e.0))?
+                }
+                result
+            }
+            Some("initialize") => self.initialize(data["body"].take()),
             Some("management") => {
                 let l: Local = parse(data)?;
                 if l.command != "management" {
@@ -206,6 +310,7 @@ impl Control {
                 actor = "local".into()
             }
             let segments = path.split('/').collect::<Vec<_>>();
+            let profile = self.profile(&tx)?;
             if method == "GET" && !body.is_null() {
                 return Err(INVALID);
             }
@@ -215,11 +320,28 @@ impl Control {
                     snapshot["sampledAt"] = json!(now());
                     snapshot["managementGeneration"] = snapshot["owner"].clone();
                     snapshot["deviceId"] = json!(actor);
+                    snapshot["sampledAtMs"] = json!(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64
+                    );
                     snapshot
                 }
                 ("GET", ["", "capabilities"]) => {
                     let mut caps = self.host.capabilities();
                     caps["version"] = json!(1);
+                    caps["setup"] = self.host.summary();
+                    if actor == "local" {
+                        caps["accountId"] = json!(profile);
+                        caps["profilePinned"] = json!(self.profile.is_some());
+                        caps["canInitializeOwner"] = json!(tx.query_row(
+                            "SELECT NOT EXISTS(SELECT 1 FROM owner)",
+                            [],
+                            |r| r.get::<_, bool>(0)
+                        )?);
+                        caps["candidate"] = self.host.candidate();
+                    }
                     caps["httpsListening"] =
                         json!(self.https.load(std::sync::atomic::Ordering::Relaxed));
                     caps["ownerEnabled"] = json!(tx.query_row(
@@ -228,8 +350,43 @@ impl Control {
                         |r| r.get::<_, bool>(0)
                     )?);
                     caps["management"] = json!({"devices":true,"audit":true,"operations":true,"events":false,
-                        "startProfile":self.profile.as_ref().map(|_|"approved-default"),"stop":caps["gateway"]["runtimeUpdates"]});
+                        "startProfile":profile.as_ref().map(|_|"approved-default"),"stop":caps["gateway"]["runtimeUpdates"]});
                     caps
+                }
+                ("POST", ["", "local", "owner"]) if actor == "local" => {
+                    event = "owner-init";
+                    initialize_owner(&tx, body)?;
+                    json!({"initialized":true})
+                }
+                ("POST", ["", "local", "activate"]) if actor == "local" => {
+                    event = "activate";
+                    let fp = hash(&format!("activate/{body}"));
+                    let args: Activation = parse(body)?;
+                    if let Some((old, op)) = lookup(&tx, &actor, true, &args.request_id)? {
+                        if old != fp {
+                            return Err(Error("REQUEST_CONFLICT"));
+                        }
+                        return Ok(op.into());
+                    }
+                    let snapshot = self.snapshot()?;
+                    if snapshot["owner"] != args.management_generation {
+                        return Err(Error("MANAGEMENT_GENERATION_CHANGED"));
+                    }
+                    if snapshot["business"] != "running"
+                        || snapshot["instanceId"] != args.expected_service_instance
+                    {
+                        return Err(Error("SERVICE_INSTANCE_MISMATCH"));
+                    }
+                    if self.host.candidate()["id"] != args.target {
+                        return Err(Error("UPDATE_CANDIDATE_CHANGED"));
+                    }
+                    let op = reserve(&tx, "local", &args.request_id, &fp, event)?;
+                    task = Some((
+                        op.clone(),
+                        event.into(),
+                        json!({"command":"activate","target":args.target,"instance":args.expected_service_instance}),
+                    ));
+                    lookup(&tx, "local", false, &op)?.ok_or(STORAGE)?.1
                 }
                 ("GET", ["", "admin-devices"]) => auth::devices(&tx)?,
                 ("POST", ["", "enrollments", device, "decision"]) if valid_id(device) => {
@@ -260,9 +417,27 @@ impl Control {
                         .ok_or(Error("OPERATION_UNKNOWN"))?
                         .1
                 }
+                ("POST", ["", "local", "profile"])
+                    if actor == "local" && self.profile.is_none() =>
+                {
+                    let account = body["accountId"].as_str().ok_or(INVALID)?;
+                    if body != json!({"accountId":account})
+                        || account.len() != 32
+                        || !account.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Err(INVALID);
+                    }
+                    self.host.dedicated(account).map_err(|e| Error(e.code))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO launch_profile VALUES(1,?)",
+                        [account],
+                    )?;
+                    audit(&tx, "local", "profile", "ok", "")?;
+                    json!({"saved":true})
+                }
                 ("POST", ["", "checks"]) if body == json!({}) => {
                     event = "check";
-                    let result = self.check()?;
+                    let result = self.native(&json!({"command":"check","accountId":profile.ok_or(Error("PROFILE_UNAVAILABLE"))?}))?;
                     audit(&tx, &actor, event, "ok", "")?;
                     result
                 }
@@ -278,7 +453,7 @@ impl Control {
                         (
                             s.request_id,
                             json!({"command":"start","owner":s.management_generation,
-                            "expectedRevision":s.expected_revision,"accountId":self.profile.as_ref().ok_or(Error("PROFILE_UNAVAILABLE"))?}),
+                            "expectedRevision":s.expected_revision,"accountId":profile.ok_or(Error("PROFILE_UNAVAILABLE"))?}),
                         )
                     } else {
                         let s: Stop = parse(body)?;
@@ -345,6 +520,15 @@ impl Control {
         if *stopping {
             return Err(Error("MANAGEMENT_STOPPING"));
         }
+        if data["command"] == "activate" {
+            return self
+                .host
+                .activate(
+                    data["instance"].as_str().ok_or(INVALID)?,
+                    data["target"].as_str().ok_or(INVALID)?,
+                )
+                .map_err(|e| Error(e.code));
+        }
         self.native(data)
     }
     fn record(&self, op: &str, action: &str, value: &Result<Value>) -> Result<()> {
@@ -352,8 +536,8 @@ impl Control {
             Err(Error(code)) => ("failed", Some(*code), None),
             Ok(s) => {
                 let state = match (action, s["business"].as_str()) {
-                    ("start", Some("running")) | ("stop", Some("stopped"))
-                        if action == "start" || s["cleanupVerified"] == true =>
+                    ("start" | "activate", Some("running")) | ("stop", Some("stopped"))
+                        if action != "stop" || s["cleanupVerified"] == true =>
                     {
                         "succeeded"
                     }

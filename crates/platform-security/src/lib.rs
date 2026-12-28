@@ -15,6 +15,7 @@ pub mod central_private_file;
 pub mod central_secret_store;
 pub mod device_certificate;
 pub mod device_token;
+pub mod management_ipc;
 pub mod pairing_bundle;
 pub mod relay;
 mod transport;

@@ -110,6 +110,17 @@ pub fn provision(root: &Path, mode: &str, bytes: &[u8]) -> Result<()> {
         .map_err(|_| Error("MANAGEMENT_LOCK_UNAVAILABLE"))?;
     let mut db = open(&root)?;
     let tx = db.transaction()?;
+    update_owner(&tx, mode, bytes)?;
+    tx.commit()?;
+    Ok(())
+}
+// A verified local app may initialize an empty store, never reset or
+// reactivate an owner. Recovery still requires the offline OS lease.
+pub fn initialize_owner(tx: &Connection, body: Value) -> Result<()> {
+    let data = zeroize::Zeroizing::new(serde_json::to_vec(&body).map_err(|_| INVALID)?);
+    update_owner(tx, "owner-init", &data)
+}
+fn update_owner(tx: &Connection, mode: &str, bytes: &[u8]) -> Result<()> {
     let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM owner)", [], |r| {
         r.get::<_, bool>(0)
     })?;
@@ -132,7 +143,6 @@ pub fn provision(root: &Path, mode: &str, bytes: &[u8]) -> Result<()> {
     };
     tx.execute_batch("DELETE FROM devices; DELETE FROM owner; DELETE FROM throttle;")?;
     tx.execute("INSERT INTO owner VALUES(1,?)", [password])?;
-    audit(&tx, "local", mode, "ok", "")?;
-    tx.commit()?;
+    audit(tx, "local", mode, "ok", "")?;
     Ok(())
 }

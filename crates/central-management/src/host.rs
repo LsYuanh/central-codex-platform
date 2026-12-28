@@ -9,6 +9,7 @@ use crate::{
     service_process::{self, State},
 };
 use platform_security::central_secret_store as store;
+mod desktop;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -99,6 +100,8 @@ pub struct Host {
     management_origin: Option<(String, u16)>,
     service: Arc<Service>,
     relay: Arc<relay::Manager>,
+    people: crate::people::People,
+    update_gate: Arc<std::sync::Mutex<()>>,
     _lease: (Vec<File>, File),
 }
 impl Host {
@@ -135,11 +138,29 @@ impl Host {
             management_origin: None,
             service: Arc::new(Service::headless()),
             relay: Arc::new(relay::Manager::new()),
+            people: crate::people::People::new(),
+            update_gate: Arc::new(std::sync::Mutex::new(())),
             _lease: lease,
         })
     }
     // Background jobs belong to the host, never the lifetime of a connected UI.
     pub async fn monitor(&self) {
+        let updates = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if self.service.updates.take_request() {
+                    let service = self.service.clone();
+                    let root = self.root.clone();
+                    let gate = self.update_gate.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let Ok(_guard) = gate.lock() else { return };
+                        let _ = service.updates.check(&root);
+                    })
+                    .await;
+                }
+            }
+        };
+        tokio::pin!(updates);
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let relay = relay::monitor(
@@ -150,6 +171,7 @@ impl Host {
         tokio::pin!(relay);
         loop {
             tokio::select! {
+                _ = &mut updates => return,
                 _ = &mut relay => return,
                 _ = interval.tick() => {},
             }
@@ -171,7 +193,7 @@ impl Host {
         }
         Ok(())
     }
-    fn preflight(&self, account: &str) -> Result<u64> {
+    fn preflight(&self, account: &str, initialize: bool) -> Result<u64> {
         let ctx = self.service.context(&self.root)?;
         if let Some((host, port)) = &self.management_origin {
             self.verify_management_origin(host, *port)?;
@@ -179,8 +201,11 @@ impl Host {
         if ctx.config_revision == 0 {
             return Err(failure("CONFIG_INVALID"));
         }
-        if ctx.needs_admin {
+        if ctx.needs_admin && !initialize {
             return Err(failure("ADMIN_AUTH_REQUIRED"));
+        }
+        if !ctx.needs_admin && initialize {
+            return Err(failure("ADMIN_ALREADY_INITIALIZED"));
         }
         load_network()?;
         // Never even resolve a shared reference through the desktop user's HOME.
@@ -202,7 +227,7 @@ impl Host {
         let snapshot = match req {
             Request::Status {} => self.service.snapshot(),
             Request::Check { account_id } => {
-                let revision = self.preflight(&account_id)?;
+                let revision = self.preflight(&account_id, false)?;
                 return Ok(
                     json!({"owner":self.owner,"configRevision":revision,"identity":"dedicated","remoteVerified":false}),
                 );
@@ -214,7 +239,7 @@ impl Host {
                 account_id,
             } => {
                 self.check_owner(&owner)?;
-                if self.preflight(&account_id)? != expected_revision {
+                if self.preflight(&account_id, false)? != expected_revision {
                     return Err(failure("CONFIG_REVISION_CONFLICT"));
                 }
                 self.service.start(
@@ -231,14 +256,16 @@ impl Host {
             }
             Request::Stop { owner, instance_id } => {
                 self.check_owner(&owner)?;
-                self.service.stop_when_idle(&instance_id)?
+                let state = self.service.stop_when_idle(&instance_id)?;
+                self.people.clear_session();
+                state
             }
         };
         // No PID, paths, account IDs, command output or credentials on this channel.
         Ok(
             json!({"owner":self.owner,"business":snapshot.state,"instanceId":snapshot.instance_id,
             "cleanupVerified":snapshot.cleanup_verified,"failureCode":snapshot.failure_code,
-            "generation":snapshot.generation,"manualStart":true}),
+            "generation":snapshot.generation,"manualStart":true,"metrics":snapshot.metrics}),
         )
     }
     pub fn capabilities(&self) -> Value {

@@ -6,6 +6,7 @@ PRAGMA synchronous = FULL;
 PRAGMA temp_store = MEMORY;
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS owner (singleton INTEGER PRIMARY KEY CHECK(singleton=1), password TEXT);
+CREATE TABLE IF NOT EXISTS launch_profile(singleton INTEGER PRIMARY KEY CHECK(singleton=1),account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY, pubkey BLOB UNIQUE NOT NULL, phrase TEXT, created INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','approved','trusted'))

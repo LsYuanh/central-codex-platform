@@ -17,8 +17,8 @@ const messages: Record<string, string> = {
   DATA_MIGRATION_REQUIRED: "数据目录已有内容，需要兼容检查或迁移。",
   OPERATION_BUSY: "另一个配置操作正在进行，请稍后核对。",
   OPERATION_TIMEOUT: "未能及时确认操作结果。请核对结果，避免重复提交新操作。",
-  SERVICE_ALREADY_ACTIVE: "中央服务正在启动、运行或停止，配置未保存。请到运行概览停止服务，确认已停止后再保存。",
-  SERVICE_CLEANUP_UNVERIFIED: "服务进程退出尚未确认，配置未保存。请到运行概览核对停止状态，确认退出后再保存。",
+  SERVICE_ALREADY_ACTIVE: "中央服务正在启动、运行或停止，配置未保存。请到运行总览停止服务，确认已停止后再保存。",
+  SERVICE_CLEANUP_UNVERIFIED: "服务进程退出尚未确认，配置未保存。请到运行总览核对停止状态，确认退出后再保存。",
   SERVICE_APP_CLOSING: "中央管理正在退出，配置未保存。请重新打开应用后再操作。",
   INTERNAL_ERROR: "操作未能完成，请重试读取并核对配置。",
 };
@@ -42,8 +42,8 @@ export function configToDraft(config: CentralConfig): SetupDraft {
 }
 export function configSaveBlock(snapshot: ServiceSnapshot | null): string {
   if (!snapshot) return "服务状态尚未确认，暂不能保存配置。请刷新服务状态。";
-  if (["starting", "running", "stopping"].includes(snapshot.state)) return "中央服务正在启动、运行或停止，当前使用已保存的配置。修改配置前，请到运行概览停止服务。";
-  if (!snapshot.cleanupVerified) return "服务进程退出尚未确认，暂不能保存配置。请到运行概览核对停止状态。";
+  if (["starting", "running", "stopping"].includes(snapshot.state)) return "中央服务正在启动、运行或停止，当前使用已保存的配置。修改配置前，请到运行总览停止服务。";
+  if (!snapshot.cleanupVerified) return "服务进程退出尚未确认，暂不能保存配置。请到运行总览核对停止状态。";
   return "";
 }
 export function matchesDraft(config: CentralConfig | null, draft: SetupDraft): boolean {

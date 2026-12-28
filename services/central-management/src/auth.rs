@@ -44,6 +44,7 @@ struct Proof {
     challenge: String,
     signature: String,
     password: Option<String>,
+    remember: Option<bool>,
 }
 impl Drop for Proof {
     fn drop(&mut self) {
@@ -225,7 +226,7 @@ pub fn session(db: &Connection, action: &str, body: Value, c: &Cookies, ip: &str
             UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key)
                 .verify(message.as_bytes(), &signature)
                 .map_err(|_| DENIED)?;
-            let pair = Cookies {
+            let mut pair = Cookies {
                 access: token(),
                 refresh: token(),
             };
@@ -249,7 +250,7 @@ pub fn session(db: &Connection, action: &str, body: Value, c: &Cookies, ip: &str
                     params![device, hash(&pair.access), now() + 900, hash(&pair.refresh)],
                 )?;
             } else {
-                if form.password.is_some() {
+                if form.password.is_some() || form.remember.is_some() {
                     return Err(INVALID);
                 }
                 let previous = hash(&c.refresh);
@@ -280,6 +281,10 @@ pub fn session(db: &Connection, action: &str, body: Value, c: &Cookies, ip: &str
             }
             db.execute("DELETE FROM challenges WHERE device=?", [device])?;
             audit(db, device, action, "ok", "")?;
+            // A one-off login cannot mint a persistent session later.
+            if form.remember == Some(false) {
+                pair.refresh.clear()
+            }
             Ok(Reply {
                 body: json!({"deviceId":device,"expiresIn":900}),
                 cookies: Some(pair),

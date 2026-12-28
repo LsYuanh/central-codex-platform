@@ -3,10 +3,14 @@
 //! Keep the existing source locations while both hosts are supported.
 #[path = "../../../apps/central/src-tauri/src/config.rs"]
 pub mod config;
+#[path = "../../../apps/central/src-tauri/src/diagnostics.rs"]
+pub mod diagnostics;
 #[path = "../../../apps/central/src-tauri/src/model_accounts.rs"]
 pub mod model_accounts;
 #[path = "../../../apps/central/src-tauri/src/model_proxy.rs"]
 pub mod model_proxy;
+#[path = "../../../apps/central/src-tauri/src/people.rs"]
+mod people;
 #[path = "../../../apps/central/src-tauri/src/relay.rs"]
 pub mod relay;
 #[path = "../../../apps/central/src-tauri/src/runtime_package.rs"]

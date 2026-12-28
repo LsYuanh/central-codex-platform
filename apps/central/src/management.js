@@ -53,17 +53,18 @@ export function enroll() {
   });
 }
 
-async function prove(purpose, password) {
+export async function identity() { return (await vault())?.deviceId; }
+async function prove(purpose, password, remember) {
   const identity = await vault();
   if (!identity) throw problem('ENROLLMENT_REQUIRED');
   const {deviceId, privateKey} = identity;
   const {challenge} = await send('/sessions/challenge', {deviceId, purpose});
   const message = new TextEncoder().encode(['yuanzhou/v1', purpose, deviceId, challenge].join('/'));
   const proof = await crypto.subtle.sign({name: 'ECDSA', hash: 'SHA-256'}, privateKey, message);
-  return send('/sessions/' + purpose, {deviceId, challenge, signature: encode(proof), password});
+  return send('/sessions/' + purpose, {deviceId, challenge, signature: encode(proof), password, remember});
 }
 
-export const login = password => exclusive(() => prove('login', password));
+export const login = (password, remember = true) => exclusive(() => prove('login', password, remember));
 export const logout = () => exclusive(() => send('/sessions/logout', {}));
 
 // Only one tab rotates the refresh cookie. Recheck inside the lock because

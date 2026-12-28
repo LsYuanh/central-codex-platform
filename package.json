@@ -64,6 +64,7 @@
     "verify:v1": "node scripts/maintenance/verify-v1.mjs",
     "verify:central:p1": "node scripts/maintenance/verify-central-p1.mjs",
     "verify:central:p2": "node scripts/maintenance/verify-central-p2.mjs",
+    "verify:central:p3": "node scripts/maintenance/verify-central-p3.mjs",
     "layout:check": "node tests/smoke/repository-layout-smoke.mjs"
   },
   "devDependencies": {

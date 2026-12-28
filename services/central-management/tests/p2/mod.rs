@@ -282,6 +282,18 @@ fn https_sessions_operations_and_local_recovery() {
     );
     b.call("/checks", json!({}), 409);
     b.call("/owner-reset", json!({"password":PASSWORD}), 422);
+    for path in [
+        "/local/owner",
+        "/local/profile",
+        "/local/activate",
+        "/desktop",
+        "/initialize",
+    ] {
+        b.call(path, json!({"password":PASSWORD}), 422);
+    }
+    let caps = b.get("/capabilities", 200);
+    assert!(caps.get("accountId").is_none() && caps.get("canInitializeOwner").is_none());
+    assert!(!caps.to_string().contains(&"a".repeat(32)));
     let other = EcdsaKeyPair::from_pkcs8(
         algorithm,
         EcdsaKeyPair::generate_pkcs8(algorithm, &rng)
@@ -412,6 +424,10 @@ fn https_sessions_operations_and_local_recovery() {
     drop(next);
     assert!(invoke("owner-disable", root, json!({})).0);
     let disabled = run();
+    assert_eq!(
+        ipc(root, "/local/owner", json!({"password":PASSWORD}), false),
+        "OWNER_STATE_CONFLICT"
+    );
     b.call("/enrollments", json!({}), 503);
     drop(disabled);
     assert!(invoke("owner-reset", root, json!({"password":PASSWORD})).0);
@@ -421,4 +437,54 @@ fn https_sessions_operations_and_local_recovery() {
         false
     );
     assert_eq!(ipc(root, "/admin-devices", Value::Null, true), json!([]));
+}
+
+#[test]
+fn desktop_owns_no_gateway_and_provisions_only_a_new_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = &temp.path().canonicalize().unwrap().join("ui");
+    let (ok, network) = invoke("network", root, json!({"mode":"direct"}));
+    assert!(ok);
+    let _service = start(root, &network);
+    let before = ipc(root, "/capabilities", Value::Null, true);
+    assert_eq!(before["canInitializeOwner"], true);
+    ipc(root, "/local/owner", json!({"password":"short"}), false);
+    ipc(root, "/local/owner", json!({"password":PASSWORD}), true);
+    assert_eq!(
+        ipc(root, "/local/owner", json!({"password":PASSWORD}), false),
+        "OWNER_STATE_CONFLICT"
+    );
+    assert_eq!(
+        ipc(root, "/capabilities", Value::Null, true)["canInitializeOwner"],
+        false
+    );
+    let desktop =
+        |payload: Value, ok| request(root, json!({"command":"desktop","payload":payload}), ok);
+    for action in [
+        "diagnostics_read",
+        "runtime_update_status",
+        "service_status",
+        "service_context",
+        "relay_status",
+        "people_status",
+    ] {
+        let result = desktop(json!({"action":action}), true);
+        assert!(!result.to_string().contains("control.sqlite"));
+    }
+    desktop(json!({"action":"service_start"}), false);
+    desktop(
+        json!({"action":"config_save","config":{},"expectedRevision":0,"requestId":"invalid"}),
+        false,
+    );
+    let initial = ipc(root, "/snapshot", Value::Null, true);
+    ipc(
+        root,
+        "/local/activate",
+        json!({"requestId":"bad","target":"none","managementGeneration":initial["owner"],"expectedServiceInstance":"old"}),
+        false,
+    );
+    assert_eq!(
+        ipc(root, "/snapshot", Value::Null, true)["business"],
+        "stopped"
+    );
 }

@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
+//! Same-identity IPC only. No HTTP mapping for platform credentials, local
+//! configuration, device grants, or the original platform admin session.
+use super::*;
+use crate::{diagnostics, model_accounts::renewal, people::Mutation};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Local {
+    ConfigSave {
+        request_id: String,
+        expected_revision: u64,
+        config: Value,
+    },
+    ServiceContext {},
+    ServiceStatus {},
+    DiagnosticsRead {},
+    ModelLoginStart {},
+    ModelLoginPoll {
+        login_id: String,
+    },
+    ModelLoginCancel {
+        login_id: String,
+    },
+    RuntimeUpdateCheck {},
+    RuntimeUpdateStatus {},
+    RelayStatus {},
+    RelaySave {
+        access: Option<peer_transport::relay::Access>,
+    },
+    PeopleStatus {},
+    PeopleLogin {
+        expected_instance_id: String,
+        username: String,
+        password: String,
+    },
+    PeopleLogout {
+        expected_instance_id: String,
+    },
+    PeopleList {
+        expected_instance_id: String,
+    },
+    PeopleCreateUser {
+        expected_instance_id: String,
+        request_id: String,
+        username: String,
+    },
+    PeopleDisableUser {
+        expected_instance_id: String,
+        request_id: String,
+        user_id: String,
+    },
+    PeoplePairCode {
+        expected_instance_id: String,
+        request_id: String,
+        user_id: String,
+    },
+    PeopleRevokeDevice {
+        expected_instance_id: String,
+        request_id: String,
+        device_id: String,
+    },
+}
+fn value(v: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(v).map_err(|_| failure("MANAGEMENT_RESPONSE_INVALID"))
+}
+
+impl Host {
+    pub fn candidate(&self) -> Value {
+        let updates = &self.service.updates;
+        if updates.status().state != "waiting-for-idle" {
+            return Value::Null;
+        }
+        let Ok(candidate) = updates.candidate.lock() else {
+            return Value::Null;
+        };
+        let Some(descriptor) = candidate
+            .as_ref()
+            .and_then(|c| crate::runtime_updates::authenticate(c).ok())
+        else {
+            return Value::Null;
+        };
+        json!({"id":format!("{}-{}",descriptor.sequence,descriptor.archive_sha256),"version":descriptor.version})
+    }
+    pub fn activate(&self, instance: &str, target: &str) -> Result<Value> {
+        let _guard = self
+            .update_gate
+            .try_lock()
+            .map_err(|_| failure("OPERATION_BUSY"))?;
+        let before = self.service.snapshot();
+        if before.instance_id.as_deref() != Some(instance) || before.state != State::Running {
+            return Err(failure("SERVICE_INSTANCE_MISMATCH"));
+        }
+        if self.candidate()["id"] != target {
+            return Err(failure("UPDATE_CANDIDATE_CHANGED"));
+        }
+        // The existing updater checks the signed package again and closes
+        // admission only after an atomic idle check. A busy result isn't success.
+        self.service
+            .apply_pending_update(&self.root, &self.resources)?;
+        if self.service.updates.status().state != "updated" {
+            return Err(failure("SERVICE_UPDATE_BUSY"));
+        }
+        self.people.clear_session();
+        self.execute(br#"{"command":"status"}"#)
+    }
+    pub fn dedicated(&self, account: &str) -> Result<()> {
+        if model_accounts::shared::is_link(&self.root, account)?
+            || model_accounts::selected(&self.root, account)?.credential_source != "dedicated"
+        {
+            return Err(failure("MANAGEMENT_DEDICATED_ACCOUNT_REQUIRED"));
+        }
+        Ok(())
+    }
+    // Initial platform credentials go straight to the existing gateway bootstrap.
+    // They never become management credentials or journal fields.
+    pub fn initialize(&self, owner: &str, request: StartRequest) -> Result<Value> {
+        self.check_owner(owner)?;
+        if request.admin_username.is_none()
+            || request.admin_password.is_none()
+            || self.preflight(&request.account_id, true)? != request.expected_revision
+        {
+            return Err(failure("CONFIG_REVISION_CONFLICT"));
+        }
+        self.service.start(&self.root, &self.resources, request)?;
+        self.execute(br#"{"command":"status"}"#)
+    }
+    pub fn summary(&self) -> Value {
+        let ctx = self.service.context(&self.root);
+        let status = self.service.updates.status();
+        json!({"configRevision":ctx.as_ref().ok().map(|v|v.config_revision),
+            "configError":ctx.as_ref().err().map(|e|e.code),
+            "needsAdmin":ctx.as_ref().ok().map(|v|v.needs_admin),
+            "candidateStartAvailable":ctx.as_ref().is_ok_and(|v|v.candidate_start_available),
+            "updates":status,"relay":self.relay.status().ok().map(|s|s.state)})
+    }
+    pub fn desktop(&self, payload: Value) -> Result<Value> {
+        use Local::*;
+        let op =
+            serde_json::from_value(payload).map_err(|_| failure("MANAGEMENT_REQUEST_INVALID"))?;
+        let root = &self.root;
+        let service = &self.service;
+        let people = &self.people;
+        match op {
+            ConfigSave {
+                request_id,
+                expected_revision,
+                config,
+            } => value(service.save_config(root, request_id, expected_revision, config)?),
+            ServiceContext {} => value(service.context(root)?),
+            ServiceStatus {} => value(service.snapshot()),
+            DiagnosticsRead {} => value(diagnostics::build_report(root, service.snapshot())),
+            ModelLoginStart {} => value(renewal::login_start()?),
+            ModelLoginPoll { login_id } => value(renewal::login_poll(root, &login_id)?),
+            ModelLoginCancel { login_id } => value(renewal::login_cancel(&login_id)?),
+            RuntimeUpdateStatus {} => value(service.updates.status()),
+            RuntimeUpdateCheck {} => {
+                service.updates.request_check();
+                Ok(Value::Null)
+            }
+            RelayStatus {} => value(self.relay.status()?),
+            RelaySave { access } => value(self.relay.save(service, root, access)?),
+            PeopleStatus {} => value(people.status(service, root)?),
+            PeopleLogin {
+                expected_instance_id,
+                username,
+                password,
+            } => value(people.login(
+                service,
+                root,
+                &expected_instance_id,
+                username,
+                Zeroizing::new(password),
+            )?),
+            PeopleLogout {
+                expected_instance_id,
+            } => value(people.logout(service, root, &expected_instance_id)?),
+            PeopleList {
+                expected_instance_id,
+            } => value(people.list(service, root, &expected_instance_id)?),
+            PeopleCreateUser {
+                expected_instance_id,
+                request_id,
+                username,
+            } => value(people.mutate(
+                service,
+                root,
+                &expected_instance_id,
+                &request_id,
+                Mutation::CreateUser { username },
+            )?),
+            PeopleDisableUser {
+                expected_instance_id,
+                request_id,
+                user_id,
+            } => value(people.mutate(
+                service,
+                root,
+                &expected_instance_id,
+                &request_id,
+                Mutation::DisableUser { user_id },
+            )?),
+            PeopleRevokeDevice {
+                expected_instance_id,
+                request_id,
+                device_id,
+            } => value(people.mutate(
+                service,
+                root,
+                &expected_instance_id,
+                &request_id,
+                Mutation::RevokeDevice { device_id },
+            )?),
+            PeoplePairCode {
+                expected_instance_id,
+                request_id,
+                user_id,
+            } => {
+                let target = self.relay.target(root, &expected_instance_id)?;
+                let mut result = people.mutate(
+                    service,
+                    root,
+                    &expected_instance_id,
+                    &request_id,
+                    Mutation::PairCode { user_id },
+                )?;
+                if let Some(pair) = &mut result.pairing {
+                    let error = || failure("OUTCOME_UNKNOWN");
+                    let mut bundle = platform_security::pairing_bundle::Bundle::decode(
+                        pair.connection_code.as_deref().ok_or_else(error)?,
+                    )
+                    .map_err(|_| error())?;
+                    bundle.relay = target;
+                    pair.connection_code = Some(bundle.encode().map_err(|_| error())?);
+                }
+                value(result)
+            }
+        }
+    }
+}

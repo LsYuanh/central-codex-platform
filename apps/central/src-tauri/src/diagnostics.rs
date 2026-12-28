@@ -188,7 +188,7 @@ fn project_metrics(
 
 /// Saves only to the native picker destination. No overwrite, parent creation,
 /// raw error text or partial destination file on an ordinary write failure.
-pub fn write_report(path: &Path, report: &Report) -> config::Result<()> {
+pub fn write_report(path: &Path, report: &impl Serialize) -> config::Result<()> {
     let failed = || config::failure("DIAGNOSTICS_EXPORT_FAILED");
     if !path.is_absolute()
         || path.file_name().is_none()

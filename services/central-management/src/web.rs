@@ -34,6 +34,7 @@ use tokio_rustls::{
 };
 use zeroize::Zeroize;
 const NAMESPACE: &str = "management-web-v1";
+include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 const POLICY: Error = Error("MANAGEMENT_NETWORK_DENIED");
 const TLS: Error = Error("MANAGEMENT_TLS_INVALID");
 const ACCESS: &str = "__Host-yz-access";
@@ -205,7 +206,7 @@ pub async fn run(listener: Option<(TcpListener, Web)>, control: Arc<Control>) {
                     };
                     for (key,value) in [
                         ("cache-control","no-store"),("x-content-type-options","nosniff"),
-                        ("content-security-policy","default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+                        ("content-security-policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
                         ("referrer-policy","no-referrer"),("cross-origin-resource-policy","same-origin")
                     ]{response.headers_mut().insert(key,header::HeaderValue::from_static(value));}
                     response
@@ -241,8 +242,10 @@ fn failure(code: &str) -> Response {
 }
 fn set_cookie(response: &mut Response, name: &str, value: &str, age: u32) -> Result<()> {
     let ttl = if value.is_empty() { 0 } else { age };
-    let cookie =
-        format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={ttl}");
+    let mut cookie = format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict");
+    if age != 0 || value.is_empty() {
+        cookie.push_str(&format!("; Max-Age={ttl}"))
+    }
     response
         .headers_mut()
         .append(header::SET_COOKIE, cookie.parse().map_err(|_| INVALID)?);
@@ -278,6 +281,11 @@ async fn handle(
         return Err(Error("ORIGIN_DENIED"));
     }
     let path = request.uri().path();
+    if method == "GET"
+        && let Some((mime, bytes)) = asset(path)
+    {
+        return Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response());
+    }
     if method == "GET" && path == "/management.js" {
         return Ok((
             [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -348,7 +356,12 @@ async fn handle(
         *response.status_mut() = StatusCode::ACCEPTED
     }
     if let Some(pair) = cookies {
-        set_cookie(&mut response, ACCESS, &pair.access, 900)?;
+        set_cookie(
+            &mut response,
+            ACCESS,
+            &pair.access,
+            if pair.refresh.is_empty() { 0 } else { 900 },
+        )?;
         set_cookie(&mut response, REFRESH, &pair.refresh, 34560000)?;
     }
     Ok(response)

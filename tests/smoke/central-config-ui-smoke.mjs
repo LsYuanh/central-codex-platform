@@ -36,6 +36,18 @@ try {
     }
     let config = {schemaVersion: 1, revision: 1, dataDirectory: '/Users/synthetic/central-data', listen: {host: '0.0.0.0', port: 14522}, clientUrl: 'wss://central.example:14522/ws', tls: {certificateId: 'synthetic-cert'}, runtimePackageId: 'synthetic-package', limits: {maxWorkers: 8, perUserTurns: 2, totalTurns: 8}, shutdown: {graceMs: 10000, forceMs: 5000}};
     window.__TAURI_INTERNALS__ = {invoke: async (cmd, args) => {
+      if(cmd==='central_control'){
+        const {command,path,payload}=args.body;
+        if(command==='desktop')return {ok:true,result:await window.__TAURI_INTERNALS__.invoke('central_'+payload.action,payload)};
+        const running=window.fixture.state==='running';
+        const managementGeneration='test-owner';
+        if(path==='/snapshot')return {ok:true,result:{managementGeneration,business:running?'running':'stopped',
+          instanceId:running?'test-instance':null,cleanupVerified:!running,deviceId:'local',sampledAtMs:Date.now(),metrics:running?metrics():null}};
+        if(path==='/capabilities')return {ok:true,result:{managementGeneration,serviceInstance:running?'test-instance':null,version:1,
+          setup:{needsAdmin:false,configRevision:config.revision,updates:{state:'unsupported'}},management:{startProfile:'approved-default'}}};
+        if(['/admin-devices','/audit'].includes(path))return {ok:true,result:[]};
+      }
+      if (cmd === 'central_relay_status') return {configured:false,state:'disabled'};
       if (cmd === 'central_ui_context') return {dataDirectory: config.dataDirectory, platform: 'darwin', runtimeAvailable: false, reason: 'synthetic'};
       if (cmd === 'central_config_read') return {initialized: true, config};
       if (cmd === 'central_config_validate') return {ok: true};
@@ -66,7 +78,8 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   const output=path.join(root,'target/central-macos/config-ui');
   await mkdir(output,{recursive:true});
-  const live=page.locator('.overview-metrics .runtime-workload');
+  await page.getByRole('button',{name:'Worker 与任务',exact:true}).click();
+  const live=page.locator('.native-panel .runtime-workload');
   await live.getByText('存储写入受阻').waitFor();
   const rendered=await live.innerText();
   assert.match(rendered,/1 分 32 秒/);
@@ -75,10 +88,10 @@ try {
   assert.doesNotMatch(rendered,/SYNTHETIC_CANARY/);
   await live.screenshot({path:path.join(output,'workload-live.png')});
   await page.evaluate(()=>{window.fixture.probe='legacy';});
-  await page.locator('.overview-metrics .runtime-workload-missing').waitFor();
-  assert.equal(await page.locator('.overview-metrics .metric strong').first().innerText(),'3');
+  await page.locator('.native-panel .runtime-workload-missing').waitFor();
+  assert.equal(await page.locator('.stats .metric strong').first().innerText(),'3');
   await page.evaluate(()=>{window.fixture.probe='fresh';});
-  await page.getByRole('button',{name:'设置与诊断',exact:true}).click();
+  await page.getByRole('button',{name:'系统设置',exact:true}).click();
   const report=page.locator('.diagnostics .runtime-workload');
   await report.waitFor();
   await page.locator('.diagnostics-preview summary').click();
@@ -97,12 +110,12 @@ try {
   assert.doesNotMatch(await json.innerText(),/SYNTHETIC_CANARY/);
   console.log('CENTRAL_WORKLOAD_UI_SMOKE_OK live, recovery, legacy, narrow and redacted diagnostic preview.');
   await page.evaluate(()=>{window.fixture.probe='stale';});
-  await page.getByRole('button',{name:'运行概览',exact:true}).click();
-  await page.locator('.overview-metrics-status').getByText(/过期/).waitFor();
+  await page.getByRole('button',{name:'运行总览',exact:true}).click();
+  await page.locator('main').getByText(/过期/).waitFor();
   assert.equal(await live.count(),0);
-  assert.equal(await page.locator('.overview-metrics .metric strong').first().innerText(),'—');
+  assert.equal(await page.locator('.stats .metric strong').first().innerText(),'—');
   await page.evaluate(()=>{window.fixture.probe='fresh';});
-  await page.getByRole('button', {name: '首次配置', exact: true}).click();
+  await page.getByRole('button', {name: '网络与证书', exact: true}).click();
   await page.getByRole('button', {name: /下一步/}).click();
   await page.getByRole('button', {name: /下一步/}).click();
   const save = page.getByRole('button', {name: '保存本机配置', exact: true});
@@ -115,7 +128,7 @@ try {
   await page.getByRole('button', {name: '刷新服务状态', exact: true}).click();
   await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent === '保存本机配置' && !b.disabled));
   await save.click();
-  await page.getByText(/配置未保存。请到运行概览停止服务/).waitFor();
+  await page.getByText(/配置未保存。请到运行总览停止服务/).waitFor();
   assert.equal(await page.getByRole('button', {name: '核对上次保存结果'}).count(), 0);
   assert.equal(await save.isDisabled(), false, 'known rejection must not lock pending save');
   await page.getByRole('button', {name: '重新读取本机配置'}).click();

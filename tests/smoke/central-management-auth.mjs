@@ -25,7 +25,7 @@ try {
     const req = route.request();
     const url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    if (url.pathname === '/') return route.fulfill({contentType:'text/html',body:'<!doctype html><title>QA</title>'});
+    if (url.pathname === '/transport-qa') return route.fulfill({contentType:'text/html',body:'<!doctype html><title>QA</title>'});
     if (url.pathname === '/management/v1/sessions/renew') renewals++;
     const headers = await req.allHeaders();
     const response = await new Promise((resolve,reject) => {
@@ -42,7 +42,7 @@ try {
   });
   async function open() {
     const tab = await context.newPage();
-    await tab.goto(origin);
+    await tab.goto(origin+'/transport-qa');
     await tab.evaluate(async () => {window.api = await import('/management.js');});
     return tab;
   }
@@ -79,6 +79,11 @@ try {
   local('POST','/admin-devices/'+record.deviceId+'/revoke',{});
   await assert.rejects(tab.evaluate(()=>window.api.connect()), /AUTH_REQUIRED/);
   console.log('Browser key, approval, cookie rotation across tabs, operations, logout and revocation passed');
+  if(process.env.CENTRAL_P3_UI==='1'){
+    for(const t of tabs)await t.close();
+    const {verify}=await import('./central-management-ui.mjs');
+    await verify({context,local,origin,password,root});
+  }
 } finally {
   await browser.close();
 }

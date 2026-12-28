@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { invoke } from '@tauri-apps/api/core';
+import { nativeCall as invoke } from './native';
 import { readServiceMetrics, type ServiceMetrics, type ServiceSnapshot } from './service-client';
 
 export type DiagnosticsReport = {

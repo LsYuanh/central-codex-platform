@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { nativeCall } from './native';
-import { invoke } from '@tauri-apps/api/core';
 
 export type ServiceWorkload = {
   queuedRequests:number;oldestWaitMs:number;unconfirmedTurns:number;waitingApprovals:number;
@@ -190,7 +189,7 @@ export async function getServiceSnapshot() { return readServiceSnapshot(await na
 let metricsRead: Promise<ServiceSnapshot> | null = null;
 export function getMetricsSnapshot() {
   if (!metricsRead) {
-    metricsRead = invoke<unknown>('central_service_status').then(readServiceSnapshot).finally(() => { metricsRead = null; });
+    metricsRead = nativeCall<unknown>('central_service_status').then(readServiceSnapshot).finally(() => { metricsRead = null; });
   }
   return metricsRead;
 }

@@ -1,0 +1,329 @@
+/* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial */
+:root {
+  --muted: var(--sub);
+  --canvas: var(--card);
+  --shell: var(--bg);
+}
+#shell {
+  min-height: 100dvh;
+}
+nav > div + div small:first-child {
+  margin-top: 16px;
+}
+.bar .icon {
+  position: relative;
+}
+.native-panel .setup-aside {
+  padding: 20px;
+}
+.native-panel .setup-aside h4 {
+  margin: 16px 0 4px;
+}
+.metric .number {
+  color: var(--ink);
+}
+@media (max-width: 1030px) {
+  .open.slim .rail {
+    width: 224px;
+  }
+  .open.slim .rail :is(span, small, strong, .count, .profile svg) {
+    display: revert;
+  }
+  .open.slim .nav,
+  .open.slim .profile {
+    justify-content: flex-start;
+  }
+  .open.slim nav small {
+    display: block;
+    height: auto;
+    font-size: 12px;
+    background: none;
+  }
+}
+@media (min-width: 1031px) and (max-height: 910px) {
+  .nav {
+    height: 36px;
+    margin: 1px 0;
+  }
+  nav > div + div small:first-child {
+    margin-top: 10px;
+  }
+}
+.find .grow {
+  text-align: left;
+}
+.stack > * {
+  min-width: 0;
+}
+main,
+dialog {
+  overflow-wrap: anywhere;
+}
+.positive {
+  color: var(--ok);
+}
+.error {
+  color: var(--bad);
+}
+.gate {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(ellipse at 50% 12%, var(--hi), transparent 58%);
+}
+.login {
+  width: min(440px, 100%);
+  display: grid;
+  gap: 19px;
+  padding: 36px;
+  box-shadow: 0 12px 50px #2036590b;
+}
+.login .brand {
+  height: auto;
+  padding: 0 0 10px;
+}
+.login .btn,
+.login input[type="password"] {
+  min-height: 44px;
+}
+.login label,
+.login .link {
+  font-size: 14px;
+}
+.proof,
+.detail {
+  background: var(--soft);
+  border-radius: 9px;
+  padding: 14px;
+}
+.proof strong {
+  display: block;
+  font:
+    600 21px/2.1 ui-monospace,
+    monospace;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+input[type="password"] {
+  width: 100%;
+  margin-top: 6px;
+}
+.plot-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: var(--sub);
+}
+.plot-empty svg {
+  height: 26px;
+  width: 26px;
+  color: var(--dim);
+}
+.legends {
+  gap: 22px;
+}
+.legend,
+.metric {
+  --c: var(--blue);
+}
+.legend + span,
+.metric:nth-child(2) {
+  --c: var(--green);
+}
+.metric:nth-child(3) {
+  --c: var(--purple);
+}
+.metric:nth-child(4) {
+  --c: var(--gold);
+}
+.listbtn small {
+  display: block;
+}
+.listbtn b {
+  font-size: 14px;
+  font-weight: 500;
+}
+.listbtn .grow {
+  flex-basis: 100px;
+}
+button.listbtn:hover,
+button.svc:hover {
+  color: var(--accent);
+}
+.banner > .grow {
+  flex-basis: 210px;
+}
+.panel code {
+  font-size: 13px;
+}
+.native-panel {
+  min-width: 0;
+  color: var(--ink);
+  font-size: 14px;
+}
+.native-panel .card,
+.native-panel .setup-aside {
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.native-panel .button.primary {
+  background: #2e63e7;
+  color: #fff;
+  border-color: #2e63e7;
+}
+.native-panel .button.secondary {
+  background: var(--card);
+  border-color: var(--line);
+  color: var(--ink);
+}
+.native-panel :is(input, textarea, select) {
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+}
+.native-panel .button {
+  font-size: 13px;
+  border-radius: 8px;
+}
+.native-panel .setup-layout {
+  gap: 18px;
+}
+.native-panel .page-heading {
+  margin: 14px 0;
+}
+.native-panel .page-heading h2 {
+  font-size: 17px;
+}
+.native-panel .section-title {
+  flex-wrap: wrap;
+}
+.native-panel .inspection-panel:first-child,
+.native-panel .relay-settings {
+  margin-top: 0;
+}
+.native-panel .notice {
+  position: static;
+  display: block;
+  border-radius: 8px;
+  background: var(--hi);
+  width: auto;
+  height: auto;
+  color: var(--accent);
+}
+.native-panel th:last-child {
+  text-align: inherit;
+}
+.native-panel :is(.resource-result, .info-box, .native-config-banner) {
+  background: var(--soft);
+  border-color: var(--line);
+}
+.native-panel .field-hint {
+  font-size: 12px;
+}
+.native-panel .text-button {
+  color: var(--accent);
+}
+.native-panel .stepper li.active,
+.native-panel .stepper li.complete {
+  color: var(--accent);
+}
+[data-theme="dark"] .native-panel :is(h2, h3, h4, span, dt, dd, th, td, summary, pre, label, li, strong, p, code) {
+  color: var(--sub);
+  border-color: var(--line);
+}
+[data-theme="dark"] .native-panel :is(h2, h3, h4, b, strong) {
+  color: var(--ink);
+}
+[data-theme="dark"]
+  .native-panel
+  :is(
+    .large-icon,
+    .stepper span,
+    .badge,
+    .diagnostics-notice,
+    .account-option,
+    .native-config-banner,
+    .diagnostics-preview pre,
+    .inspection-checks li,
+    .account-logo,
+    .runtime-workload dl > div,
+    .people-pair,
+    .management-success,
+    .management-error,
+    .relay-settings [role="status"]
+  ) {
+  background: var(--soft);
+  border-color: var(--line);
+}
+[data-theme="dark"] .native-panel :is(.management-error, .field-error) {
+  color: var(--bad);
+}
+[data-theme="dark"] .native-panel .management-success {
+  color: var(--ok);
+}
+@media (max-width: 800px) {
+  .login {
+    padding: 24px;
+  }
+  .bar .icon,
+  .bar .find,
+  .btn,
+  .nav,
+  .seg button,
+  .native-panel .button {
+    min-height: 44px;
+  }
+  .bar .icon,
+  .bar .find {
+    min-width: 40px;
+    justify-content: center;
+  }
+  .native-panel .setup-layout,
+  .native-panel .field-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .native-panel .setup-aside {
+    display: none;
+  }
+  .native-panel .setup-form {
+    padding: 15px;
+  }
+  .native-panel .stepper {
+    flex-wrap: wrap;
+  }
+  .header .row {
+    gap: 7px;
+  }
+  .listbtn {
+    gap: 8px;
+  }
+}
+@media (max-width: 410px) {
+  .login {
+    padding: 19px;
+  }
+  .bar {
+    gap: 2px;
+  }
+  .bar .sep {
+    display: none;
+  }
+  .banner {
+    padding: 12px;
+  }
+  .header .actions {
+    flex-wrap: wrap;
+  }
+  .metric .row {
+    font-size: 13px;
+    gap: 6px;
+  }
+}

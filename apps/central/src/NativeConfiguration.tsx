@@ -63,7 +63,7 @@ export function NativeConfiguration({ draft, management, onOverview }: { draft: 
   return <section className="native-configuration">
     <h3>保存到本机配置文件</h3><p className="field-hint">配置将由桌面 App 独立保存。保存后可检查环境，不会创建用户库或启动服务。</p>
     {!nativeAvailable ? <div className="info-box"><p>浏览器只能保存草稿。本机配置与运行检查请在中央管理桌面 App 中操作。</p></div> : <>
-      {saveBlock && <div className="info-box" role="status"><div><p>{saveBlock}</p><div className="button-row"><button className="button secondary" onClick={onOverview}>前往运行概览</button><button className="button secondary" disabled={statusBusy} onClick={() => void refreshService()}>{statusBusy ? "正在读取状态…" : "刷新服务状态"}</button></div></div></div>}
+      {saveBlock && <div className="info-box" role="status"><div><p>{saveBlock}</p><div className="button-row"><button className="button secondary" onClick={onOverview}>前往运行总览</button><button className="button secondary" disabled={statusBusy} onClick={() => void refreshService()}>{statusBusy ? "正在读取状态…" : "刷新服务状态"}</button></div></div></div>}
       <fieldset disabled={!!management.busy || !!management.pending || !management.loaded || management.conflict}>
         <ResourceSelection clientUrl={draft.clientUrl.trim()} certificateId={certificateId} packageId={packageId} onCertificate={setCertificateId} onPackage={setPackageId} onBusy={setResourceBusy} />
         <p className="field-hint">保存会记录所选资源的引用。服务启动前仍需完成全部运行条件检查。</p>
@@ -78,7 +78,7 @@ export function NativeConfiguration({ draft, management, onOverview }: { draft: 
 }
 
 const checkLabels = { package: "中央运行包", system: "操作系统", port: "监听地址与端口", tls: "服务器证书", directory: "中央数据目录", isolation: "用户进程隔离" };
-export function RuntimeInspectionPanel({ management, onConfigure }: { management: CentralManagement; onConfigure: () => void }) {
+export function RuntimeInspectionPanel({ management, onConfigure, showFeedback=true }: { showFeedback?:boolean; management: CentralManagement; onConfigure: () => void }) {
   return <section className="card inspection-panel">
     <div className="section-title"><h2>启动前检查</h2><button className="button secondary" disabled={!nativeAvailable || !management.config || !!management.busy || !!management.pending || management.conflict} onClick={() => void management.inspect()}>{management.busy === "inspect" ? "正在检查…" : "检查本机环境"}</button></div>
     <p className="section-description">检查已保存的本机配置。单项检查通过不代表中央服务或模型已经可用。</p>
@@ -89,6 +89,6 @@ export function RuntimeInspectionPanel({ management, onConfigure }: { management
       <div className="inspection-checks">{management.inspection.checks.map(check => <div className="inspection-check" key={check.component}><div><strong>{checkLabels[check.component]}</strong><span className={`check-state ${check.state}`}>{check.state === "passed" ? "通过" : check.state === "failed" ? "需处理" : "未检查"}</span></div><p>{check.message ?? "此项检查未提供详细说明。"}</p></div>)}</div>
       <p className="page-footnote">检查于 {new Date(management.inspection.inspectedAt).toLocaleString("zh-CN", { hour12: false })} · 仅对应配置版本 {management.inspection.configRevision}；地址或环境变化后需重新检查。</p>
     </> : management.config && <p className="field-hint">尚无本次检查结果。</p>}
-    <ManagementFeedback management={management} />
+    {showFeedback && <ManagementFeedback management={management} />}
   </section>;
 }
