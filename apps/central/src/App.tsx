@@ -166,6 +166,8 @@ function Workspace({
     canStart =
       ["stopped", "failed"].includes(s.business) &&
       s.cleanupVerified &&
+      !["prepared", "aborted"].includes(c.migration?.phase ?? "") &&
+      (!c.backups?.restore || c.backups.restore.phase === "review") &&
       !s.monitor?.recovery.locked &&
       !s.monitor?.recovery.due;
   const available = !r.expired && (started || canStart);
@@ -256,6 +258,24 @@ function Workspace({
   const details = (
     <section className="panel pad">
       <h2>启动条件</h2>
+      {c.migration && (
+        <p className="mt">
+          迁移 ·{" "}
+          {
+            {
+              prepared: "已保全，等待本机确认",
+              ready: "等待首次手动启动",
+              opened: "已提交首次启动，须保留新增写入",
+              aborted: "已中止，禁止启动",
+            }[c.migration.phase]
+          }
+        </p>
+      )}
+      {c.backups?.restore && c.backups.restore.phase !== "review" && (
+        <button className="btn mt" onClick={() => jump("db")}>
+          恢复尚未结束 · 核对限制
+        </button>
+      )}
       {(
         [
           [
@@ -573,14 +593,20 @@ function Workspace({
               </>
             )}
             {page === "users" &&
-              (local ? (
-                <div className="native-panel">
+              (local ||
+              (c.gateway?.platformAdministration &&
+                devices.some((d) => d.deviceId === s.deviceId && d.platform)) ? (
+                <div className="native-panel" key={s.instanceId}>
                   <PeopleManagement onGoOverview={() => jump("home")} />
                 </div>
               ) : (
                 hint(
-                  "需验证平台管理员",
-                  "当前管理授权不包含业务用户权限。请在中央机 App 使用原平台管理员登录，创建用户、发放配对码或撤销设备。",
+                  "平台用户管理",
+                  s.business !== "running"
+                    ? "请启动业务服务后再查看用户和设备。"
+                    : !c.gateway?.platformAdministration
+                      ? "当前运行包未提供受管平台权限。请核对受信版本。"
+                      : "请在本机「用户与设备」验证平台管理员，再到「管理授权」关联此浏览器。",
                   "server",
                 )
               ))}
@@ -641,6 +667,18 @@ function Workspace({
             )}
             {page === "settings" && (
               <>
+                <section className="panel pad stack">
+                  <h2>后台服务与救援</h2>
+                  <p>
+                    管理服务在线 · {c.httpsListening ? "内网管理已监听" : "本机管理"} · 业务重启后等待手动启动
+                  </p>
+                  {c.migration && <p>迁移保全编号 {c.migration.archive}</p>}
+                  <p className="sub">
+                    {local
+                      ? "系统注册和迁移须在中央机离线执行。先停止业务并核对清理，再停止管理服务，使用 rescue-status 检查中断记录。"
+                      : "系统注册、迁移与紧急恢复由中央机管理员操作。"}
+                  </p>
+                </section>
                 <section className="panel pad stack">
                   <h2>外观与工作台</h2>
                   <div className="between wrap">

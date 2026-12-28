@@ -4,6 +4,20 @@ import {test} from 'node:test';
 import {createHash} from 'node:crypto';
 import {validateReleaseArtifact} from '../../scripts/release/runtime-release-artifact.mjs';
 
+import {draft} from '../../scripts/release/runtime-rollback-draft.mjs';
+test('rollback binds a reviewed source, target and independent release sequence',()=>{
+  const prior={...descriptor,schemaVersion:1,hostProtocol:'central-runtime-update/v2',package:{...descriptor.package,platform:'darwin',architecture:'aarch64'}};
+  const current={...prior,sequence:124,archiveSha256:'b'.repeat(64)};
+  const review={sequence:125,sourceCommit:commit,from:current.archiveSha256,to:sha,currentSequence:124,previousSequence:123,
+    historyRead:true,appendAndReopen:true,revocationPreserved:true,controllerIsolation:true,evidenceSha256:'c'.repeat(64)};
+  const candidate=draft(current,prior,review,archive);
+  assert.equal(candidate.descriptor.rollbackFrom.sequence,124);
+  assert.throws(()=>validateReleaseArtifact({...candidate.report,rollbackEvidence:undefined},candidate.descriptor,archive,commit),/REVIEW_REQUIRED/);
+  for(const change of [{sequence:124},{appendAndReopen:false},{from:sha},{previousSequence:120},{controllerIsolation:false}]){
+    assert.throws(()=>draft(current,prior,{...review,...change},archive));
+  }
+  assert.throws(()=>draft(current,prior,review,Buffer.from('other')));
+});
 const archive=Buffer.from('synthetic runtime archive');
 const sha=createHash('sha256').update(archive).digest('hex'),commit='a'.repeat(40);
 const report={status:'validated',sourceCommit:commit,latestVersion:'0.159.2',releaseTag:'runtime-0.159.2-123',archiveSha256:sha};

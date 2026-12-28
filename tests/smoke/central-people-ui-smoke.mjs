@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {stripTypeScriptTypes} from 'node:module';
 const source=readFileSync(new URL('../../apps/central/src/people-client.ts',import.meta.url),'utf8');
-const nativeImport="import { nativeCall } from './native';";
-assert(source.includes(nativeImport),'fixture must replace exactly the native dependency');
-const isolated=source.replace(nativeImport,"const nativeCall = async () => { throw Error('NATIVE_CALL_FORBIDDEN_IN_DTO_FIXTURE'); };");
+const nativeImport="import {nativeAvailable, nativeCall as invokePeople} from './native';";
+const webImport="import {change} from './management.js';";
+assert(source.includes(nativeImport)&&source.includes(webImport),'fixture must replace both transports');
+const isolated=source.replace(nativeImport,"const nativeAvailable=false,invokePeople = async () => { throw Error('NATIVE_CALL_FORBIDDEN_IN_DTO_FIXTURE'); };")
+  .replace(webImport,"export const sent=[]; export const responses=[]; const change=async (path,body)=>{ sent.push([path,body]);return responses.shift() };");
 const dto=await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(isolated,{mode:'strip'})).toString('base64')}`);
 const now=Date.now(), instance='0123456789abcdef0123456789abcdef';
 const admin={id:'admin-qa',username:'admin-qa',role:'admin',disabled:false,loginMode:'password'};
@@ -15,6 +17,11 @@ const user={id:'user-qa',username:'user-qa',role:'user',disabled:false,loginMode
 const status={instanceId:instance,serviceState:'running',authenticated:true,admin,expiresAt:now+60000};
 const device={id:'device-qa',userId:user.id,name:'Synthetic QA device',revoked:false,online:true,createdAt:now-1000,lastSeenAt:null,authMode:'device-token-v1'};
 const inventory={instanceId:instance,users:[admin,user],devices:[device]};
+dto.responses.push(status,inventory);
+assert.equal((await dto.peopleStatus()).admin.id,admin.id);
+assert.equal((await dto.peopleList(instance)).devices[0].id,device.id);
+await assert.rejects(dto.peopleLogin(instance,'never','sent'),{code:'MAPPING_REQUIRED'});
+assert.deepEqual(dto.sent,[['/people/status',{}],['/people/list',{expectedInstanceId:instance}]]);
 let count=0;
 function check(name,fn){fn();count++;console.log(`PASS ${name}`);}
 check('public session retains only public identity',()=>{

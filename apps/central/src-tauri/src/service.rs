@@ -288,16 +288,11 @@ impl Service {
         if current.as_ref().is_some_and(|s| s.pending) {
             return Err(failure("RECONCILE_REQUIRED"));
         }
-        let previous_sequence = current
-            .as_ref()
-            .map(|s| runtime_updates::authenticate(&s.active).map(|d| d.sequence))
-            .transpose()
-            .map_err(failure)?;
-        if !runtime_updates::newer_release(
+        if !runtime_updates::eligible(
             &descriptor,
+            current.as_ref(),
+            Some(&config.runtime_package_id),
             &self.updates.status().current_version,
-            previous_sequence,
-            runtime_package::service_update_sequence_floor(&config.runtime_package_id),
         )
         .map_err(failure)?
         {
@@ -681,7 +676,7 @@ impl Service {
         if config.revision != request.expected_revision {
             return Err(failure("CONFIG_REVISION_CONFLICT"));
         }
-        if self.headless {
+        if self.headless && !update_validation {
             // A candidate owner must not implicitly restore a legacy host's data.
             if runtime_updates::selection(app_data)
                 .map_err(failure)?

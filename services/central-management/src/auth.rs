@@ -89,11 +89,11 @@ pub fn cleanup(db: &Connection) -> Result<()> {
 pub fn devices(db: &Connection) -> Result<Value> {
     rows(
         db,
-        "SELECT id,phrase,created,state FROM devices ORDER BY created DESC",
+        "SELECT id,phrase,created,state,EXISTS(SELECT 1 FROM platform_grants WHERE device=devices.id) FROM devices ORDER BY created DESC",
         [],
         |r| {
             Ok(json!({
-                "deviceId":r.get::<_,String>(0)?,"phrase":r.get::<_,Option<String>>(1)?,
+                "platform":r.get::<_,bool>(4)?,"deviceId":r.get::<_,String>(0)?,"phrase":r.get::<_,Option<String>>(1)?,
                 "createdAt":r.get::<_,i64>(2)?,"state":r.get::<_,String>(3)?
             }))
         },

@@ -50,6 +50,9 @@ try {
   if (process.argv.length !== 2) throw Error("P6 requires the full suite");
   await import("./verify-central-p5.mjs");
   report.completed.push("P1-P5 regression");
+  run(process.execPath, ["tests/smoke/central-service-plan.mjs"], 30000);
+  run(process.execPath, ["tests/smoke/central-managed-grants.mjs"], 30000);
+  report.completed.push("Service registration plans and gateway grants");
   run(process.execPath, ["tests/smoke/restore-worker-snapshot.test.mjs"], 120000);
   report.completed.push("Worker relocation and negative cases");
   const seconds = Number(process.env.CENTRAL_P6_SECONDS ?? 20);

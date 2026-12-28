@@ -3,6 +3,7 @@ mod archive;
 mod auth;
 mod control;
 mod ipc;
+mod migration;
 mod monitor;
 #[cfg(windows)]
 mod scm;
@@ -60,6 +61,29 @@ fn command() -> Outcome {
         return Err("ABSOLUTE_ROOT_REQUIRED");
     }
     match (arg(0)?, args.len()) {
+        (mode @ ("migration-check" | "migration-prepare" | "rescue-status"), 4 | 5)
+        | (mode @ ("migration-commit" | "migration-abort" | "rescue-update"), 5 | 6) => {
+            let mut host = Host::open(root.clone(), PathBuf::from(&args[2]), arg(3)?.to_owned())
+                .map_err(|e| e.code)?;
+            let confirmed = matches!(
+                mode,
+                "migration-commit" | "migration-abort" | "rescue-update"
+            );
+            let confirm = if confirmed { Some(arg(4)?) } else { None };
+            let web = args
+                .get(if confirmed { 5 } else { 4 })
+                .and_then(|v| v.to_str());
+            let profile = web
+                .map(|id| web::settings(&root, id, &mut host).map(|w| w.account))
+                .transpose()
+                .map_err(|e| e.0)?
+                .flatten();
+            println!(
+                "{}",
+                migration::run(&root, host, mode, confirm, profile).map_err(|e| e.0)?
+            );
+            return Ok(());
+        }
         ("backup-target", 3) => {
             archive::provision(&root, Path::new(arg(2)?)).map_err(|e| e.0)?;
             println!("BACKUP_TARGET_READY");

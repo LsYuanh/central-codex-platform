@@ -31,7 +31,7 @@ async function send(path, body) {
     options.body = JSON.stringify(body);
     options.headers = {'Content-Type': 'application/json', 'X-YZ-CSRF': csrf};
   }
-  options.signal = AbortSignal.timeout(path === '/checks' ? 60000 : 10000);
+  options.signal = AbortSignal.timeout(path === '/checks' || path.startsWith('/people/') ? 70000 : 10000);
   const response = await fetch(prefix + path, options);
   const data = await response.json();
   if (!response.ok || !data.ok) throw problem(data.code || 'INVALID_RESPONSE', response.status);

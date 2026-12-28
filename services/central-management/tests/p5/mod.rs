@@ -63,6 +63,66 @@ fn job(root: &Path, action: &str, args: Value, expected: &str) {
     panic!("operation timeout")
 }
 #[test]
+fn interrupted_restore_survives_owner_restart_and_rebuilds_from_preservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let base = tmp.path().to_path_buf();
+    #[cfg(target_os = "macos")]
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("app");
+    let data = base.join("data");
+    let (ok, net) = invoke("network", &root, json!({"mode":"direct"}));
+    assert!(ok);
+    fixture(&root, &data, &base.join("vault"));
+    let first = start(&root, &net);
+    let make = |request: &str, archive: Value| {
+        let generation = api(&root, "/snapshot", Value::Null, true)["owner"].clone();
+        json!({"requestId":request,"expectedRevision":1,"expectedServiceInstance":null,
+            "managementGeneration":generation,"archive":archive,"confirm":archive})
+    };
+    job(&root, "backup", make("snapshot", Value::Null), "succeeded");
+    let status = || api(&root, "/capabilities", Value::Null, true)["backups"].clone();
+    let target = status()["items"][0]["id"].clone();
+    job(&root, "drill", make("drill", target.clone()), "succeeded");
+    fs::write(data.join("history-new"), "most recent").unwrap();
+    job(&root, "stage", make("stage", target), "succeeded");
+    let review = status()["restore"]["id"].clone();
+    drop(first);
+    // Simulate a committed write intent and a partially moved directory.
+    let db = rusqlite::Connection::open(root.join("management-owner-v1/control.sqlite")).unwrap();
+    db.execute("UPDATE restore_review SET phase='writing'", [])
+        .unwrap();
+    drop(db);
+    fs::rename(data.join("history-new"), base.join("partial")).unwrap();
+    let _second = start(&root, &net);
+    assert_eq!(status()["restore"]["phase"], "writing");
+    assert_eq!(
+        api(
+            &root,
+            "/backups/backup",
+            make("blocked", Value::Null),
+            false
+        ),
+        "RESTORE_BLOCKED"
+    );
+    job(
+        &root,
+        "release",
+        make("too-early", review.clone()),
+        "failed",
+    );
+    job(&root, "undo", make("recover", review), "succeeded");
+    assert_eq!(
+        fs::read_to_string(data.join("history-new")).unwrap(),
+        "most recent"
+    );
+    assert!(status()["restore"].is_null());
+    assert_eq!(
+        api(&root, "/snapshot", Value::Null, true)["business"],
+        "stopped"
+    );
+}
+#[test]
 fn private_snapshot_rehearsal_and_revocation_survive_restart() {
     let temp = tempfile::tempdir().unwrap();
     #[cfg(windows)]
@@ -155,17 +215,116 @@ fn private_snapshot_rehearsal_and_revocation_survive_restart() {
         "new writes"
     );
     assert_eq!(fs::read_to_string(&auth).unwrap(), state.to_string());
+    let restore = status()["restore"]["id"].clone();
+    let confirmed = |request: &str| {
+        let mut v = make(request);
+        v["archive"] = restore.clone();
+        v["confirm"] = restore.clone();
+        v
+    };
+    fs::write(data.join("new.json"), "stale").unwrap();
+    job(&root, "install", confirmed("stale"), "failed");
+    fs::write(data.join("new.json"), "new writes").unwrap();
+    job(&root, "install", confirmed("install"), "succeeded");
+    assert_eq!(status()["restore"]["phase"], "sealed");
+    assert_eq!(
+        api(&root, "/backups/backup", make("blocked"), false),
+        "RESTORE_BLOCKED"
+    );
+    assert!(!data.join("new.json").exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&auth).unwrap()).unwrap(),
+        merged
+    );
+    job(&root, "undo", confirmed("undo"), "succeeded");
+    assert_eq!(
+        fs::read_to_string(data.join("new.json")).unwrap(),
+        "new writes"
+    );
+    assert!(status()["restore"].is_null());
+    let mut again = make("stage2");
+    again["archive"] = json!(id);
+    again["confirm"] = json!(id);
+    job(&root, "stage", again, "succeeded");
+    let next = status()["restore"]["id"].clone();
+    let args = |req: &str| {
+        let mut args = make(req);
+        args["archive"] = next.clone();
+        args["confirm"] = next.clone();
+        args
+    };
+    job(&root, "install", args("switch"), "succeeded");
+    job(&root, "release", args("release"), "succeeded");
+    assert!(status()["restore"].is_null());
+    assert!(!data.join("new.json").exists());
     blob[20] ^= 1;
     fs::write(path, blob).unwrap();
     drill["requestId"] = json!("damage");
     job(&root, "drill", drill, "failed");
     drop(host);
-    let _second = start(&root, &net);
+    let second = start(&root, &net);
     let after = status();
-    assert_eq!(after["items"].as_array().unwrap().len(), 2);
-    assert_eq!(after["items"][1]["invalid"], true);
+    assert_eq!(after["items"].as_array().unwrap().len(), 3);
+    assert_eq!(after["items"][2]["invalid"], true);
     assert_eq!(
         api(&root, "/snapshot", Value::Null, true)["business"],
         "stopped"
+    );
+    let offline = |action: &str, confirm: Option<&str>, ok: bool| {
+        let mut c = Command::new(EXE);
+        c.arg(action).arg(&root).arg(&root).arg(&net);
+        if let Some(id) = confirm {
+            c.arg(id);
+        }
+        let out = c.output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{action} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if ok {
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        } else {
+            json!(
+                String::from_utf8(out.stderr)
+                    .unwrap()
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap()
+            )
+        }
+    };
+    assert_eq!(
+        offline("migration-prepare", None, false),
+        "MANAGEMENT_LOCK_UNAVAILABLE"
+    );
+    drop(second);
+    let proof = offline("migration-prepare", None, true);
+    assert_eq!(proof["phase"], "prepared");
+    assert_eq!(offline("migration-prepare", None, true), proof);
+    let archive = proof["archive"].as_str();
+    assert_eq!(
+        offline("migration-commit", archive, false),
+        "PROFILE_UNAVAILABLE"
+    );
+    fs::write(data.join("new.json"), "new changes").unwrap();
+    assert_eq!(
+        offline("migration-abort", archive, false),
+        "MIGRATION_CHANGED"
+    );
+    fs::remove_file(data.join("new.json")).unwrap();
+    assert_eq!(
+        offline("migration-abort", archive, true)["phase"],
+        "aborted"
+    );
+    assert_eq!(
+        offline("rescue-status", None, true)["migration"]["phase"],
+        "aborted"
+    );
+    assert_eq!(
+        offline("rescue-update", Some("invalid"), false),
+        "MIGRATION_BLOCKED"
     );
 }

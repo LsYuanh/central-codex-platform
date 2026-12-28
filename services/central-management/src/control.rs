@@ -15,6 +15,7 @@ use std::{
 };
 
 mod backups;
+mod platform;
 mod recovery;
 pub struct Control {
     monitor: Mutex<crate::monitor::Monitor>,
@@ -90,6 +91,10 @@ fn lookup(
 fn reserve(db: &Connection, actor: &str, request: &str, fp: &str, action: &str) -> Result<String> {
     if !valid_id(request) {
         return Err(INVALID);
+    }
+    crate::migration::permit(db, action)?;
+    if !matches!(action, "undo" | "release" | "drill" | "stop") && backups::blocked(db)? {
+        return Err(Error("RESTORE_BLOCKED"));
     }
     if matches!(action, "start" | "initialize" | "recover")
         && recovery::status(db, now())?["locked"] == true
@@ -230,6 +235,11 @@ impl Control {
             Some("desktop") => {
                 let payload = data["payload"].take();
                 let action = payload["action"].as_str().ok_or(INVALID)?.to_string();
+                if action == "config_save" {
+                    let db = self.db.lock().map_err(|_| STORAGE)?;
+                    crate::migration::permit(&db, "config_save")?;
+                    if backups::blocked(&db)?||db.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE state IN ('running','waiting'))",[],|r|r.get::<_,bool>(0))?{return Err(Error("RESTORE_BLOCKED"))}
+                }
                 let logged = matches!(
                     action.as_str(),
                     "config_save"
@@ -253,7 +263,17 @@ impl Control {
                 if logged {
                     log("requested")?
                 }
+                let disable = payload["userId"]
+                    .as_str()
+                    .filter(|_| action == "people_disable_user")
+                    .map(String::from);
                 let result = self.host.desktop(payload).map_err(|e| Error(e.code));
+                if let Some(user) = disable
+                    && result.is_ok()
+                {
+                    let db = self.db.lock().map_err(|_| STORAGE)?;
+                    platform::invalidate(&db, &user)?;
+                }
                 if logged {
                     log(result.as_ref().err().map_or("ok", |e| e.0))?
                 }
@@ -315,6 +335,16 @@ impl Control {
         path: &str,
         body: Value,
     ) -> Result<Reply> {
+        if method == "POST" {
+            if let Source::Browser(c, _) = &source
+                && let Some(action) = path.strip_prefix("/people/")
+            {
+                return self.platform_request(c, action, body);
+            }
+            if matches!(&source, Source::Local) && path == "/local/platform" {
+                return self.bind_platform(body);
+            }
+        }
         let mut db = self.db.lock().map_err(|_| STORAGE)?;
         let tx = db.transaction()?;
         auth::cleanup(&tx)?;
@@ -369,8 +399,11 @@ impl Control {
                     let mut caps = self.host.capabilities();
                     caps["version"] = json!(1);
                     caps["setup"] = self.host.summary();
+                    caps["gateway"]["platformAdministration"] =
+                        json!(self.host.supports_platform());
                     caps["backups"] = backups::status(&tx)?;
                     caps["versions"] = self.versions();
+                    caps["migration"] = crate::migration::status(&tx)?;
                     if actor == "local" {
                         caps["accountId"] = json!(profile);
                         caps["profilePinned"] = json!(self.profile.is_some());
@@ -423,9 +456,14 @@ impl Control {
                     audit(&tx, &actor, event, if active { "on" } else { "off" }, "")?;
                     backups::status(&tx)?
                 }
-                ("POST", ["", "backups", action @ ("backup" | "drill" | "stage")])
-                    if *action != "stage" || actor == "local" =>
-                {
+                (
+                    "POST",
+                    [
+                        "",
+                        "backups",
+                        action @ ("backup" | "drill" | "stage" | "install" | "release" | "undo"),
+                    ],
+                ) if matches!(*action, "backup" | "drill") || actor == "local" => {
                     event = action;
                     let fp = hash(&format!("{action}/{body}"));
                     let args: backups::Job = parse(body)?;
@@ -697,7 +735,7 @@ impl Control {
         }
         if matches!(
             data["command"].as_str(),
-            Some("backup" | "daily" | "stage" | "drill")
+            Some("backup" | "daily" | "stage" | "drill" | "install" | "release" | "undo")
         ) {
             return self.run_backup(data);
         }
@@ -719,6 +757,13 @@ impl Control {
                 )
                 .map_err(|e| Error(e.code));
         }
+        if data["command"] == "start" {
+            crate::migration::admit(
+                &self.db,
+                &self.host,
+                data["accountId"].as_str().ok_or(INVALID)?,
+            )?;
+        }
         self.native(data)
     }
     fn record(&self, op: &str, action: &str, value: &Result<Value>) -> Result<()> {
@@ -727,7 +772,10 @@ impl Control {
             Ok(s) => {
                 let state = match (action, s["business"].as_str()) {
                     ("drill", _) if s["offlineVerified"] == true => "succeeded",
-                    ("backup" | "stage" | "daily", Some("running" | "stopped")) => "succeeded",
+                    (
+                        "backup" | "stage" | "daily" | "install" | "release" | "undo",
+                        Some("running" | "stopped"),
+                    ) => "succeeded",
                     ("start" | "recover" | "activate" | "pause" | "resume", Some("running"))
                     | ("stop", Some("stopped"))
                         if action != "stop" || s["cleanupVerified"] == true =>
@@ -745,7 +793,10 @@ impl Control {
         let tx = db.transaction()?;
         let actor:String=tx.query_row("UPDATE operations SET state=?,code=?,instance=coalesce(?,instance),updated=? WHERE id=? RETURNING actor",
             params![state,code,instance,now(),op],|r|r.get(0))?;
-        if matches!(action, "backup" | "daily" | "stage" | "drill") {
+        if matches!(
+            action,
+            "backup" | "daily" | "stage" | "drill" | "install" | "release" | "undo"
+        ) {
             tx.execute(
                 "UPDATE backup_plan SET failed=?",
                 [state == "failed" || state == "needs-review"],

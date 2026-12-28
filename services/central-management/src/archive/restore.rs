@@ -43,7 +43,7 @@ pub(super) fn reconcile(old: &Value, mut current: Value) -> Result<Value> {
     }
     Ok(current)
 }
-fn inspect(path: &Path, depth: usize) -> Result<usize> {
+pub(super) fn inspect(path: &Path, depth: usize) -> Result<usize> {
     if depth > 65 {
         return Err(UNSAFE);
     }
@@ -99,6 +99,18 @@ fn inspect(path: &Path, depth: usize) -> Result<usize> {
     }
     Ok(histories)
 }
+pub(super) fn merge_auth(path: &Path, data: &Path) -> Result<()> {
+    let state = reconcile(&auth(&path.join(AUTH))?, auth(&data.join(AUTH))?)?;
+    let bytes = Zeroizing::new(serde_json::to_vec(&state).map_err(|_| IO)?);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path.join(AUTH))
+        .map_err(|_| IO)?;
+    f.write_all(&bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| IO)
+}
 impl Vault {
     // No business process is started. The scratch tree is never registered
     // as a runtime and cannot execute notifications, tools or schedules.
@@ -152,17 +164,7 @@ impl Vault {
         {
             return Err(REVIEW);
         }
-        let state = reconcile(&auth(&path.join(AUTH))?, auth(&data.join(AUTH))?)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(&state).map_err(|_| IO)?);
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path.join(AUTH))
-            .map_err(|_| IO)?;
-        f.write_all(&bytes)
-            .and_then(|_| f.sync_all())
-            .map_err(|_| IO)?;
-        drop(f);
+        merge_auth(&path, data)?;
         inspect(&path, 0)?;
         fs::rename(&path, self.path.join(&name)).map_err(|_| IO)?;
         Ok(name)

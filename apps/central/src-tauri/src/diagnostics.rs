@@ -229,6 +229,7 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot {
+            authority: None,
             runtime_updates_supported: false,
             account_updates_supported: false,
             connection_updates_supported: false,

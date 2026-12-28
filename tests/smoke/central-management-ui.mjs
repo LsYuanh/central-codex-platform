@@ -200,6 +200,19 @@ export async function verify({ context, local, origin, password, root }) {
         await app.tab.getByText("已完成", { exact: true }).first().waitFor({ timeout: 15000 });
         const review = local("GET", "/audit").find((e) => e.result === "review-only");
         assert.match(review.target, /^review-[0-9a-f]{32}$/);
+        for (const action of ["切换恢复数据", "撤回恢复"]) {
+          await click(app.tab, action);
+          const confirm = app.tab.getByRole("button", { name: "确认" + action, exact: true });
+          assert.ok(await confirm.isDisabled());
+          await app.tab.getByLabel(/输入复查编号末六位/).fill(review.target.slice(-6));
+          await confirm.click();
+          if (action === "切换恢复数据") {
+            await app.tab.getByText("恢复已切换 · 启动受限").waitFor({ timeout: 15000 });
+            await app.tab.screenshot({ path: join(output, "sealed.png") });
+          } else
+            await app.tab.getByText("恢复已切换 · 启动受限").waitFor({ state: "detached", timeout: 15000 });
+        }
+        assert.equal(local("GET", "/capabilities").backups.restore, null);
         const dir = join(dirname(root), "vault", review.target);
         const restored = new PlatformAuth(join(dir, "platform-auth.json"));
         assert.equal(restored.bearer("Bearer " + keep.deviceToken).userId, user.id);

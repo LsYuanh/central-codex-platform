@@ -34,6 +34,13 @@ pub(super) fn next_day(at: i64) -> i64 {
     let today = (at + 8 * 3600).div_euclid(86400) * 86400 - 5 * 3600;
     if today > at { today } else { today + 86400 }
 }
+pub(super) fn blocked(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM restore_review WHERE phase!='review')",
+        [],
+        |r| r.get(0),
+    )?)
+}
 pub(super) fn status(db: &Connection) -> Result<Value> {
     let Some(mut v)=db.query_row("SELECT due,overdue,failed FROM backup_plan",[],|r|Ok(json!({
         "configured":true,"due":r.get::<_,Option<i64>>(0)?,"overdue":r.get::<_,bool>(1)?,"failed":r.get::<_,bool>(2)?
@@ -49,6 +56,10 @@ pub(super) fn status(db: &Connection) -> Result<Value> {
         db.query_row("SELECT hold,destination FROM backup_plan", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
+    v["restore"]=db.query_row("SELECT review,archive,preserved,phase,revision,source_hash!=staged_hash FROM restore_review",[],|r|Ok(json!({
+        "id":r.get::<_,String>(0)?,"archive":r.get::<_,String>(1)?,"preserved":r.get::<_,String>(2)?,
+        "phase":r.get::<_,String>(3)?,"revision":r.get::<_,u64>(4)?,"different":r.get::<_,bool>(5)?
+    }))).optional()?.unwrap_or(Value::Null);
     v["active"] = json!(active);
     v["stayStopped"] = json!(hold.is_some() && hold == active);
     v["freeBytes"] = json!(crate::monitor::free_bytes(Path::new(&destination)));
@@ -106,6 +117,18 @@ impl Control {
             return Err(Error("BACKUP_NOT_CONFIGURED"));
         }
         let mut job = json!({"command":action,"instance":s["instanceId"],"owner":s["owner"],"revision":config.revision,"archive":args.archive});
+        if matches!(action, "install" | "release" | "undo") {
+            let review = args.archive.as_deref().ok_or(INVALID)?;
+            if !valid_id(review)
+                || !review.starts_with("review-")
+                || args.confirm.as_deref() != Some(review)
+                || s["business"] != "stopped"
+                || s["cleanupVerified"] != true
+            {
+                return Err(INVALID);
+            }
+            return Ok(job);
+        }
         if matches!(action, "stage" | "drill") {
             let archive = args.archive.as_deref().ok_or(INVALID)?;
             if !valid_id(archive) || action == "stage" && args.confirm.as_deref() != Some(archive) {
@@ -163,6 +186,10 @@ impl Control {
         if self.host.backup_config().map_err(|e| Error(e.code))? != config {
             return Err(Error("CONFIG_REVISION_CONFLICT"));
         }
+        if matches!(action, "install" | "release" | "undo") {
+            vault.cutover(&self.db, &config, &self.versions(), archive, action)?;
+            return self.snapshot();
+        }
         let kind = match action {
             "stage" => "preserve",
             "daily" => "daily",
@@ -175,8 +202,7 @@ impl Control {
         }
         if action == "stage" {
             let name = vault.stage(archive, key, &config, &self.versions())?;
-            let db = self.db.lock().map_err(|_| STORAGE)?;
-            audit(&db, "local", "stage", "review-only", &name)?;
+            vault.register(&self.db, &config, &self.versions(), &name, archive, &saved)?;
         }
         drop(lease);
         drop(guard);
@@ -222,6 +248,9 @@ impl Control {
             tx.execute("UPDATE backup_plan SET due=?,overdue=1", [next_day(at)])?;
             audit(&tx, "system", "daily", "BACKUP_OVERDUE", "")?;
             tx.commit()?;
+            return Ok(());
+        }
+        if blocked(&tx)? {
             return Ok(());
         }
         let s = self.snapshot()?;

@@ -93,7 +93,7 @@ impl Host {
         else {
             return Value::Null;
         };
-        json!({"id":format!("{}-{}",descriptor.sequence,descriptor.archive_sha256),"version":descriptor.version})
+        json!({"id":format!("{}-{}",descriptor.sequence,descriptor.archive_sha256),"rollback":descriptor.rollback_from.is_some(),"version":descriptor.version})
     }
     pub fn versions(&self) -> Value {
         let config = self.backup_config().ok();
@@ -108,6 +108,7 @@ impl Host {
             .and_then(|s| crate::runtime_updates::authenticate(&s.active).ok());
         json!({"baseline":config.map(|c|c.runtime_package_id),"selected":active.as_ref().map(|a|&a.package["id"]),
             "sequence":active.map(|a|a.sequence),"appServer":self.service.updates.status().current_version,
+            "pendingCheckpoint":selected.as_ref().filter(|s|s.pending).map(|s|&s.backup_id),
             "pending":selected.is_some_and(|s|s.pending)})
     }
     pub fn backup_config(&self) -> Result<crate::config::CentralConfig> {
@@ -180,13 +181,43 @@ impl Host {
             "candidateStartAvailable":ctx.as_ref().is_ok_and(|v|v.candidate_start_available),
             "updates":status,"relay":self.relay.status().ok().map(|s|s.state)})
     }
+    pub fn supports_platform(&self) -> bool {
+        let s = self.service.snapshot();
+        s.state == State::Running && s.authority.is_some()
+    }
+    pub fn mapped_people(
+        &self,
+        actor: &str,
+        admin: &str,
+        instance: &str,
+        payload: Value,
+    ) -> Result<Value> {
+        if !matches!(
+            payload["action"].as_str(),
+            Some(
+                "people_status"
+                    | "people_list"
+                    | "people_create_user"
+                    | "people_disable_user"
+                    | "people_pair_code"
+                    | "people_revoke_device"
+            )
+        ) {
+            return Err(failure("MANAGEMENT_REQUEST_INVALID"));
+        }
+        let mapped =
+            crate::people::People::mapped(&self.service, &self.root, instance, actor, admin)?;
+        self.desktop_as(payload, &mapped)
+    }
     pub fn desktop(&self, payload: Value) -> Result<Value> {
+        self.desktop_as(payload, &self.people)
+    }
+    fn desktop_as(&self, payload: Value, people: &crate::people::People) -> Result<Value> {
         use Local::*;
         let op =
             serde_json::from_value(payload).map_err(|_| failure("MANAGEMENT_REQUEST_INVALID"))?;
         let root = &self.root;
         let service = &self.service;
-        let people = &self.people;
         match op {
             ConfigSave {
                 request_id,

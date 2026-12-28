@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { client, explain, labels, type Dashboard, type Device, type Operation } from "./client";
 import { nativeAvailable, nativeCall } from "./native";
 import { states, type Readings } from "./Overview";
+import { peopleStatus, peopleMessage } from "./people-client";
 import { Icon, go } from "./visual";
 
 export function Modal({ title, close, children }: { title: string; close: () => void; children: ReactNode }) {
@@ -30,6 +31,62 @@ export function Modal({ title, close, children }: { title: string; close: () => 
       </div>
       <div className="body">{children}</div>
     </dialog>
+  );
+}
+
+function PlatformGrant({ device, data, done }: { device: Device; data: Dashboard; done: () => void }) {
+  const [busy, set] = useState(false),
+    [error, fail] = useState("");
+  const q = useQuery({
+    queryKey: ["grant", device.deviceId, data.snap.instanceId],
+    queryFn: peopleStatus,
+    enabled: !device.platform && !!data.caps.gateway?.platformAdministration,
+    staleTime: 0,
+    retry: false,
+  });
+  const admin = q.data?.admin;
+  async function submit() {
+    set(true);
+    fail("");
+    try {
+      await client.change(
+        "/local/platform",
+        device.platform
+          ? { deviceId: device.deviceId, remove: true }
+          : { deviceId: device.deviceId, instanceId: data.snap.instanceId, adminId: admin?.id },
+      );
+      done();
+    } catch (e) {
+      fail(explain(e));
+    } finally {
+      set(false);
+    }
+  }
+  return (
+    <div className="detail stack">
+      <b>平台用户管理</b>
+      <p>
+        {device.platform
+          ? "解除关联会保留此浏览器的运维权限。"
+          : admin
+            ? "将允许此浏览器以 " +
+              admin.username +
+              " 的权限管理用户、发码和撤销设备。停用该管理员会撤销浏览器授权。"
+            : "需运行支持关联的业务包，并先在「用户与设备」登录平台管理员。"}
+      </p>
+      {q.error && <p role="alert">{peopleMessage(q.error)}</p>}
+      {error && <p role="alert">{error}</p>}
+      <button
+        className="btn"
+        disabled={
+          busy ||
+          (!device.platform && (!admin || q.data?.instanceId !== data.snap.instanceId || q.isFetching))
+        }
+        onClick={submit}
+      >
+        {device.platform ? "解除平台关联" : "确认关联平台管理员"}
+      </button>
+    </div>
   );
 }
 
@@ -75,7 +132,10 @@ export function Devices({ data, reload }: { data: Dashboard; reload: () => void 
               <b>
                 浏览器 · {d.deviceId.slice(0, 8)} {d.deviceId === data.snap.deviceId ? "（当前）" : ""}
               </b>
-              <small>申请于 {new Date(d.createdAt * 1000).toLocaleString()}</small>
+              <small>
+                {d.platform ? "已关联平台管理员 · " : ""}申请于{" "}
+                {new Date(d.createdAt * 1000).toLocaleString()}
+              </small>
             </div>
             <span className={"tag " + (d.state === "trusted" ? "good" : "warning")}>
               {d.state === "trusted" ? "已授权" : d.state === "pending" ? "待审批" : "等待首次登录"}
@@ -136,6 +196,16 @@ export function Devices({ data, reload }: { data: Dashboard; reload: () => void 
             </>
           ) : (
             <>
+              {nativeAvailable && target.state === "trusted" && (
+                <PlatformGrant
+                  device={target}
+                  data={data}
+                  done={() => {
+                    set(undefined);
+                    reload();
+                  }}
+                />
+              )}
               <p>撤销将终止该浏览器的会话。再次使用时需重新申请。不会关闭中央服务。</p>
               <div className="foot">
                 <button className="btn danger" disabled={busy} onClick={() => act("revoke")}>
@@ -499,7 +569,9 @@ export function Activate({
   }
   return (
     <section className="panel pad">
-      <h2>已校验候选版本 · {data.caps.candidate?.version}</h2>
+      <h2>
+        {data.caps.candidate?.rollback ? "已授权兼容回退" : "已校验候选版本"} · {data.caps.candidate?.version}
+      </h2>
       <p className="mt">
         请先配置快照目标，再到服务管理暂停准入，等待网关确认空闲。切换前将创建并回读加密快照。
       </p>
@@ -519,6 +591,9 @@ export function Activate({
             {readings.metrics?.activeTurns ?? "未知"}
             。仅在网关确认空闲后断开连接，重启耗时取决于备份和启动验证。
           </p>
+          {target.rollback && (
+            <p>仅回退到签名指定的上一程序包，保留最新业务数据。验证失败时使用本次停服检查点恢复。</p>
+          )}
           <p>开放新连接前验证失败会尝试回退。开放后不会自动覆盖新数据。</p>
           {error && (
             <p role="alert" className="error">
@@ -530,7 +605,7 @@ export function Activate({
             disabled={!ready || busy || !!error || data.snap.instanceId !== frozen.snap.instanceId}
             onClick={apply}
           >
-            确认切换受信版本
+            {target.rollback ? "确认兼容回退" : "确认切换受信版本"}
           </button>
         </Modal>
       )}

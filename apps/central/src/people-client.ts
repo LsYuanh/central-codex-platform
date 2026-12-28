@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-import { nativeCall } from './native';
+import {nativeAvailable, nativeCall as invokePeople} from './native';
+import {change} from './management.js';
+async function nativeCall<T>(command:string,timeout:number,body:Record<string,unknown>={}):Promise<T>{
+  if(nativeAvailable)return invokePeople<T>(command,timeout,body);
+  const action=command.replace(/^central_people_/,'');
+  if(!['status','list','create_user','disable_user','pair_code','revoke_device'].includes(action))throw {code:'MAPPING_REQUIRED'};
+  try{return await change('/people/'+action,body) as T}
+  catch(error){if(!(error as {code?:string})?.code||typeof (error as {code?:unknown}).code!=='string')throw {code:'OUTCOME_UNKNOWN'};throw error}
+}
 
 export type PublicUser = { id: string; username: string; role: 'admin' | 'user'; disabled: boolean; loginMode: 'password' | 'pairing-only' };
 export type PublicDevice = { id: string; userId: string; name: string; revoked: boolean; online: boolean; createdAt: number | null; lastSeenAt: number | null; authMode: 'device-token-v1' | 'legacy-mtls-v1' };
@@ -69,6 +77,9 @@ export function peopleCode(cause: unknown): string {
 export function peopleOutcomeUnknown(cause: unknown) { return ['OUTCOME_UNKNOWN', 'OPERATION_TIMEOUT', 'PEOPLE_PROTOCOL_INVALID', 'PEOPLE_REQUEST_FAILED', 'REQUEST_ID_CONFLICT', 'REQUEST_EXPIRED'].includes(peopleCode(cause)); }
 export function peopleMessage(cause: unknown): string {
   const messages: Record<string, string> = {
+    MAPPING_REQUIRED:'请在中央机的管理授权中为此浏览器关联平台管理员。',
+    MAPPING_UNAVAILABLE:'运行包或配置已变化。请核对平台权限与当前业务版本。',
+    MAPPING_DISABLED:'平台管理员已失效，需重新授权。',
     RELAY_NOT_READY: '公网中继尚未就绪，请到运行概览检查连接状态后再生成配对码。',
     RELAY_STORAGE_FAILED: '公网中继配置读取失败，请检查本机配置。',
     OUTCOME_UNKNOWN: '操作结果尚未确认。请刷新核对，不要重复提交。',

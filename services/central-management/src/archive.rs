@@ -17,6 +17,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod cutover;
+pub(crate) use cutover::digest;
 mod restore;
 #[cfg(test)]
 mod tests;

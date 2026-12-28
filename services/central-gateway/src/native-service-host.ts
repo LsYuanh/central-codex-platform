@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 // Only an explicitly selected, owned stdio controller can bootstrap this mode.
 // No network control endpoint and no credential files are created here.
+import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {readFileSync} from 'node:fs';
@@ -15,6 +16,12 @@ const protocol='central-service-host/v1';
 const record=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const fields=(v:Record<string,unknown>,names:string[])=>Object.keys(v).every(key=>names.includes(key));
 export class NativeServiceHost {
+  // Fresh for every owned child. Only the private controller pipe carries it.
+  readonly #authority = randomBytes(32).toString('hex');
+  acceptsController(proof:unknown){
+    return typeof proof==='string' && /^[0-9a-f]{64}$/.test(proof)
+      && timingSafeEqual(Buffer.from(proof),Buffer.from(this.#authority));
+  }
   // Undefined means not yet delivered by the native owner, null means LAN only.
   connection:RelayTarget|null|undefined;
   readonly config:CentralConfig;
@@ -94,7 +101,7 @@ export class NativeServiceHost {
     }
     const frame=JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event,...(event==='ready'?{listening:true}:{}),...(code?{code}:{})})+'\n';
     const capability=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'accountUpdatesReady'})+'\n':'';
-    const updates=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'runtimeUpdatesReady'})+'\n':'';
+    const updates=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'runtimeUpdatesReady',authority:this.#authority})+'\n':'';
     const connection=event==='ready'?JSON.stringify({method:'central/service',protocol,instanceId:this.instanceId,event:'connectionUpdatesReady'})+'\n':'';
     return new Promise<void>((done,reject)=>process.stdout.write(frame+capability+updates+connection,error=>error?reject(Error('SERVICE_CONTROLLER_CLOSED')):done()));
   }

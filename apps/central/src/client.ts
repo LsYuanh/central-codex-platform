@@ -9,6 +9,7 @@ import {
 } from "./service-client";
 
 export type Device = {
+  platform?: boolean;
   deviceId: string;
   phrase: string | null;
   createdAt: number;
@@ -121,7 +122,16 @@ type Capabilities = {
     pending: boolean;
     appServer: string;
   };
+  migration?: { phase: "prepared" | "ready" | "opened" | "aborted"; archive: string } | null;
   backups?: {
+    restore?: {
+      id: string;
+      archive: string;
+      preserved: string;
+      phase: "review" | "writing" | "sealed" | "undoing";
+      revision: number;
+      different: boolean;
+    } | null;
     active?: string | null;
     stayStopped?: boolean;
     freeBytes?: number | null;
@@ -134,12 +144,13 @@ type Capabilities = {
   version: number;
   managementGeneration: string;
   serviceInstance: string | null;
+  gateway?: { platformAdministration: boolean };
   ownerEnabled: boolean;
   httpsListening: boolean;
   accountId?: string;
   profilePinned?: boolean;
   canInitializeOwner?: boolean;
-  candidate?: { version: string; id: string } | null;
+  candidate?: { rollback?: boolean; version: string; id: string } | null;
   management: { startProfile: string | null; stop: boolean };
   setup: {
     configRevision: number | null;
@@ -187,6 +198,8 @@ export const labels: Record<Snapshot["business"], string> = {
 export const time = (at: number) => new Date(at * 1000).toLocaleTimeString("zh-CN", { hour12: false });
 const errors: Record<string, string> = {
   PASSWORD_POLICY: "口令至少 12 个字符，最多 256 字节。",
+  MAPPING_REQUIRED: "尚未关联平台管理员。",
+  MAPPING_UNAVAILABLE: "请检查业务包能力与关联的配置修订。",
   OWNER_STATE_CONFLICT: "所有者已存在，请刷新后核对。",
   UPDATE_CANDIDATE_CHANGED: "候选包已变化，请重新检查版本。",
   SERVICE_UPDATE_BUSY: "仍有任务，未切换版本。请核对空闲状态。",
@@ -207,6 +220,10 @@ const errors: Record<string, string> = {
   CONFIG_INVALID: "请在本机完成数据目录、证书和运行包配置。",
   ADMIN_AUTH_REQUIRED: "请在本机首次启动时建立平台管理员。",
   OPERATION_UNKNOWN: "尚未找到原请求。请核对服务状态和审计，避免重复提交。",
+  MIGRATION_BLOCKED: "迁移保护已生效。请由本机管理员核对迁移阶段。",
+  MIGRATION_CHANGED: "迁移基线发生变化，请保留两份资料并核对最新写入。",
+  RESTORE_CHANGED: "资料、复查副本或版本已有变化。保持停服，核对审计记录后再操作。",
+  RESTORE_BLOCKED: "恢复尚未结束。请在中央机的备份与恢复中完成核对或撤回。",
   BACKUP_NOT_CONFIGURED: "请由中央机管理员预置独立的私有备份目录。",
   BACKUP_STOP_FIRST: "请先安全停止业务，核对进程清理结果后再试。",
   BACKUP_NOT_IDLE: "准入、空闲或存储状态不符合要求，请核对服务管理。",

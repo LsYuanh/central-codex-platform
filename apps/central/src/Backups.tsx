@@ -10,12 +10,21 @@ import { version } from "../package.json";
 const date = (at: number) => new Date(at * 1000).toLocaleString("zh-CN", { hour12: false });
 const size = (v: number) => (v >= 1048576 ? (v / 1048576).toFixed(1) + " MiB" : Math.ceil(v / 1024) + " KiB");
 const kinds: Record<string, string> = {
+  migration: "迁移保全",
   daily: "日计划",
   manual: "手动",
   update: "升级前",
   preserve: "恢复前保全",
 };
-const labels = { backup: "创建备份", stage: "恢复预检", drill: "隔离演练", schedule: "备份计划" };
+const labels = {
+  backup: "创建备份",
+  stage: "恢复预检",
+  drill: "隔离演练",
+  schedule: "备份计划",
+  install: "切换恢复数据",
+  undo: "撤回恢复",
+  release: "解除启动限制",
+};
 type Intent = { action: keyof typeof labels; snap: Dashboard; item?: Archive };
 
 export function Backups({
@@ -37,6 +46,7 @@ export function Backups({
     [input, type] = useState(""),
     [busy, work] = useState(false),
     [error, fail] = useState("");
+  const review = plan?.restore;
   const ready = !!plan?.configured && !r.expired && !!caps.setup.configRevision;
   const canStop =
     r.stopped ||
@@ -55,7 +65,9 @@ export function Backups({
     (intent.snap.snap.managementGeneration !== snap.managementGeneration ||
       intent.snap.snap.instanceId !== snap.instanceId ||
       intent.snap.caps.setup.configRevision !== caps.setup.configRevision ||
-      intent.snap.caps.backups?.due !== plan?.due);
+      intent.snap.caps.backups?.due !== plan?.due ||
+      intent.snap.caps.backups?.restore?.id !== review?.id ||
+      intent.snap.caps.backups?.restore?.phase !== review?.phase);
   async function run() {
     if (!intent || busy || changed) return;
     const { action, item } = intent,
@@ -72,8 +84,8 @@ export function Backups({
           managementGeneration,
           expectedServiceInstance: snap.instanceId,
           expectedRevision: caps.setup.configRevision,
-          archive: item?.id,
-          confirm: action === "stage" ? item?.id : undefined,
+          archive: switching ? review?.id : item?.id,
+          confirm: switching ? review?.id : action === "stage" ? item?.id : undefined,
         });
         remember(requestId);
       }
@@ -94,8 +106,54 @@ export function Backups({
   }
   const item = intent?.item,
     action = intent?.action;
+  const switching = action === "install" || action === "release" || action === "undo";
+  const blocked = !!review && review.phase !== "review";
   return (
     <>
+      {review && (
+        <section className="panel pad stack">
+          <h2>
+            {review.phase === "review"
+              ? "待核对恢复副本"
+              : review.phase === "sealed"
+                ? "恢复已切换 · 启动受限"
+                : "恢复未完成 · 启动受限"}
+          </h2>
+          <p className="sub">
+            复查编号 {review.id}
+            <br />
+            来源 {review.archive}
+            <br />
+            保全 {review.preserved}
+          </p>
+          <p>
+            {review.different
+              ? "副本与原目录有差异。请逐项核对快照之后的会话、配对和撤销记录。"
+              : "两份资料摘要一致。"}
+          </p>
+          {local ? (
+            <div className="between wrap">
+              {(review.phase === "review"
+                ? (["install"] as const)
+                : review.phase === "sealed"
+                  ? (["undo", "release"] as const)
+                  : (["undo"] as const)
+              ).map((x) => (
+                <button
+                  key={x}
+                  className="btn"
+                  disabled={!ready || !r.stopped || busy || review.revision !== caps.setup.configRevision}
+                  onClick={() => choose(x)}
+                >
+                  {labels[x]}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="sub">请在中央机管理 App 中核对和处理。</p>
+          )}
+        </section>
+      )}
       <section className="panel pad stack">
         <div className="between wrap">
           <div>
@@ -104,7 +162,11 @@ export function Backups({
               {plan?.configured ? "已预置私有目标 · 独立密钥加密 · 写入后完整回读" : "尚未配置私有目标"}
             </p>
           </div>
-          <button className="btn primary" disabled={!ready || !canStop} onClick={() => choose("backup")}>
+          <button
+            className="btn primary"
+            disabled={blocked || !ready || !canStop}
+            onClick={() => choose("backup")}
+          >
             创建备份
           </button>
         </div>
@@ -243,7 +305,26 @@ export function Backups({
               快照 {item.id} · {date(item.created)} · {size(item.bytes)}
             </p>
           )}
-          {action === "schedule" ? (
+          {switching && review ? (
+            <>
+              <p>
+                {action === "install"
+                  ? "原资料将移至保留目录，当前业务切换到复查版本。快照之后的新增内容将不再可见，浏览器的平台授权将清除。切换后仍禁止启动。"
+                  : action === "undo"
+                    ? "将使用恢复前保全副本重建原资料，完成后保持停止。"
+                    : "核对无误后允许手动启动。解除后将不能直接撤回，新增写入需要单独保全。"}
+              </p>
+              <label className="restore-confirm">
+                输入复查编号末六位 {review.id.slice(-6)} 确认
+                <input
+                  maxLength={6}
+                  autoComplete="off"
+                  value={input}
+                  onChange={(e) => type(e.target.value)}
+                />
+              </label>
+            </>
+          ) : action === "schedule" ? (
             <p>
               {enabled
                 ? "暂停后将不再自动创建快照。已有快照保留。"
@@ -293,6 +374,7 @@ export function Backups({
               !ready ||
               busy ||
               changed ||
+              (switching && (!local || !r.stopped || input !== review?.id.slice(-6))) ||
               (action === "backup" && !canStop) ||
               (action === "stage" && (!r.stopped || input !== item?.id.slice(-6)))
             }

@@ -161,16 +161,20 @@ pub fn provision(root: &Path, input: &[u8]) -> Result<String> {
     let root = central_management::config::resource_root(root, true).map_err(|_| STORAGE)?;
     private::create(&root, NAMESPACE, input).map_err(|_| STORAGE)
 }
-pub async fn bind(
-    root: &Path,
-    id: &str,
-    host: &mut central_management::Host,
-) -> Result<(TcpListener, Web)> {
+pub fn settings(root: &Path, id: &str, host: &mut central_management::Host) -> Result<Web> {
     let bytes = private::load(root, NAMESPACE, id).map_err(|_| STORAGE)?;
     let web = parse_web(&bytes)?;
     let url = url::Url::parse(&web.origin).map_err(|_| POLICY)?;
     host.reserve_management_origin(url.domain().ok_or(POLICY)?, web.addr.port())
         .map_err(|e| Error(e.code))?;
+    Ok(web)
+}
+pub async fn bind(
+    root: &Path,
+    id: &str,
+    host: &mut central_management::Host,
+) -> Result<(TcpListener, Web)> {
+    let web = settings(root, id, host)?;
     let listener = TcpListener::bind(web.addr)
         .await
         .map_err(|_| Error("MANAGEMENT_BIND_FAILED"))?;

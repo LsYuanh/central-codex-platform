@@ -11,6 +11,10 @@ CREATE TABLE IF NOT EXISTS devices (
     id TEXT PRIMARY KEY, pubkey BLOB UNIQUE NOT NULL, phrase TEXT, created INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','approved','trusted'))
 );
+CREATE TABLE IF NOT EXISTS platform_grants (
+ device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+ admin TEXT NOT NULL, revision INTEGER NOT NULL, granted INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS challenges (
     nonce TEXT PRIMARY KEY, device TEXT REFERENCES devices ON DELETE CASCADE, purpose TEXT, expires INTEGER
 );
@@ -42,6 +46,15 @@ INSERT OR IGNORE INTO recovery(singleton) VALUES(1);
 CREATE TABLE IF NOT EXISTS backup_plan (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), destination TEXT NOT NULL, marker TEXT NOT NULL,
  hold TEXT, due INTEGER, overdue INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS migration (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), archive TEXT NOT NULL, fingerprint TEXT NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN ('prepared','ready','opened','aborted')), profile TEXT
+);
+CREATE TABLE IF NOT EXISTS restore_review (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), review TEXT NOT NULL, archive TEXT NOT NULL, preserved TEXT NOT NULL,
+ revision INTEGER NOT NULL, source_hash TEXT NOT NULL, staged_hash TEXT NOT NULL, version TEXT NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN ('review','writing','sealed','undoing'))
 );
 CREATE TABLE IF NOT EXISTS archives (
  id TEXT PRIMARY KEY, kind TEXT NOT NULL, created INTEGER NOT NULL, revision INTEGER NOT NULL,

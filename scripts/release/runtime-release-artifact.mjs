@@ -6,6 +6,17 @@ import {createHash} from 'node:crypto';
 export function validateReleaseArtifact(report, descriptor, archive, expectedCommit) {
   if(report.status!=='validated')throw Error('RUNTIME_NOT_VALIDATED');
   if(!/^[a-f0-9]{40}$/.test(expectedCommit??'')||report.sourceCommit!==expectedCommit)throw Error('RUNTIME_SOURCE_MISMATCH');
+  const grant=descriptor.rollbackFrom, review=report.rollbackEvidence;
+  if(grant!==undefined||review!==undefined){
+    if(!grant||!review||grant.dataCompatible!==true||!Number.isSafeInteger(grant.sequence)||
+       grant.sequence!==review.currentSequence||grant.sequence>=descriptor.sequence||
+       !Number.isSafeInteger(review.previousSequence)||review.previousSequence<=0||review.previousSequence>=grant.sequence||
+       review.sourceCommit!==expectedCommit||review.sequence!==descriptor.sequence||
+       !/^[a-f0-9]{64}$/.test(review.from)||grant.archiveSha256!==review.from||review.from===review.to||
+       review.to!==descriptor.archiveSha256||review.historyRead!==true||review.appendAndReopen!==true||
+       review.revocationPreserved!==true||review.controllerIsolation!==true||
+       !/^[a-f0-9]{64}$/.test(review.evidenceSha256??''))throw Error('ROLLBACK_REVIEW_REQUIRED');
+  }
   const version=report.latestVersion;
   if(!/^\d+\.\d+\.\d+$/.test(version??'')||!Number.isSafeInteger(descriptor.sequence)||descriptor.sequence<=0||
     report.releaseTag!==`runtime-${version}-${descriptor.sequence}`||descriptor.version!==version||descriptor.package?.version!==version||

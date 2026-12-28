@@ -1636,7 +1636,7 @@ const httpHandler = async (request: IncomingMessage, response: ServerResponse) =
       void clientUpdates.serve(request,response,url); return;
     } catch(error) {writeJson(response,error instanceof UpdateDeviceBusy?409:401,error instanceof UpdateDeviceBusy?{error:"UPDATE_DEVICE_BUSY",reason:error.reason}:{error:"AUTH_REQUIRED"});return;}
   }
-  if(auth && url.pathname.startsWith("/auth/")){void auth.http(request,response);return;}
+  if(auth && url.pathname.startsWith("/auth/")){void auth.http(request,response,nativeService?.acceptsController(request.headers['x-yz-controller']));return;}
   if (url.pathname === "/healthz") {
     writeJson(response, 200, {
       ok: !auditFailed,

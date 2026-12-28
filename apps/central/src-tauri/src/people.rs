@@ -416,6 +416,12 @@ impl Transport {
             .post(url)
             .header("content-type", "application/json")
             .body(Body::sized(Cursor::new(bytes), length));
+        if let Some(key) = checked(service, &self.instance)?.authority {
+            let mut header =
+                HeaderValue::from_str(&key.0).map_err(|_| failure("PEOPLE_PROTOCOL_INVALID"))?;
+            header.set_sensitive(true);
+            request = request.header("x-yz-controller", header);
+        }
         if let Some(access) = access {
             let raw = Zeroizing::new(format!("Bearer {access}"));
             let mut header =
@@ -453,6 +459,7 @@ impl Transport {
         if !success || !envelope.ok {
             return Err(failure(match envelope.error.as_deref() {
                 Some("AUTH_REQUIRED" | "REFRESH_REUSED" | "INVALID_LOGIN") => "ADMIN_AUTH_REQUIRED",
+                Some("MAPPING_DISABLED") => "MAPPING_DISABLED",
                 Some("RATE_LIMITED") => "RATE_LIMITED",
                 Some("SESSION_LIMIT") => "SESSION_LIMIT",
                 Some("REQUEST_ID_CONFLICT") => "REQUEST_ID_CONFLICT",
@@ -533,6 +540,52 @@ impl People {
             *session = Some(accept_login(response, expected)?);
         }
         Ok(transport)
+    }
+    pub(crate) fn mapped(
+        service: &Service,
+        root: &Path,
+        expected: &str,
+        actor: &str,
+        admin: &str,
+    ) -> Result<Self> {
+        if checked(service, expected)?.authority.is_none()
+            || !identifier(admin)
+            || actor.len() != 32
+            || !actor.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(failure("MAPPING_UNAVAILABLE"));
+        }
+        let transport = Transport::new(service.management_target(root, expected)?)?;
+        let handle = Zeroizing::new(format!("mapped:{actor}:{admin}"));
+        #[derive(Deserialize)]
+        struct Identity {
+            user: PublicUser,
+        }
+        let who: Identity = transport.post(
+            service,
+            "/auth/me",
+            &serde_json::json!({}),
+            Some(&handle),
+            false,
+        )?;
+        if !valid_user(&who.user)
+            || who.user.id != admin
+            || who.user.disabled
+            || who.user.role != Role::Admin
+        {
+            return Err(failure("MAPPING_DISABLED"));
+        }
+        // This request-local handle cannot refresh or authenticate on its own.
+        Ok(Self {
+            session: Mutex::new(Some(Session {
+                instance_id: expected.into(),
+                access: Secret(handle),
+                refresh: Secret(Zeroizing::new(String::new())),
+                expires_at: now() + 60000,
+                admin: who.user,
+            })),
+            clear_requested: AtomicBool::new(false),
+        })
     }
     pub fn status(&self, service: &Service, app_data: &Path) -> Result<Status> {
         let mut session = self.lock(service)?;

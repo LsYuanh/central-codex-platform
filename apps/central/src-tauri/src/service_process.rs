@@ -162,6 +162,8 @@ pub enum State {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    #[serde(skip)]
+    pub(crate) authority: Option<Authority>,
     pub connection_updates_supported: bool,
     pub runtime_updates_supported: bool,
     pub account_updates_supported: bool,
@@ -186,6 +188,13 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Authority(pub Zeroizing<String>);
+impl std::fmt::Debug for Authority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[private]")
+    }
+}
 type Shared = Arc<Mutex<Snapshot>>;
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -450,6 +459,7 @@ impl ServiceProcess {
             forced_stop: false,
             failure_code: None,
             metrics: None,
+            authority: None,
             runtime_updates_supported: false,
         }));
         let (commands, receiver) = mpsc::channel();
@@ -476,6 +486,7 @@ impl ServiceProcess {
         state.state = State::Starting;
         state.account_updates_supported = false;
         state.connection_updates_supported = false;
+        state.authority = None;
         state.runtime_updates_supported = false;
         state.instance_id = Some(instance_id.clone());
         state.cleanup_verified = false;
@@ -623,7 +634,7 @@ fn stop_frame(instance_id: &str) -> Zeroizing<Vec<u8>> {
 enum Event {
     ModelProxyRefreshRequested(String),
     ConnectionUpdatesReady,
-    RuntimeUpdatesReady,
+    RuntimeUpdatesReady(Option<Authority>),
     AccountUpdatesReady,
     Ready,
     Stopped,
@@ -669,7 +680,15 @@ fn control_event(line: &[u8], instance_id: &str) -> Option<Event> {
         "failed" => Some(Event::Failed),
         "connectionUpdatesReady" => Some(Event::ConnectionUpdatesReady),
         "accountUpdatesReady" => Some(Event::AccountUpdatesReady),
-        "runtimeUpdatesReady" => Some(Event::RuntimeUpdatesReady),
+        "runtimeUpdatesReady" => {
+            let key = value
+                .get("authority")
+                .and_then(|s| s.as_str())
+                .filter(|s| s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit()));
+            Some(Event::RuntimeUpdatesReady(
+                key.map(|s| Authority(Zeroizing::new(s.into()))),
+            ))
+        }
         "accountUpdated" => value
             .get("updateId")
             .and_then(|v| v.as_str())
@@ -964,8 +983,11 @@ fn supervise(
                             });
                             proxy_lookup = Some(receive);
                         }
-                        Event::RuntimeUpdatesReady if ready => {
-                            update(state, generation, |s| s.runtime_updates_supported = true);
+                        Event::RuntimeUpdatesReady(key) if ready => {
+                            update(state, generation, |s| {
+                                s.runtime_updates_supported = true;
+                                s.authority = key
+                            });
                         }
                         Event::ConnectionUpdatesReady if ready => {
                             update(state, generation, |s| s.connection_updates_supported = true);

@@ -35,7 +35,15 @@ pub(crate) struct Envelope {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RollbackFrom {
+    sequence: u64,
+    archive_sha256: String,
+    data_compatible: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Descriptor {
+    pub rollback_from: Option<RollbackFrom>,
     pub schema_version: u32,
     pub version: String,
     pub sequence: u64,
@@ -696,6 +704,63 @@ pub(crate) fn prune(app_data: &Path, selected: &Selection) -> Result<()> {
 
 // A signed rebuild may keep the upstream version while changing gateway/Harness
 // behavior. Its monotonic sequence, rather than only SemVer, identifies it.
+// A rollback is itself a new signed release. The older manifest alone
+// never authorizes reusing its program against a newer data directory.
+fn compatible(
+    d: &Descriptor,
+    active: &Descriptor,
+    previous: &Descriptor,
+    baseline: &str,
+    floor: u64,
+) -> Result<bool> {
+    let grant = d.rollback_from.as_ref().ok_or("UPDATE_REPLAY_DENIED")?;
+    if !grant.data_compatible
+        || grant.sequence != active.sequence
+        || grant.archive_sha256 != active.archive_sha256
+        || d.sequence <= active.sequence
+        || d.sequence <= floor
+        || previous.sequence <= floor
+        || previous.sequence >= active.sequence
+        || d.package != previous.package
+        || d.archive_sha256 != previous.archive_sha256
+        || d.archive_bytes != previous.archive_bytes
+        || d.version != previous.version
+        || d.archive_sha256 == active.archive_sha256
+        || version(&d.version).ok_or("UPDATE_DESCRIPTOR_INVALID")?
+            < version(baseline).ok_or("UPDATE_CHANNEL_INVALID")?
+    {
+        return Err("UPDATE_REPLAY_DENIED");
+    }
+    require_proxy_protocol(previous)?;
+    require_proxy_protocol(d)?;
+    Ok(true)
+}
+pub(crate) fn eligible(
+    d: &Descriptor,
+    current: Option<&Selection>,
+    baseline: Option<&str>,
+    installed: &str,
+) -> Result<bool> {
+    let floor = baseline
+        .map(runtime_package::service_update_sequence_floor)
+        .unwrap_or(0);
+    let active = current.map(|s| authenticate(&s.active)).transpose()?;
+    if d.rollback_from.is_none() {
+        return newer_release(d, installed, active.map(|a| a.sequence), floor);
+    }
+    let s = current
+        .filter(|s| !s.pending && Some(s.baseline_id.as_str()) == baseline)
+        .ok_or("UPDATE_REPLAY_DENIED")?;
+    let active = active.ok_or("UPDATE_REPLAY_DENIED")?;
+    if d.sequence == active.sequence && d.archive_sha256 == active.archive_sha256 {
+        return Ok(false);
+    }
+    let previous = authenticate(s.previous.as_ref().ok_or("UPDATE_REPLAY_DENIED")?)?;
+    let base = baseline
+        .and_then(runtime_package::service_version)
+        .ok_or("UPDATE_REPLAY_DENIED")?;
+    compatible(d, &active, &previous, &base, floor)
+}
 pub(crate) fn newer_release(
     d: &Descriptor,
     current: &str,
@@ -748,7 +813,35 @@ mod tests {
         }
     }
     fn descriptor() -> Descriptor {
-        Descriptor{schema_version:1,version:"0.156.1".into(),sequence:1,host_protocol:"central-runtime-update/v1".into(),archive_url:"https://github.com/LsYuanh/central-codex-platform/releases/download/runtime-0.156.1-1/runtime.tar.gz".into(),archive_bytes:10,archive_sha256:"a".repeat(64),package:serde_json::json!({"id":"runtime-one","version":"0.156.1","platform":"darwin","architecture":"aarch64"})}
+        Descriptor{rollback_from:None,schema_version:1,version:"0.156.1".into(),sequence:1,host_protocol:"central-runtime-update/v1".into(),archive_url:"https://github.com/LsYuanh/central-codex-platform/releases/download/runtime-0.156.1-1/runtime.tar.gz".into(),archive_bytes:10,archive_sha256:"a".repeat(64),package:serde_json::json!({"id":"runtime-one","version":"0.156.1","platform":"darwin","architecture":"aarch64"})}
+    }
+    #[test]
+    fn program_only_rollback_requires_exact_chain_and_new_authorization() {
+        let mut prev = descriptor();
+        prev.host_protocol = "central-runtime-update/v2".into();
+        let mut active = descriptor();
+        active.version = "0.158.0".into();
+        active.sequence = 2;
+        active.archive_sha256 = "b".repeat(64);
+        let mut d = descriptor();
+        d.sequence = 3;
+        d.host_protocol = prev.host_protocol.clone();
+        d.rollback_from = Some(RollbackFrom {
+            sequence: 2,
+            archive_sha256: active.archive_sha256.clone(),
+            data_compatible: true,
+        });
+        assert_eq!(compatible(&d, &active, &prev, "0.156.0", 0), Ok(true));
+        assert!(compatible(&d, &active, &prev, "0.157.0", 0).is_err());
+        assert!(compatible(&d, &active, &prev, "0.156.0", 1).is_err());
+        d.sequence = 2;
+        assert!(compatible(&d, &active, &prev, "0.156.0", 0).is_err());
+        d.sequence = 3;
+        d.rollback_from.as_mut().unwrap().data_compatible = false;
+        assert!(compatible(&d, &active, &prev, "0.156.0", 0).is_err());
+        d.rollback_from.as_mut().unwrap().data_compatible = true;
+        prev.package["id"] = "other".into();
+        assert!(compatible(&d, &active, &prev, "0.156.0", 0).is_err());
     }
     #[test]
     fn only_stable_platform_compatible_descriptors_are_admitted() {
@@ -1171,15 +1264,7 @@ impl Updater {
             }
         }
         let current_version = self.status().current_version;
-        let current_sequence = current
-            .as_ref()
-            .map(|s| authenticate(&s.active).map(|d| d.sequence))
-            .transpose()?;
-        let baseline_floor = baseline
-            .as_deref()
-            .map(runtime_package::service_update_sequence_floor)
-            .unwrap_or(0);
-        if !newer_release(&d, &current_version, current_sequence, baseline_floor)? {
+        if !eligible(&d, current.as_ref(), baseline.as_deref(), &current_version)? {
             self.set(
                 if version(latest) > version(&current_version) {
                     "waiting-for-package"

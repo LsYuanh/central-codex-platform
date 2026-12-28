@@ -193,6 +193,25 @@ impl Host {
         }
         Ok(())
     }
+    /// Offline verification uses exactly the same identity and signed package as start.
+    pub fn verify_migration(&self, account: &str) -> Result<()> {
+        self.preflight(account, false)?;
+        let cfg = self.backup_config()?;
+        crate::tls::inspect_stored(&self.root, &cfg)?;
+        crate::runtime_updates::prepare(&self.root, &self.resources, &cfg.runtime_package_id)
+            .map_err(failure)?;
+        Ok(())
+    }
+    pub fn rescue_pending(&self, confirmation: &str) -> Result<()> {
+        let cfg = self.backup_config()?;
+        let s = crate::runtime_updates::selection(&self.root)
+            .map_err(failure)?
+            .ok_or_else(|| failure("RECONCILE_REQUIRED"))?;
+        if !s.pending || s.baseline_id != cfg.runtime_package_id || s.backup_id != confirmation {
+            return Err(failure("RECONCILE_REQUIRED"));
+        }
+        crate::runtime_updates::recover(&self.root, Path::new(&cfg.data_directory)).map_err(failure)
+    }
     fn preflight(&self, account: &str, initialize: bool) -> Result<u64> {
         let ctx = self.service.context(&self.root)?;
         if let Some((host, port)) = &self.management_origin {

@@ -93,6 +93,7 @@ export class PlatformAuth {
   public valid(p:Principal){try{
     this.ensure();
     if(p.authMode==="device-token-v1")return this.deviceAuthMode==="device-token-v1"&&p.role==="user"&&this.state.users.some(u=>u.id===p.userId&&!u.disabled)&&this.state.devices.some(d=>d.authMode==="device-token-v1"&&d.id===p.deviceId&&d.userId===p.userId&&d.deviceKey===p.deviceKey&&d.tokenHash===p.tokenHash&&!d.revoked);
+    if(p.sessionId.startsWith("mapped:"))return p.role==="admin"&&p.expiresAt>Date.now()&&this.activeAdmin(p.userId);
     const s=this.liveSession(p.sessionId);return s.userId===p.userId&&p.expiresAt>Date.now()&&(!p.deviceId||this.deviceAuthMode==="legacy-mtls-v1"&&this.state.devices.some(d=>d.id===p.deviceId&&d.userId===p.userId&&!d.authMode&&!d.revoked&&(!p.certificateFingerprint||d.certificates?.some(c=>c.fingerprint===p.certificateFingerprint&&c.expiresAt>Date.now()&&(p.certificateExpiresAt??0)>Date.now()))));
   }catch{return false;}}
   public failureReason(p:Principal|undefined){
@@ -180,7 +181,9 @@ export class PlatformAuth {
     if(this.deviceAuthMode!=="device-token-v1")throw Error("AUTH_MODE_UNSUPPORTED");
     this.ensure();const key=hash(code),entry=this.devicePairs.get(key);this.devicePairs.delete(key);
     if(!entry||entry.expiresAt<=Date.now())throw Error("INVALID_PAIR_CODE");
-    try{const s=this.liveSession(entry.sessionId);if(s.userId!==entry.issuerUserId||!this.state.users.some(u=>u.id===s.userId&&u.role==="admin"&&!u.disabled))throw Error();}catch{throw Error("INVALID_PAIR_CODE");}
+    try{if(entry.sessionId.startsWith("mapped:")){
+      if(!this.activeAdmin(entry.issuerUserId))throw Error();
+    }else{const s=this.liveSession(entry.sessionId);if(s.userId!==entry.issuerUserId||!this.state.users.some(u=>u.id===s.userId&&u.role==="admin"&&!u.disabled))throw Error();}}catch{throw Error("INVALID_PAIR_CODE");}
     const user=this.state.users.find(u=>u.id===entry.userId&&!u.disabled);if(!user)throw Error("INVALID_PAIR_CODE");
     const id=randomUUID(),deviceToken=`ydt1.${id}.${token()}`;
     const d:Device={id,userId:user.id,name:text(name,128),deviceKey:randomBytes(32).toString("hex"),createdAt:Date.now(),revoked:false,authMode:"device-token-v1",tokenHash:hash(deviceToken)};
@@ -270,7 +273,17 @@ export class PlatformAuth {
     if(!d)throw Error("NOT_FOUND");d.revoked=true;this.save();this.invalidate();
   }
   public disableUser(p:Principal,id:string){this.admin(p);if(p.userId===id)throw Error("NOT_FOUND");const u=this.state.users.find(u=>u.id===id);if(!u)throw Error("NOT_FOUND");u.disabled=true;for(const [key,entry] of this.devicePairs)if(entry.userId===id||entry.issuerUserId===id)this.devicePairs.delete(key);this.save();this.invalidate();}
-  public async http(request:IncomingMessage,response:ServerResponse):Promise<void>{
+  private activeAdmin(id:string){
+    return this.state.users.some(u=>u.id===id&&!u.disabled&&u.role==="admin"&&u.authType!=="pairing-only");
+  }
+  private mapped(header:string,route:string):Principal{
+    const ids=/^Bearer mapped:([a-f0-9]{32}):([a-zA-Z0-9_.-]{1,128})$/.exec(header);
+    if(!ids?.[2]||!["/auth/me","/auth/admin/users","/auth/admin/devices","/auth/admin/user/create-pairing",
+        "/auth/admin/user/disable","/auth/admin/pair-code","/auth/device/revoke"].includes(route))throw Error("NOT_FOUND");
+    if(!this.activeAdmin(ids[2]))throw Error("MAPPING_DISABLED");
+    return {userId:ids[2],sessionId:header.slice(7),role:"admin",expiresAt:Date.now()+60_000};
+  }
+  public async http(request:IncomingMessage,response:ServerResponse,controller?:boolean):Promise<void>{
     response.setHeader("Cache-Control","no-store");response.setHeader("X-Content-Type-Options","nosniff");
     const route=new URL(request.url??"/","https://gateway.invalid").pathname;
     const known=["login","admin/login","refresh","device/challenge","device/prove","device/renew","device/pair","device/status","device/disconnect","me","logout","pair-code","pair","devices","device/revoke","admin/users","admin/user/create","admin/user/create-pairing","admin/user/disable","admin/pair-code","admin/devices"];
@@ -279,6 +292,7 @@ export class PlatformAuth {
     try{
       this.ensure();this.audit(action,"started");
       // Native clients need no cross-origin cookies. Do not accept browser credential posts.
+      if(controller===false&&route.startsWith("/auth/admin/"))throw Error("NOT_FOUND");
       if(request.headers.origin)throw Error("ORIGIN_DENIED");
       this.rate(`http:${request.socket.remoteAddress}`,120);
       if(request.method!=="POST"||!request.headers["content-type"]?.startsWith("application/json"))throw Error("INVALID_INPUT");
@@ -292,7 +306,9 @@ export class PlatformAuth {
       else if(route==="/auth/device/prove"){this.requireLegacy();only(["nonce","signature"]);result=this.prove(text(input.nonce),text(input.signature));}
       else if(route==="/auth/device/renew"){this.requireLegacy();only(["sessionId","deviceId"]);result=await this.renewCertificate(request,text(input.sessionId),text(input.deviceId));auditUser=this.liveSession(text(input.sessionId)).userId;}
       else {
-        const p=this.bearer(request.headers.authorization);
+        const header=request.headers.authorization;
+        const p=controller===true&&header?.startsWith("Bearer mapped:")?this.mapped(header,route):this.bearer(header);
+        if(controller===false&&route==="/auth/device/revoke"&&p.role==="admin")throw Error("NOT_FOUND");
         auditUser=p.userId;
         if(route==="/auth/device/status"){only([]);result=this.deviceStatus(p);}
         else if(route==="/auth/device/disconnect"){only([]);result=this.disconnectDevice(p);}
@@ -316,7 +332,7 @@ export class PlatformAuth {
       if(!auditUser&&obj(result)&&obj(result.user)&&typeof result.user.id==="string")auditUser=result.user.id;
       this.audit(action,"succeeded",auditUser);
       response.writeHead(200,{"Content-Type":"application/json"});response.end(JSON.stringify({ok:true,data:result}));
-    }catch(e){const code=e instanceof Error?e.message:"INVALID_INPUT";const allowed=["AUTH_REQUIRED","INVALID_LOGIN","REFRESH_REUSED","NOT_FOUND","RATE_LIMITED","AUTH_STORAGE_UNAVAILABLE","INVALID_INPUT","INVALID_PAIR_CODE","INVALID_DEVICE_KEY","DEVICE_KEY_ALREADY_REGISTERED","ORIGIN_DENIED","INVALID_OR_EXISTING_ACCOUNT","SESSION_LIMIT","REQUEST_ID_CONFLICT","REQUEST_EXPIRED"];
+    }catch(e){const code=e instanceof Error?e.message:"INVALID_INPUT";const allowed=["MAPPING_DISABLED","AUTH_REQUIRED","INVALID_LOGIN","REFRESH_REUSED","NOT_FOUND","RATE_LIMITED","AUTH_STORAGE_UNAVAILABLE","INVALID_INPUT","INVALID_PAIR_CODE","INVALID_DEVICE_KEY","DEVICE_KEY_ALREADY_REGISTERED","ORIGIN_DENIED","INVALID_OR_EXISTING_ACCOUNT","SESSION_LIMIT","REQUEST_ID_CONFLICT","REQUEST_EXPIRED"];
       let error=allowed.includes(code)||["AUTH_MODE_UNSUPPORTED","DEVICE_CERTIFICATE_REQUIRED","DEVICE_CERTIFICATE_INVALID","DEVICE_CERTIFICATE_EXPIRED","DEVICE_REVOKED","DEVICE_CERTIFICATE_ISSUE_FAILED","DEVICE_CERTIFICATE_KEY_INVALID","DEVICE_CA_EXPIRED"].includes(code)?code:code==="AUDIT_STORAGE_UNAVAILABLE"?code:"INVALID_INPUT";
       try{this.audit(action,"failed",auditUser,error);}catch{error="AUDIT_STORAGE_UNAVAILABLE";}
       response.writeHead(error==="NOT_FOUND"?404:error==="RATE_LIMITED"?429:error.endsWith("STORAGE_UNAVAILABLE")?503:400,{"Content-Type":"application/json"});response.end(JSON.stringify({ok:false,error}));
