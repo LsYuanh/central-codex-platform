@@ -1,0 +1,708 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>远舟 · 对话交互原型</title>
+<style>
+:root {
+  color-scheme:light;
+  --paper:#fff; --rail:#f7f8fa; --ink:#1d2026; --second:#565d68; --muted:#68717d; --line:#e6e8eb;
+  --border:#dcdfe4; --hover:#0b213c0d; --select:#e7ebf1; --bubble:#f2f3f5; --soft:#f8f9fb;
+  --blue:#3467b4; --blue-bg:#edf3fe; --good:#14754c; --plus:#ebf9f1; --red:#bc394b; --minus:#fff1f1;
+  --warn:#975605; --amber:#fff2d8; --accent:#22252b; --inverse:white; --dot:#31a772;
+  --shadow:0 2px 5px #141d3005,0 6px 22px #141d3006; --width:760px; --gutter:clamp(22px,4vw,68px);
+}
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --paper:#1c1d20; --rail:#16171a; --ink:#f0f1f3; --second:#c3c7ce; --muted:#a5abb6; --line:#32343a;
+  --border:#40434b; --hover:#ffffff0e; --select:#2b2e34; --bubble:#2c2e33; --soft:#24262b;
+  --blue:#96bcff; --blue-bg:#243652; --good:#7bd6a7; --plus:#1b382c; --red:#ff969e; --minus:#41252d;
+  --warn:#fcc477; --amber:#46351d; --accent:#f1f2f4; --inverse:#18191b; --dot:#61c895;
+  --shadow:0 2px 12px #0002;
+}
+* { box-sizing:border-box }
+[hidden] { display:none!important }
+html,body { margin:0; height:100%; overflow:hidden }
+body { display:flex; background:var(--paper); color:var(--ink); font:14px/1.6 "Segoe UI","Noto Sans SC","Microsoft YaHei UI","PingFang SC",sans-serif; -webkit-font-smoothing:antialiased }
+button,input,textarea,select { font:inherit; color:inherit }
+button { display:inline-flex; align-items:center; justify-content:center; gap:7px; background:transparent; border:0; border-radius:8px; padding:6px 9px; cursor:pointer; transition:background .15s,color .15s }
+button:hover:not(:disabled),summary:hover { background:var(--hover); color:var(--ink) }
+button:active:not(:disabled) { opacity:.76 }
+button:disabled { cursor:default; opacity:.45 }
+:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
+svg { width:18px; height:18px; flex:none; vertical-align:middle }
+* { scrollbar-width:thin; scrollbar-color:var(--border) transparent }
+.flex,header,.brand,.bar,.bottom,.tools,.decision,.file,.control,.row,.meta { display:flex; align-items:center; gap:8px }
+.grow { flex:1; min-width:0 }
+.icon { width:34px; height:34px; padding:0; color:var(--second); flex:none }
+.dim { color:var(--muted) }
+.small { font-size:12px }
+#rail { width:248px; flex:none; background:var(--rail); display:flex; flex-direction:column; padding:0 12px 14px; border-right:1px solid var(--line) }
+.brand { min-height:64px; padding:0 3px 0 9px; gap:10px; font-size:17px; font-weight:650 }
+.brand svg.logo { width:27px; height:27px }
+.nav { display:flex; justify-content:flex-start; width:100%; text-align:left; min-height:39px; gap:11px; padding:8px 10px; font-weight:480 }
+.nav svg { width:19px; height:19px }
+kbd { font:12px "Segoe UI",sans-serif; color:var(--muted) }
+#filter { width:100%; border:1px solid var(--border); border-radius:9px; padding:8px 10px; margin:6px 0; background:var(--paper) }
+#threads { overflow:auto; flex:1; margin:12px -3px; padding:0 3px }
+.caption { padding:13px 10px 5px; font-size:12px; color:var(--muted); font-weight:500 }
+.project { gap:9px; margin-top:3px; font-weight:540 }
+.project svg:first-child { color:var(--second) }
+.project svg:last-child { width:14px; opacity:.65 }
+.thread { width:100%; min-height:37px; font-size:13px; color:var(--second); padding:7px 10px 7px 37px; margin:1px 0; text-align:left; position:relative }
+.thread .grow,header strong { text-overflow:ellipsis; overflow:hidden; white-space:nowrap }
+.thread[aria-current=true] { color:var(--ink); background:var(--select); font-weight:520 }
+.thread .state { position:absolute; left:12px; color:var(--warn); display:flex }
+.state svg { width:15px; height:15px }
+.state .spin { color:var(--blue) }
+.thread time { font-size:12px; color:var(--muted); font-weight:400 }
+.health { padding:0 10px 16px; border-bottom:1px solid var(--line); margin-bottom:9px; color:var(--second); font-size:13px }
+.health div { display:flex; align-items:center; gap:10px; margin-top:9px }
+.health span { margin-left:auto; font-size:12px; color:var(--muted) }
+.dot { width:7px; height:7px; border-radius:50%; background:var(--dot); display:inline-block; flex:none }
+.off .dot { background:var(--red) }
+main { flex:1; min-width:0; display:flex; flex-direction:column }
+header { min-height:60px; padding:0 22px 0 26px; border-bottom:1px solid var(--line); gap:12px }
+header strong { font-size:15px; font-weight:600; min-width:0 }
+header .bar { margin-left:auto; flex:none; gap:4px; color:var(--second); font-size:13px }
+.bar svg,.tools svg,.bottom svg,.decision svg { width:16px; height:16px }
+.bar .divider { height:16px; width:1px; background:var(--border); margin:0 6px }
+.tag { font-size:12px; font-weight:450; border:1px solid var(--border); border-radius:6px; padding:1px 7px; white-space:nowrap; color:var(--muted) }
+#log { flex:1; min-height:0; padding:0 var(--gutter); overflow-y:auto; overflow-x:hidden; scrollbar-gutter:stable both-edges; overscroll-behavior:contain }
+#flow,footer { width:100%; max-width:var(--width); margin:0 auto }
+#flow { padding:clamp(22px,4.2vh,55px) 0 26px; font-size:15px; line-height:1.83; overflow-wrap:anywhere }
+.user { margin:0 0 24px auto; width:fit-content; max-width:86%; background:var(--bubble); padding:11px 17px; border-radius:18px; white-space:pre-wrap }
+.summary { margin:0 0 12px -7px; font-size:13px; gap:7px; padding:4px 7px; color:var(--second); font-variant-numeric:tabular-nums }
+.summary svg { width:16px; height:16px }
+.summary b { font-weight:540 }
+.summary[aria-expanded=true] .arrow,details[open]>summary .arrow { transform:rotate(90deg) }
+.arrow { width:14px!important; height:14px!important; transition:transform .18s; color:var(--muted) }
+.wait { color:var(--warn) }
+.fail { color:var(--red) }
+.work { color:var(--blue) }
+.ok { color:var(--good) }
+.spin { animation:rotate 1.1s linear infinite }
+.paused .spin,.paused #answer.streaming:after { animation-play-state:paused }
+mark { background:#ffe699; color:inherit; border-radius:3px }
+[data-theme=dark] mark { background:#684b18 }
+@keyframes rotate { to{transform:rotate(360deg)} }
+@keyframes arrive { from{opacity:0;transform:translateY(3px)} }
+@keyframes blink { 50%{opacity:.25} }
+.enter { animation:arrive .22s ease-out }
+#steps p { margin:14px 0 10px }
+#steps p:first-child { margin-top:0 }
+code,pre,.num { font:13px/1.65 "Cascadia Mono",Consolas,monospace }
+code { background:var(--bubble); padding:2px 5px; border-radius:5px; font-size:.91em }
+details { font-size:14px; color:var(--second) }
+summary { list-style:none; cursor:pointer; min-height:35px; padding:4px 7px; margin-left:-7px; display:flex; align-items:center; gap:9px; width:fit-content; border-radius:7px }
+summary::-webkit-details-marker { display:none }
+summary svg { width:17px; height:17px }
+summary time { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
+.step-body { margin:4px 0 10px 8px; padding:5px 16px; border-left:2px solid var(--line); white-space:pre-wrap; font-size:13px }
+.path { font-family:Consolas,"Noto Sans SC",monospace }
+.running { display:flex; gap:9px; align-items:center; color:var(--blue); font-size:14px; min-height:35px }
+.running time { font-size:12px; font-variant-numeric:tabular-nums }
+.panel { margin-top:22px; border:1px solid var(--border); border-radius:16px; padding:17px 19px 15px; box-shadow:var(--shadow); background:var(--paper); font-size:14px }
+.row { gap:10px; font-size:15px; font-weight:580 }
+.symbol { display:grid; place-items:center; width:30px; height:30px; color:var(--warn); background:var(--amber); border-radius:9px; flex:none }
+.symbol.fail { color:var(--red); background:var(--minus) }
+.symbol.work { color:var(--blue); background:var(--blue-bg) }
+.files { background:var(--soft); border:1px solid var(--line); border-radius:10px; padding:3px 0; margin-top:14px; overflow:hidden }
+.file { width:100%; font-size:13px; min-height:36px; text-align:left; border-radius:0; gap:9px; padding:6px 12px }
+.file svg { width:16px; height:16px }
+.file+.file { border-top:1px solid var(--line) }
+.file .grow { overflow-wrap:anywhere; font-weight:500 }
+.num { font-size:12px; font-weight:600 }
+.decision { justify-content:flex-end; margin-top:15px; gap:8px; flex-wrap:wrap }
+.flat,.outline,.primary { padding:6px 14px; min-height:34px; font-size:13px; font-weight:500; border-radius:9px }
+.outline { border:1px solid var(--border); background:var(--paper) }
+.primary,.primary:hover:not(:disabled) { background:var(--accent); color:var(--inverse) }
+.primary:hover:not(:disabled) { opacity:.86 }
+.flat { color:var(--second); margin-right:auto; padding:5px 4px }
+.note { color:var(--second); font-size:14px; margin:10px 0 }
+#answer { margin-top:12px; white-space:pre-wrap }
+#answer.streaming:after { content:""; display:inline-block; vertical-align:middle; width:7px; height:7px; background:var(--ink); border-radius:50%; margin-left:5px; animation:blink 1s infinite }
+#post { margin-top:15px }
+#post .icon { margin-left:-7px }
+#post .files { margin-bottom:12px }
+#post button { font-size:13px }
+#dock { padding:8px var(--gutter) 0; position:relative }
+#latest { position:absolute; top:-40px; left:50%; transform:translateX(-50%); background:var(--paper); border:1px solid var(--border); box-shadow:var(--shadow); font-size:13px; border-radius:22px; white-space:nowrap }
+#composer { background:var(--paper); border-radius:20px; border:1px solid var(--border); padding:13px 13px 10px; box-shadow:0 2px 7px #111b3108,0 6px 22px #111b3106 }
+#composer:focus-within { border-color:var(--muted) }
+textarea { resize:none; outline:none!important; border:0; background:transparent; display:block; width:100%; font:inherit; font-size:15px; min-height:39px; max-height:92px; padding:2px 4px; margin-bottom:6px }
+textarea::placeholder,input::placeholder { color:var(--muted) }
+.tools { color:var(--second); gap:4px; font-size:13px }
+.tools .icon svg { width:20px; height:20px }
+.tools .icon { border-radius:50% }
+#submit { width:33px; height:33px; border-radius:50%; padding:0; background:var(--accent); color:var(--inverse) }
+#submit svg { width:19px; height:19px }
+#submit:disabled { opacity:.26 }
+.bottom { font-size:12px; color:var(--muted); justify-content:space-between; min-height:41px; padding:0 6px }
+.bottom span { display:flex; align-items:center; gap:6px }
+.pop,dialog { background:var(--paper); color:var(--ink); border:1px solid var(--border); border-radius:14px; box-shadow:0 8px 44px #0a16251f }
+.pop { position:fixed; padding:6px; width:226px; max-height:80vh; overflow:auto; z-index:8; font-size:13px }
+.pop button { width:100%; justify-content:flex-start; gap:10px; padding:9px 11px }
+.pop .caption { padding-top:6px }
+.pop button svg { width:17px; height:17px }
+dialog { padding:20px; width:min(600px,94vw); max-height:86dvh; overflow:auto }
+dialog::backdrop,#scrim { background:#10172150 }
+dialog h2 { margin:0; font-size:17px; font-weight:600 }
+dialog h3 { font-size:14px; font-weight:520; margin:22px 0 8px }
+dialog p { color:var(--second) }
+dialog pre { margin:0; border-radius:9px; border:1px solid var(--line); white-space:pre-wrap; overflow-wrap:anywhere; padding:8px 0 }
+dialog pre span { display:block; padding:1px 10px }
+pre .ok { background:var(--plus) }
+pre .fail { background:var(--minus) }
+.control { justify-content:space-between; padding:12px 0; border-top:1px solid var(--line) }
+select { background:var(--soft); border:1px solid var(--border); border-radius:8px; padding:5px 10px }
+#toast { position:fixed; bottom:160px; left:50%; transform:translateX(-50%); background:var(--accent); color:var(--inverse); padding:8px 16px; border-radius:12px; max-width:85%; font-size:13px; z-index:9; pointer-events:none }
+#scrim { display:none }
+#empty { padding:8vh 0 0; text-align:center }
+#empty .logo { width:48px; height:48px }
+#empty h2 { font-size:24px; font-weight:560 }
+#empty button { margin:5px }
+@media(max-height:800px) {
+  #flow { padding:18px 0 14px } .user { margin-bottom:14px } .summary { margin-bottom:8px }
+  #steps p { margin:10px 0 6px } .panel { margin-top:14px; padding:13px 16px }
+  .files,.decision { margin-top:10px } textarea { min-height:32px } .bottom { min-height:35px }
+}
+@media(max-width:980px) { #rail { width:218px } :root { --gutter:23px } .thread { padding-left:31px } }
+@media(max-width:800px) {
+  #rail { position:fixed; inset:0 auto 0 0; width:min(280px,87vw); z-index:6 }
+  #scrim:not([hidden]) { display:block; position:fixed; inset:0; z-index:5; border-radius:0 }
+  header { padding:0 12px; gap:6px; min-height:54px }
+  .tag,.divider { display:none }
+  :root { --gutter:18px }
+}
+@media(max-width:560px) {
+  .bar button>span,.optional,.path-dir { display:none }
+  .bar button { width:32px; padding:0; height:36px }
+  header strong { font-size:14px }
+  header .bar { gap:1px }
+  #log { scrollbar-gutter:auto }
+  #flow { font-size:15px; padding:16px 0 }
+  .user { max-width:95%; margin-bottom:15px; padding:10px 13px }
+  .panel { padding:13px; border-radius:14px; margin-top:13px }
+  .decision { gap:6px } .decision button { min-height:40px; padding:6px 10px }
+  .decision .flat { padding-left:0 }
+  .row { font-size:14px; gap:8px }
+  .file { padding:8px; gap:6px }
+  .tools { gap:0 } .tools button { padding:5px }
+  .bottom { min-height:34px; padding:0 }
+  #composer { padding:9px }
+  .summary { gap:5px; font-size:12px }
+  :root { --gutter:13px }
+}
+@media(pointer:coarse) {
+  button,summary,.thread,.file,.nav,.decision button,.tools .icon,.bar button,#submit,.icon,.project { min-height:44px }
+  .icon,.bar button,.tools .icon,#submit { min-width:44px }
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after { animation:none!important; transition:none!important }
+}
+</style>
+</head>
+<body>
+<button id="scrim" aria-label="关闭侧栏" hidden></button>
+<aside id="rail">
+  <div class="brand"><svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="logo" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#5279A6"/>
+  <g fill="#FFFFFF">
+    <path d="M14.5 41.5Q14 41.5 14.3 41L32.5 13.3Q33 12.6 33 13.5V41Q33 41.5 32.5 41.5Z"/>
+    <path d="M36.5 41.5Q36 41.5 36 41V23.5Q36 22.6 36.5 23.3L47.7 41Q48 41.5 47.5 41.5Z"/>
+    <path d="M13.5 45H50.5Q51.2 45 50.8 45.7C48.8 49.1 46.7 52 43.5 52H20.5C17.3 52 15.2 49.1 13.2 45.7Q12.8 45 13.5 45Z"/>
+  </g>
+</svg><span class="grow">远舟</span><button class="icon" id="closeRail" data-i="panel" aria-label="收起侧栏"></button></div>
+  <button class="nav" id="new" data-i="edit">新对话</button>
+  <button class="nav" id="search" data-i="search"><span class="grow">搜索对话</span><kbd>Ctrl K</kbd></button>
+  <input id="filter" type="search" placeholder="搜索演示对话" aria-label="搜索演示对话" hidden>
+  <nav id="threads" aria-label="演示对话"></nav>
+  <div class="health">
+    <div id="gateway"><i class="dot"></i>中央网关<span>已连接</span></div>
+    <div id="device"><i class="dot"></i>本机设备<span>在线</span></div>
+  </div>
+  <button class="nav" id="settings" data-i="settings">演示设置</button>
+</aside>
+<main>
+  <header>
+    <button class="icon" id="openRail" data-i="panel" aria-label="展开侧栏" hidden></button>
+    <strong id="title"></strong><span class="tag">交互原型</span>
+    <div class="bar">
+      <button id="replay" data-i="replay" aria-label="从头重播"><span>重播</span></button>
+      <button id="scenes" data-i="play" aria-label="选择演示场景"><span>演示场景</span><i data-i="down" class="optional"></i></button>
+      <i class="divider"></i><button class="icon" id="theme" data-i="moon" aria-label="切换深色模式"></button>
+    </div>
+  </header>
+  <div id="log" tabindex="0" aria-label="对话消息">
+    <section id="flow">
+      <div id="empty" hidden></div>
+      <div id="question" class="user"></div>
+      <button id="summary" class="summary" aria-controls="steps"></button>
+      <div id="steps"></div>
+      <div id="action"></div>
+      <div id="answer"></div>
+      <div id="post"></div>
+    </section>
+  </div>
+  <div id="dock">
+    <button id="latest" hidden></button>
+    <footer>
+      <div id="composer">
+        <textarea rows="1" id="draft" placeholder="继续追问或补充要求" aria-label="输入模拟消息"></textarea>
+        <div class="tools">
+          <button class="icon" id="add" data-i="plus" aria-label="选择示例消息"></button>
+          <button id="speed" aria-label="演示速度"></button>
+          <span class="grow"></span>
+          <button id="mode" aria-label="执行过程显示方式"></button>
+          <button id="submit" aria-label="发送模拟消息"></button>
+        </div>
+      </div>
+      <div class="bottom"><span data-i="branch">main</span><span data-i="monitor">本机模拟 · 不执行真实操作</span></div>
+    </footer>
+  </div>
+</main>
+<div class="pop" id="menu" hidden></div>
+<dialog id="modal" aria-labelledby="modalName"><div class="flex"><h2 id="modalName" class="grow"></h2><button class="icon" data-i="x" id="close" aria-label="关闭"></button></div><div id="detail"></div></dialog>
+<div id="toast" role="status" hidden></div>
+<div id="announcement" role="status" style="position:fixed;clip-path:inset(50%);height:1px;overflow:hidden"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const paths = {
+  panel:"M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1M9 4v16",
+  edit:"M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-7M9 15l1-4 9-9 3 3-9 9-4 1Z",
+  search:"M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6",
+  folder:"M3 7V6q0-2 2-2h5l3 3h6q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V7ZM3 10h18",
+  settings:"M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4v4h4V4H7Zm6 6v4h4v-4h-4ZM7 16v4h4v-4H7Z",
+  replay:"M3 4v6h6M3 10a9 9 0 1 1 2 8",
+  play:"M6 4q0-1 1 0l13 8-13 8q-1 1-1 0Z",
+  down:"M6 9l6 6 6-6", arrow:"m9 6 6 6-6 6", up:"M12 20V4M5 11l7-7 7 7", latest:"M12 4v16m-7-7 7 7 7-7",
+  moon:"M21 13A9 9 0 1 1 11 3a8 8 0 0 0 10 10Z",
+  sun:"M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1",
+  check:"m5 12 5 5L20 7", plus:"M12 5v14M5 12h14", x:"M6 6l12 12M6 18 18 6",
+  clock:"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  wait:"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M10 9v6m4-6v6",
+  spinner:"M21 12a9 9 0 1 1-9-9",
+  alert:"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6m0 3v.3",
+  shield:"M12 2l8 3v6q0 7-8 11-8-4-8-11V5ZM8.5 12l2.5 2.5 5-5",
+  read:"M3 4q4-2 9 1 5-3 9-1v15q-4-2-9 1-5-3-9-1ZM12 5v15",
+  command:"M4 5l7 7-7 7m9-1h7", file:"M14 3H5v18h14V8ZM14 3v6h5M8 13h8m-8 4h5",
+  code:"M7 7l-5 5 5 5M17 7l5 5-5 5m-3-14-4 18", css:"M10 3 6 21M18 3l-4 18M4 9h17M3 15h17",
+  branch:"M5 3v12m3 3a3 3 0 1 1-6 0 3 3 0 1 1 6 0M8 17q10 0 10-8m3-3a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+  monitor:"M4 4h16q2 0 2 2v10q0 1-2 1H4q-2 0-2-1V6q0-2 2-2M12 17v4m-5 0h10",
+  list:"M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11",
+  copy:"M9 8h11v13H9ZM15 5V3H4v13h2", stop:"M6 6h12v12H6Z",
+  chat:"M5 4h14q2 0 2 2v10q0 2-2 2h-9l-6 4v-4q-1 0-1-2V6q0-2 2-2Z"
+};
+function icon(name,cls="") {
+  return '<svg aria-hidden="true" class="'+cls+'" viewBox="0 0 24 24" fill="'+(name==="stop"?"currentColor":"none")+'" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>';
+}
+document.querySelectorAll("[data-i]").forEach(el=>el.insertAdjacentHTML("afterbegin",icon(el.dataset.i)));
+document.querySelectorAll("button[aria-label]").forEach(el=>el.title=el.ariaLabel);
+const esc = s => s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+const fmt = n => (n>=60?Math.floor(n/60)+" 分 ":"")+Math.floor(n%60)+" 秒";
+const narrow=matchMedia("(max-width:800px)");
+const reduced=matchMedia("(prefers-reduced-motion: reduce)");
+const scenarios = [
+  ["优化对话搜索高亮","给侧栏的对话搜索加上关键词高亮，深色模式下也要看得清。","review","现在"],
+  ["修复类型检查错误","运行一次类型检查，帮我找到报错的位置。","failure","12 分"],
+  ["排查设备连接","看一下本机设备的连接状态。","lost","1 小时"],
+  ["检查桌面端构建","帮我检查桌面端能否正常构建。","build","昨天"],
+  ["整理版本更新说明","把最近的客户端改动整理成一份更新说明。","ask","昨天"],
+  ["汇总回归测试结果","汇总最近一次界面回归测试的结果。","report","周一"]
+];
+const files=[
+  ["ThreadSidebar.tsx","code",["- <span>{thread.title}</span>","+ const parts = splitMatches(thread.title, query)","+ <span>{parts.map(({ text, match }, i) =>","+   match ? <mark key={i}>{text}</mark> : text","+ )}</span>"]],
+  ["thread-sidebar.css","css",["+ .thread-title mark {","+   background: var(--search-highlight);","+   color: inherit;","+   border-radius: 3px;","+ }","+ :root { --search-highlight: #ffe699; }","+ [data-theme=dark] { --search-highlight: #684b18; }"]]
+];
+const inspect=["search","已搜索 2 处代码","2 秒","在本机搜索 thread.title 和 query\nApp.tsx · 侧栏筛选入口\nThreadSidebar.tsx · 对话标题"];
+const read=["read","已读取 3 个文件","4 秒","本机文件\nThreadSidebar.tsx\nthread-sidebar.css\nstyles.css"];
+const checked=["command","类型检查通过","5 秒","本机终端 · npm run check --workspace desktop\ntsc --noEmit\n退出码 0"];
+const first="我会先看侧栏如何筛选对话，再检查浅色和深色主题的配色。";
+const found="现有搜索已经能筛选标题。我会复用它的匹配结果，只给命中的文字加上 <code>mark</code> 样式，保留原来的排序。";
+const reviewAnswer="已为侧栏的对话标题添加关键词高亮。\n\n浅色模式用淡黄色，深色模式用深琥珀色，文字沿用原来的颜色。清空搜索框后，高亮会立即消失。\n\n本机类型检查已通过。";
+const tasks={
+  review:[first,inspect,read,found],
+  failure:["我会先运行桌面端类型检查，查看第一个错误。",["command","类型检查失败","6 秒","本机终端 · tsc --noEmit\nThreadSidebar.tsx(48,17) TS18048: 'title' is possibly 'undefined'.\n退出码 2","fail"]],
+  lost:["我会请求本机设备返回当前工作目录。",["monitor","中央已派发，未收到本机回执","", "请求已发送。连接中断，无法确认本机是否执行。","wait"]],
+  build:["我会依次检查依赖、类型和生产构建。",["read","已读取项目配置","1 秒","package.json\ntsconfig.json"],checked],
+  ask:["我已整理了搜索、设备连接和对话恢复这三类改动。",["read","已读取更新记录","3 秒","CHANGELOG.md\n发布记录.md"]],
+  report:["我会按主题和窗口宽度整理测试记录。",["read","已读取测试报告","2 秒","浅色模式 · 12 项\n深色模式 · 12 项"]]
+};
+const results={
+  build:"桌面端构建通过。依赖检查、类型检查和生产构建均已完成。\n\n还没有生成安装包或发布版本。",
+  report:"24 项回归测试全部通过。\n\n浅色和深色模式各通过 12 项，覆盖窗口缩放、搜索、消息滚动和确认操作。"
+};
+// Each playback owns its clock. Waiting for the viewer never approves or retries a step.
+let current=0, phase="", elapsed=0, speed=1, expanded=true, preferOpen=true;
+let follow=true, active=false, paused=false, token=0, output="", written=false, timer;
+let currentAction="", folded=new Set(), drafts={}, menuButton, disconnected=false;
+const live = () => ["review","ask","failure","lost"].includes(phase);
+const log=$("log");
+function announce(text) { $("announcement").textContent=text }
+function toast(text) {
+  clearTimeout(timer); $("toast").textContent=text; $("toast").hidden=false;
+  timer=setTimeout(()=>$("toast").hidden=true,2300);
+}
+function rail(show) {
+  $("rail").hidden=!show; $("openRail").hidden=show; $("scrim").hidden=!show||!narrow.matches;
+  document.querySelector("main").inert=show&&narrow.matches;
+}
+narrow.onchange=()=>rail(!narrow.matches);
+$("openRail").onclick=()=>{rail(true); $("closeRail").focus()};
+$("closeRail").onclick=$("scrim").onclick=()=>{rail(false);$("openRail").focus()};
+function threads() {
+  const query=$("filter").value.toLowerCase().trim();
+  let html="", count=0;
+  ["远舟客户端","工作文档"].forEach((project,i)=>{
+    const matches=scenarios.map((s,j)=>j).filter(j=>(j<4?0:1)===i&&scenarios[j][0].toLowerCase().includes(query));
+    if(!matches.length)return;
+    count+=matches.length;
+    html+='<button data-group="'+i+'" aria-expanded="'+(!folded.has(i)||!!query)+'" class="nav project">'+icon("folder")+'<span class="grow">'+project+'</span>'+icon(folded.has(i)&&!query?"arrow":"down")+'</button>';
+    if(!folded.has(i)||query) for(const j of matches) {
+      let status="";
+      if(j===current) {
+        if(active)status=icon(paused?"wait":"spinner",paused?"":"spin");
+        else if(live())status=icon("alert",phase==="failure"?"fail":"");
+      }
+      const name=scenarios[j][0], pos=name.toLowerCase().indexOf(query);
+      const title=query?name.slice(0,pos)+"<mark>"+name.slice(pos,pos+query.length)+"</mark>"+name.slice(pos+query.length):name;
+      html+='<button data-thread="'+j+'" aria-current="'+(j===current)+'" class="thread"><span class="state">'+status+'</span><span class="grow">'+title+'</span><time>'+(j===current?"现在":j===0?"刚刚":scenarios[j][3])+'</time></button>';
+    }
+  });
+  $("threads").innerHTML='<div class="caption">'+(query?"搜索结果":"项目")+'</div>'+(count?html:'<div class="caption">没有匹配的对话</div>');
+}
+function jump() { follow=true; log.scrollTop=log.scrollHeight; $("latest").hidden=true }
+function latest() {
+  $("latest").hidden=follow;
+  $("latest").innerHTML=icon("latest")+(live()?"查看待处理项":"回到最新");
+}
+function track() { if(follow)jump(); else latest() }
+log.onscroll=()=>{follow=log.scrollHeight-log.scrollTop-log.clientHeight<36; latest()};
+$("latest").onclick=()=>{jump(); ($("action").querySelector("button.primary")||log).focus({preventScroll:true})};
+function fileList() {
+  return '<div class="files">'+files.map(([name,type,lines],i)=>
+    '<button class="file" data-file="'+i+'">'+icon(type,i?"dim":"work")+'<span class="grow">'+name+'</span><span class="ok num">+'+lines.filter(line=>line[0]==="+").length+'</span><span class="fail num">−'+lines.filter(line=>line[0]==="-").length+'</span>'+icon("arrow","arrow")+'</button>').join("")+'</div>';
+}
+function showDialog(name,html) {
+  $("modalName").textContent=name;
+  $("detail").innerHTML=html;
+  $("modal").showModal();
+  $("modal").scrollTop=0;
+}
+function changes(index) {
+  showDialog(written?"已应用的更改":"查看拟议更改",
+    '<p>模拟本机补丁，仅用于预览交互。</p>'+files.map(([name,,lines],i)=>index!==undefined&&i!==index?"":'<h3>'+name+'</h3><pre>'+lines.map(line=>'<span class="'+(line[0]==="+"?"ok":"fail")+'">'+esc(line)+'</span>').join("")+'</pre>').join("")+
+    '<div class="decision"><button class="primary" data-act="close">返回对话</button></div>');
+}
+function step(item) {
+  const row=document.createElement(typeof item==="string"?"p":"details");
+  row.className="enter";
+  if(typeof item==="string") row.innerHTML=item;
+  else {
+    const [type,label,time,detail,color=""]=item;
+    row.innerHTML='<summary>'+icon(type,color)+'<span class="'+color+'">'+label+'</span><time>'+time+'</time>'+icon("arrow","arrow")+'</summary><div class="step-body path">'+esc(detail)+'</div>';
+  }
+  $("steps").append(row);
+}
+function summary() {
+  const names={review:"等待你的确认",ask:"等待你的回答",lost:"连接中断 · 结果待核对",failure:"检查失败",done:"已完成",denied:"已拒绝",stopped:"已停止",running:"中央处理中",stream:"正在生成回复"};
+  const error=phase==="lost"||phase==="failure";
+  const tone=error?"fail":live()?"wait":active?"work":"";
+  const count=$("steps").querySelectorAll("details").length;
+  const overview=count?"已记录 "+count+" 项操作":"处理过程";
+  const name=paused?"演示已暂停":phase==="running"?overview:names[phase];
+  const glyph=paused?"wait":phase==="running"?"clock":active?"spinner":error?"alert":live()?"wait":phase==="done"?"check":"clock";
+  $("summary").innerHTML=icon(glyph,tone+(glyph==="spinner"?" spin":""))+'<b class="'+tone+'">'+name+'</b><span class="dim">· 本轮 '+fmt(elapsed)+'</span>'+icon("arrow","arrow");
+  $("summary").setAttribute("aria-expanded",expanded);
+  $("steps").hidden=!expanded;
+  $("summary").hidden=current===-1;
+}
+$("summary").onclick=()=>{expanded=!expanded;summary()};
+function controls() {
+  $("speed").innerHTML=icon("clock")+speed+"×"+icon("down","arrow");
+  $("mode").innerHTML=icon("list")+(preferOpen?"展开过程":"精简过程")+icon("down","arrow");
+  $("replay").innerHTML=icon(active?(paused?"play":"wait"):"replay")+'<span>'+(active?(paused?"继续":"暂停"):"重播")+'</span>';
+  $("replay").ariaLabel=$("replay").title=active?(paused?"继续演示":"暂停演示"):"从头重播";
+  $("replay").disabled=current===-1;
+  const stop=active&&!$("draft").value.trim();
+  $("submit").innerHTML=icon(stop?"stop":"up");
+  $("submit").title=$("submit").ariaLabel=stop?"停止任务":"发送模拟消息";
+  $("submit").disabled=!stop&&!$("draft").value.trim();
+  $("draft").placeholder=current===-1?"输入示例任务，或点击 + 选择场景":live()?"补充要求，或先处理上方提示":"继续追问或补充要求";
+}
+function state(next) {
+  phase=next; active=next==="running"||next==="stream"; paused=false;
+  document.body.classList.remove("paused");
+  if(next==="lost")disconnected=true;
+  for(const id of ["gateway","device"]) {
+    $(id).classList.toggle("off",disconnected);
+    $(id).querySelector("span").textContent=disconnected?(id==="device"?"状态未知":"已断开"):(id==="device"?"在线":"已连接");
+  }
+  summary(); controls(); threads(); announce(currentAction||$("summary").textContent);
+}
+function panel(kind) {
+  const cards={
+    review:["shield","允许修改这 2 个本机文件吗？",fileList(),'<button class="flat" data-act="diff">'+icon("code")+'查看全部差异</button><button class="outline" data-act="deny">拒绝</button><button class="primary" data-act="allow">允许一次</button>'],
+    ask:["chat","这份更新说明主要写给谁？","我会根据读者调整内容和用词。",'<button class="outline" data-act="dev">开发团队</button><button class="primary" data-act="user">普通用户</button>'],
+    failure:["alert","类型检查未通过","ThreadSidebar.tsx 第 48 行的标题可能为空，本机命令已退出。",'<button class="flat" data-act="errors">查看错误详情</button><button class="outline" data-act="stop">停止</button><button class="primary" data-act="explain">分析原因</button>'],
+    lost:["alert","暂时无法确认执行结果","中央网关连接已断开。本机操作可能仍在运行，恢复后仅核对回执。",'<button class="outline" data-act="stop">停止等待</button><button class="primary" data-act="recover">重新连接并核对</button>']
+  };
+  const [glyph,label,body,buttons]=cards[kind];
+  $("action").innerHTML='<section class="panel enter"><div class="row"><span class="symbol '+(kind==="failure"||kind==="lost"?"fail":kind==="ask"?"work":"")+'">'+icon(glyph)+'</span>'+label+'</div>'+(kind==="review"?body:'<div class="note">'+body+'</div>')+'<div class="decision">'+buttons+'</div></section>';
+  state(kind); track();
+}
+function cancelled() {
+  ++token; currentAction=""; $("action").replaceChildren(); $("answer").className="";
+}
+function finish(status,text) {
+  cancelled(); state(status);
+  output=text; $("answer").textContent=text;
+  $("post").innerHTML=(written?fileList():"")+'<div class="flex"><button class="icon" data-act="copy" aria-label="复制回复" title="复制回复">'+icon("copy")+'</button><button class="dim" data-act="again">'+icon("replay")+'重新演示</button></div>';
+  track();
+}
+// Use a virtual timeline for speed and pause. Ignore callbacks left over from another scenario.
+function animate(duration,update,end) {
+  const id=token;
+  let prev=performance.now(), t=0, base=elapsed;
+  function tick(now) {
+    if(id!==token)return;
+    if(!paused&&!document.hidden)t+=Math.min(100,now-prev)*speed;
+    prev=now;
+    if(!paused) {
+      elapsed=base+Math.min(t,duration)/1000;
+      update(Math.min(1,t/duration));
+    }
+    if(t>=duration)end(); else requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+}
+function stream(text) {
+  // Keep the reader's position if they are reviewing older steps.
+  cancelled(); if(follow)expanded=false; state("stream");
+  $("answer").className="streaming"; $("answer").textContent="";
+  const chars=Array.from(text); let shown=-1,prev=-1;
+  if(reduced.matches){finish("done",text);return}
+  animate(chars.length*54,p=>{
+    const count=Math.ceil(p*chars.length);
+    if(count===shown)return;
+    shown=count;
+    $("answer").textContent=chars.slice(0,count).join("");
+    if(prev!==Math.floor(elapsed)){summary();prev=Math.floor(elapsed)}
+    track();
+  },()=>finish("done",text));
+}
+function run(queue,complete) {
+  cancelled();
+  function next() {
+    if(!queue.length){complete();return}
+    const [name,duration,item,callback]=queue.shift();
+    currentAction=name; state("running");
+    $("action").innerHTML='<div class="running enter">'+icon("spinner","spin")+'<span>'+name+'</span><time></time></div>';
+    const clock=$("action").querySelector("time");
+    let last=-1;
+    animate(duration*1000,p=>{
+      const seconds=Math.floor(p*duration);
+      if(seconds===last)return;
+      last=seconds; summary(); clock.textContent=fmt(seconds); track();
+    },()=>{
+      if(item)step(item);
+      if(callback)callback();
+      next();
+    });
+  }
+  next();
+}
+function start(index,replay=false,custom="") {
+  drafts[current]=$("draft").value; current=index;
+  $("draft").value=drafts[current]||""; sizeInput();
+  cancelled(); closeMenu(); $("toast").hidden=true; if(narrow.matches)rail(false);
+  expanded=preferOpen; written=false; follow=true; elapsed=0; disconnected=false;
+  $("answer").replaceChildren(); $("steps").replaceChildren(); $("post").replaceChildren();
+  $("empty").hidden=index!==-1; $("question").hidden=index===-1;
+  if(index===-1) {
+    $("title").textContent="新对话";
+    $("empty").innerHTML=document.querySelector(".brand .logo").outerHTML+'<h2>今天想做什么？</h2><p class="dim">选择一个场景，体验模拟执行过程。</p>'+[0,3,4].map(i=>'<button class="outline" data-example="'+i+'">'+scenarios[i][0]+'</button>').join("");
+    state("empty"); $("draft").focus();return;
+  }
+  const [title,prompt,kind]=scenarios[index];
+  $("title").textContent=title; $("question").textContent=custom||prompt;
+  const entries=tasks[kind];
+  if(!replay) {
+    elapsed=[11,7,4,11,4,3][index]; entries.forEach(step);
+    if(kind==="build")step(["command","生产构建通过","4 秒","vite build · 退出码 0"]);
+    if(results[kind]){expanded=false; finish("done",results[kind])}else panel(kind);
+    jump(); return;
+  }
+  const queue=entries.map((entry,i)=>{
+    if(typeof entry==="string")return ["中央处理中",i===0?1.2:1.8,entry];
+    const name={search:"正在本机搜索代码",read:"正在读取本机文件",command:"正在本机执行类型检查",monitor:"中央已派发，等待本机确认"};
+    return [name[entry[0]],parseInt(entry[2])||3,entry];
+  });
+  if(kind==="review")queue.push(["正在准备文件修改预览",2]);
+  if(kind==="build")queue.push(["正在本机执行构建",4,["command","生产构建通过","4 秒","vite build · 退出码 0"]]);
+  run(queue,()=>results[kind]?stream(results[kind]):panel(kind));
+  jump();
+}
+function act(key) {
+  switch(key) {
+    case "allow":
+      step(["shield","已允许本次修改","","仅允许预览中的两个文件"]);
+      run([
+        ["中央已派发，等待本机确认",1],
+        ["正在本机修改 2 个文件",2,["edit","已修改 2 个文件","2 秒","ThreadSidebar.tsx\nthread-sidebar.css"],()=>written=true],
+        ["正在本机执行类型检查",5,checked]
+      ],()=>stream(reviewAnswer));break;
+    case "deny": expanded=false;finish("denied","已取消本次修改，两个文件都保持原样。");break;
+    case "user":case "dev":
+      step(["chat","已回答 · "+(key==="user"?"普通用户":"开发团队"),"","更新说明的目标读者"]);
+      run([["中央正在整理更新说明",2]],()=>stream(key==="user"?"新版远舟更容易找到对话了。\n\n搜索时，标题里匹配的文字会高亮显示。连接中断后，远舟也会保留你的草稿，方便继续编辑。":"客户端更新说明\n\n• 侧栏复用标题匹配结果并适配深色主题。\n• 断线时保留草稿，重连后按对话核对执行回执。"));break;
+    case "explain":run([["中央正在分析错误",2]],()=>stream("检查未通过。第 48 行直接使用了可能为空的标题。\n\n建议先用空字符串作为默认值，再进行关键词匹配。尚未修改文件或重新运行检查。"));break;
+    case "errors":showDialog("本机命令输出","<pre><span>"+esc(tasks.failure[1][3])+"</span></pre>");break;
+    case "recover":run([["正在恢复中央连接",2,null,()=>disconnected=false],["正在核对本机回执",2,["check","已收到原操作回执","", "本机工作目录已返回。未重复执行。"]]],()=>stream("连接已恢复，本机设备在线。已找到断线前的执行回执，原请求已成功完成，没有重复执行。"));break;
+    case "stop":{
+      const uncertain=disconnected||currentAction.includes("回执");
+      finish("stopped",uncertain?"已停止等待。原操作结果仍需核对。":($("answer").textContent+"\n\n已停止本轮演示。"+(written?"已模拟应用的修改仍保留。":"")).trim());break;
+    }
+    case "again":start(current,true);break;
+    case "diff":changes();break;
+    case "copy":
+      if(!navigator.clipboard)toast("请选中文本复制");
+      else navigator.clipboard.writeText(output).then(()=>toast("已复制回复"),()=>toast("无法访问剪贴板，请选中文本复制"));
+      break;
+    case "close":$("modal").close();break;
+  }
+}
+function closeMenu() {
+  $("menu").hidden=true;
+  if(menuButton)menuButton.setAttribute("aria-expanded","false");
+  menuButton=null;
+}
+function popup(anchor,title,items) {
+  if(menuButton===anchor){closeMenu();return}
+  closeMenu(); menuButton=anchor; anchor.setAttribute("aria-expanded","true");
+  const menu=$("menu");
+  menu.innerHTML='<div class="caption">'+title+'</div>';
+  for(const [symbol,label,fn] of items) {
+    const button=document.createElement("button");
+    button.innerHTML=icon(symbol)+label;
+    button.onclick=()=>{closeMenu();anchor.focus();fn()};
+    menu.append(button);
+  }
+  menu.hidden=false;
+  const rect=anchor.getBoundingClientRect();
+  menu.style.left=Math.min(Math.max(8,rect.right-menu.offsetWidth),innerWidth-menu.offsetWidth-8)+"px";
+  menu.style.top=Math.max(8,rect.top>innerHeight/2?rect.top-menu.offsetHeight-6:rect.bottom+6)+"px";
+  menu.querySelector("button").focus();
+}
+$("menu").onkeydown=e=>{
+  if(!["ArrowDown","ArrowUp"].includes(e.key))return;
+  e.preventDefault();
+  const nodes=Array.from($("menu").querySelectorAll("button"));
+  nodes[(nodes.indexOf(document.activeElement)+(e.key==="ArrowDown"?1:-1)+nodes.length)%nodes.length].focus();
+};
+document.addEventListener("click",e=>{
+  const el=e.target.closest("button");
+  if(!e.target.closest("#menu")&&el!==menuButton)closeMenu();
+  if(!el)return;
+  const {act:key,group,thread,file,example}=el.dataset;
+  if(key)act(key);
+  if(group!==undefined){const n=Number(group);if(folded.has(n))folded.delete(n);else folded.add(n);threads()}
+  if(thread!==undefined) { $("filter").value=""; $("filter").hidden=true; start(Number(thread)) }
+  if(file!==undefined)changes(Number(file));
+  if(example!==undefined)start(Number(example),true);
+},true);
+function showReply() {
+  start(0);
+  step(["shield","已允许本次修改","","仅允许预览中的两个文件"]);
+  step(["edit","已修改 2 个文件","2 秒","ThreadSidebar.tsx\nthread-sidebar.css"]);
+  step(checked); written=true; elapsed+=8;
+  stream(reviewAnswer);
+}
+$("scenes").onclick=()=>popup($("scenes"),"跳转到演示场景",[
+  ["play","正在执行",()=>start(0,true)],["shield","等待确认",()=>start(0)],["chat","等待回答",()=>start(4)],
+  ["alert","执行失败",()=>start(1)],["monitor","连接中断",()=>start(2)],["edit","流式回复",showReply],["check","任务完成",()=>start(5)]
+]);
+$("speed").onclick=()=>popup($("speed"),"演示速度",[.5,1,2,4].map(n=>[n===speed?"check":"clock",n+"×",()=>{speed=n;controls()}]));
+function setMode(open) { preferOpen=open; expanded=open; summary();controls();track() }
+$("mode").onclick=()=>popup($("mode"),"执行过程",[
+  [preferOpen?"check":"list","默认展开",()=>setMode(true)],[preferOpen?"list":"check","默认精简",()=>setMode(false)]
+]);
+$("replay").onclick=()=>{
+  if(!active){start(current,true);return}
+  paused=!paused;summary();threads();controls();
+  document.body.classList.toggle("paused",paused);
+};
+function switchTheme() {
+  const dark=document.documentElement.dataset.theme!=="dark";
+  document.documentElement.dataset.theme=dark?"dark":"light";
+  $("theme").innerHTML=icon(dark?"sun":"moon");
+  $("theme").ariaLabel=$("theme").title=dark?"切换浅色模式":"切换深色模式";
+}
+$("theme").onclick=switchTheme;
+$("settings").onclick=()=>{
+  showDialog("演示设置",'<p>所有对话都使用本地示例数据。切换对话会重置演示进度，输入内容仅在当前页面内使用。</p>'+
+    '<label class="control">外观<select id="appearance"><option>浅色</option><option>深色</option></select></label>'+
+    '<label class="control">演示速度<select id="rate">'+[.5,1,2,4].map(n=>'<option value="'+n+'">'+n+'×</option>').join("")+'</select></label>'+
+    '<label class="control">执行过程<select id="density"><option>默认展开</option><option>默认精简</option></select></label>'+
+    '<p class="small">点击右上角的重播可从头体验。运行时可以暂停，点击输入框右下角的方块可停止任务。发送的文字会匹配预设演示，不会调用模型。</p>');
+  $("appearance").selectedIndex=Number(document.documentElement.dataset.theme==="dark");
+  $("appearance").onchange=switchTheme;
+  $("rate").value=String(speed); $("rate").onchange=e=>{speed=Number(e.target.value);controls()};
+  $("density").selectedIndex=preferOpen?0:1; $("density").onchange=e=>setMode(e.target.selectedIndex===0);
+};
+$("close").onclick=()=>$("modal").close();
+$("new").onclick=()=>start(-1);
+$("search").onclick=()=>{
+  if($("rail").hidden)rail(true);
+  $("filter").hidden=!$("filter").hidden;
+  if(!$("filter").hidden)$("filter").focus();
+  else {$("filter").value="";threads()}
+};
+$("filter").oninput=threads;
+document.addEventListener("keydown",e=>{
+  if($("modal").open)return;
+  if(e.key==="Escape") {
+    if(menuButton){menuButton.focus();closeMenu()}
+    else if(!$("filter").hidden)$("search").click();
+    else if(narrow.matches)rail(false);
+  }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();$("search").click()}
+});
+window.addEventListener("resize",()=>{closeMenu();track()});
+function sizeInput() {
+  const draft=$("draft");
+  draft.style.height="auto"; draft.style.height=draft.scrollHeight+"px";
+}
+$("add").onclick=()=>popup($("add"),"将示例放入输入框",[0,3,4,1,2].map(i=>["chat",scenarios[i][0],()=>{
+  $("draft").value=scenarios[i][1]; $("draft").focus(); sizeInput();controls();
+}]));
+$("draft").oninput=()=>{sizeInput();controls()};
+function send() {
+  const text=$("draft").value.trim();
+  if(!text){if(active)act("stop");return}
+  if(active||live()) {
+    step('<span class="dim">补充要求（模拟）</span> '+esc(text));
+    expanded=true;summary();toast("已展示补充要求，演示按预设流程继续");
+  } else {
+    const i=scenarios.findIndex(s=>s[1]===text);
+    const index=i>=0?i:/连接|设备/.test(text)?2:/文档|说明/.test(text)?4:/构建/.test(text)?3:/错误|报错/.test(text)?1:/汇总|测试/.test(text)?5:0;
+    $("draft").value=""; drafts[index]=""; start(index,true,text);
+    toast("模拟场景 · "+scenarios[index][0]);
+  }
+  $("draft").value="";sizeInput();controls();track();
+}
+$("submit").onclick=send;
+$("draft").onkeydown=e=>{
+  if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){
+    e.preventDefault();if($("draft").value.trim())send();
+  }
+};
+rail(!narrow.matches); start(0);
+</script>
+</body>
+</html>
