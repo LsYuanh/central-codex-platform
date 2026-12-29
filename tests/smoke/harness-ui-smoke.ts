@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { clientGitDiff, normalizeGatewayUiEvent, reduceExecutions, type ExecutionActivity } from "../../apps/desktop/src/gateway-ui-events.ts";
 
 const event = (method: string, params: Record<string, unknown> = {}) => normalizeGatewayUiEvent({method, params}, 1000);
-const start = event("device/tool/started", {requestId:"a",threadId:"thread-a",turnId:"turn-a",deviceId:"client-a",tool:"device_exec"});
+const start = event("device/tool/started", {requestId:"a",threadId:"thread-a",turnId:"turn-a",deviceId:"client-a",tool:"device_exec",startedAt:"2026-12-29T12:00:00Z"});
+assert(start.kind === "execution-start" && start.execution.startedAt === 1000, "never subtract the gateway clock from the UI clock");
+const missing = reduceExecutions([], event("device/tool/completed", {requestId:"late",status:"succeeded"}));
+assert.equal(missing[0].durationMs, undefined, "missing start must not be shown as a zero-duration action");
 let rows: ExecutionActivity[] = reduceExecutions([], start);
 assert.equal(rows[0].phase, "dispatched", "broker dispatch is not client execution acknowledgement");
 const log = event("device/tool/output", {requestId:"a",eventSequence:1,stream:"stdout",chunk:"本机测试\n"});

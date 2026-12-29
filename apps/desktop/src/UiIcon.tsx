@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 const paths = {
+  timer: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  attention: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6m0 3v.3",
+  shield: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5ZM8.5 12l2.5 2.5 5-5",
   undo: "M9 4 4 9l5 5M4 9h10a6 6 0 0 1 0 12h-3",
   pause: "M9 5v14M15 5v14",
   play: "m8 4 12 8-12 8V4Z",

@@ -16,7 +16,7 @@ const cases=[
  {id:'icon',label:'图标按钮',button:'text-icon-button',hover:'--hover',color:'--ink'},
  {id:'secondary',label:'次要按钮',button:'button-secondary',hover:'--hover',color:'--ink'},
  {id:'primary',label:'默认主按钮',hover:'--primary-hover',color:'--on-primary'},
- {id:'send',label:'发送按钮',button:'send-button',hover:'--send-accent-hover',color:'--on-send-accent'},
+ {id:'send',label:'发送按钮',button:'send-button',hover:'--primary-hover',color:'--on-primary'},
  {id:'selected',label:'选中导航',parent:'settings-nav',button:'active',hover:'--selected',color:'--ink'},
  {id:'process',label:'处理过程',button:'turn-process-toggle',hover:null,color:'--ink',filter:'none'},
 ];

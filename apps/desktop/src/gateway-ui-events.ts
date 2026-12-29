@@ -139,8 +139,8 @@ export function normalizeGatewayUiEvent(message: AppServerMessage, now = Date.no
     const requestId = string(p.requestId);
     if (!requestId) return invalid();
     if (message.method === "device/tool/started") {
-      const startedAt = typeof p.startedAt === "string" ? Date.parse(p.startedAt) : NaN;
-      return event({kind:"execution-start", execution:{requestId, threadId:string(p.threadId), turnId:string(p.turnId), deviceId:string(p.deviceId), tool:string(p.tool) ?? "device_tool", program:string(p.program), cwd:string(p.cwd), streaming:p.streaming === true, phase:"dispatched", status:"running", startedAt:Number.isFinite(startedAt) ? startedAt : now, lastSequence:0, logs:[]}});
+      // The event timestamp uses the gateway clock. Time locally until a measured duration arrives.
+      return event({kind:"execution-start", execution:{requestId, threadId:string(p.threadId), turnId:string(p.turnId), deviceId:string(p.deviceId), tool:string(p.tool) ?? "device_tool", program:string(p.program), cwd:string(p.cwd), streaming:p.streaming === true, phase:"dispatched", status:"running", startedAt:now, lastSequence:0, logs:[]}});
     }
     if (message.method === "device/tool/output") {
       const sequence = number(p.eventSequence);
@@ -180,7 +180,7 @@ export function reduceExecutions(current: ExecutionActivity[], event: GatewayUiE
     // Completion may be the first observed event after reconnect. Retain it so
     // a delayed start never creates a permanently running card.
     const rows = current.some(row => row.requestId === event.requestId) ? current : [...current, {requestId:event.requestId, threadId:event.threadId, turnId:event.turnId, tool:"device_tool", streaming:false, phase:"dispatched" as const, status:"unknown" as const, startedAt:now, lastSequence:0, logs:[]}];
-    return rows.map(row => row.requestId !== event.requestId || !["running", "unknown"].includes(row.status) ? row : {...row, phase:event.status === "unknown" ? row.phase : "finished" as const, status:event.status, durationMs:event.durationMs ?? Math.max(0, now-row.startedAt), exitCode:event.exitCode, error:event.error, uiError:undefined, diff:event.diff, patch:event.patch, truncated:row.truncated || event.truncated}).slice(-24);
+    return rows.map(row => row.requestId !== event.requestId || !["running", "unknown"].includes(row.status) ? row : {...row, phase:event.status === "unknown" ? row.phase : "finished" as const, status:event.status, durationMs:event.durationMs ?? (row.status === "running" ? Math.max(0, now-row.startedAt) : row.durationMs), exitCode:event.exitCode, error:event.error, uiError:undefined, diff:event.diff, patch:event.patch, truncated:row.truncated || event.truncated}).slice(-24);
   }
   if (event.kind === "runtime-unavailable" || (event.kind === "connection" && event.state === "offline") || (event.kind === "device" && event.state === "offline")) {
     return current.map(row => row.status !== "running" ? row : {...row, status:"unknown", durationMs:Math.max(0,now-row.startedAt), error:event.kind === "runtime-unavailable" ? event.error : t("连接已断开，客户端操作结果未知；请核对后再重试"), uiError:event.kind === "runtime-unavailable" ? event.uiError : uiMessage("连接已断开，客户端操作结果未知；请核对后再重试")});

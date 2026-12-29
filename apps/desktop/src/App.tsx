@@ -48,9 +48,10 @@ import { ThreadDeleteDialog } from "./ThreadDeleteDialog";
 import { ArchivedChats } from "./ArchivedChats";
 import { loadArchivedChats } from "./archived-chats";
 import { useThreadIdCopy } from "./useThreadIdCopy";
-import { TurnTimingStore, timingScope } from "./turn-timing";
+import { TurnTimingStore, timingScope, formatTurnDuration } from "./turn-timing";
+import { ApprovalSummary } from "./ApprovalSummary";
 import { groupConversation, reduceConversationEvent } from "./conversation-content";
-import { TurnConversation } from "./TurnConversation";
+import { TurnConversation, executionName } from "./TurnConversation";
 import { QuestionDrafts, UserInputQuestions } from "./UserInputQuestions";
 import { ComposerActions, type ComposerPopover } from "./ComposerActions";
 import { GoalEditorPanel, GoalStatusBar, readGoal, useGoalControl } from "./GoalPanel";
@@ -884,7 +885,6 @@ export default function App() {
         if (kind === "user-input") questionDrafts.attach(event.approval.id, event.approval.params);
         setApprovals((current) => [...current.filter((item) => item.id !== event.approval.id), event.approval]);
         setApprovalResponse(kind === "user-input" ? '{"answers":{}}' : '{"decision":"accept"}');
-        if (eventThreadId && kind !== "user-input") updateThreadMessages(eventThreadId, (current) => [...current, { id: crypto.randomUUID(), role: "system", content: t("App Server 请求审批或用户输入"), uiMessage: uiMessage("App Server 请求审批或用户输入") }]);
         if (eventThreadId && eventThreadId !== threadIdRef.current) {
           setBackgroundNotices((current) => [...current.filter((notice) => notice.threadId !== eventThreadId), { id: crypto.randomUUID(), threadId: eventThreadId, approvalId:event.approval.id, message: uiMessage("后台对话需要你的确认") }].slice(-3));
         }
@@ -1283,7 +1283,7 @@ export default function App() {
       } else surface.style.setProperty("--approval-height", "0px");
       window.cancelAnimationFrame(frame);
       if (followMessagesRef.current) frame = window.requestAnimationFrame(() => {
-        messagesElement.scrollTo({ top: messagesElement.scrollHeight, behavior: "auto" });
+        if (followMessagesRef.current) messagesElement.scrollTo({ top: messagesElement.scrollHeight, behavior: "auto" });
       });
     };
     const observer = new ResizeObserver(measure);
@@ -1294,7 +1294,10 @@ export default function App() {
     return () => { observer.disconnect(); window.cancelAnimationFrame(frame); };
   }, [activePage, approval?.id]);
 
-  useEffect(() => {
+  // Markdown and logs can change height after the network event is committed.
+  // Observe the rendered tail, not every token. An upward scroll cancels following.
+  const tailId = messages.at(-1)?.id;
+  useLayoutEffect(() => {
     const element = messageListRef.current;
     if (!element) return;
     if (scrollThreadRef.current !== threadId) {
@@ -1302,12 +1305,17 @@ export default function App() {
       followMessagesRef.current = true;
       setShowLatest(false);
     }
-    if (!followMessagesRef.current) { setShowLatest(true); return; }
-    const frame = window.requestAnimationFrame(() => {
-      element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [messages, executions, turnRunning, threadId, activePage, timingVersion]);
+    const follow = () => {
+      if (followMessagesRef.current) element.scrollTop = element.scrollHeight;
+    };
+    const observer = new ResizeObserver(follow);
+    if (element.lastElementChild) observer.observe(element.lastElementChild);
+    // A later system notice can follow a still-streaming turn.
+    const activeTurn = element.querySelector(".conversation-turn[data-running=true]");
+    if (activeTurn) observer.observe(activeTurn);
+    follow();
+    return () => observer.disconnect();
+  }, [threadId, activePage, tailId, turnId, turnRunning, timingVersion]);
 
   const sendSteering = useCallback(async () => {
     const codexia = codexiaRef.current;
@@ -1893,6 +1901,10 @@ export default function App() {
                 ) : conversationGroups.map(group => <TurnConversation key={`${threadId}:${group.id}`} group={group}
                   timing={threadTimings.find(timing => timing.turnId === group.turnId)}
                   running={turnRunning && Boolean(group.turnId) && group.turnId === turnId} now={executionClock}
+                  readingHistory={showLatest}
+                  waiting={approval && approval.threadId === threadId && group.turnId && group.turnId === turnId
+                    && (!asRecord(approval.params)?.turnId || asRecord(approval.params)?.turnId === group.turnId)
+                    ? approval.kind === "user-input" ? "answer" : "approval" : undefined}
                   executions={visibleExecutions.filter(execution => execution.turnId === group.turnId)}
                   renderExecution={execution => <ExecutionPanel executions={[execution]} now={executionClock} continuing={false} />}
                   renderMessage={message => <Fragment key={message.id}><ChatBubble message={message} images={markdownImages}
@@ -1920,10 +1932,15 @@ export default function App() {
                 <UserInputQuestions key={String(approval.id)} params={approval.params} progress={questionDrafts.forTicket(approval.id)}
                   disabled={appState !== "online" || mode === "central-gateway" && deviceState !== "online"} submit={sendApprovalResponse} />
               ) : approval && (
-                <div className="approval-card" role="alert" aria-live="assertive">
-                  <div className="approval-heading"><span className="approval-icon">!</span><div><strong>{t("需要你的确认")}</strong><p>{t("Codex 请求执行一项操作")}</p><code className="approval-method">{approval.method}</code>{approval.method === "device/fileChange/requestApproval" && <p>{t("仅批准本次客户端补丁；Local Agent 将在执行前重新核对文件版本。目标设备、工作区及完整补丁如下。")}</p>}<pre>{JSON.stringify(approval.params, null, 2)}</pre></div></div>
+                <div className="approval-card" key={String(approval.id)} role="alert">
+                  <ApprovalSummary request={approval} />
                   {approval.kind === "approval" ? (
-                    <div className="button-row"><button onClick={() => decideApproval("accept")}>{t("允许一次")}</button>{!approval.method.startsWith("device/") && <button className="button-secondary" onClick={() => decideApproval("acceptForSession")}>{t("本会话允许")}</button>}<button className="button-secondary" onClick={() => decideApproval("decline")}>{t("拒绝")}</button><button className="button-quiet" onClick={() => decideApproval("cancel")}>{t("取消")}</button></div>
+                    <div className="button-row">
+                      <button className="button-quiet" onClick={() => decideApproval("cancel")}>{t("取消")}</button>
+                      <button className="button-secondary" onClick={() => decideApproval("decline")}>{t("拒绝")}</button>
+                      {!approval.method.startsWith("device/") && <button className="button-secondary" onClick={() => decideApproval("acceptForSession")}>{t("本会话允许")}</button>}
+                      <button onClick={() => decideApproval("accept")}>{t("允许一次")}</button>
+                    </div>
                   ) : (
                     <div className="custom-response"><p>{t("该请求需要自定义 JSON 响应。")}</p><textarea value={approvalResponse} onChange={(event) => setApprovalResponse(event.target.value)} rows={4} /><button onClick={sendCustomApprovalResponse}>{t("发送 JSON 响应")}</button></div>
                   )}
@@ -2113,15 +2130,19 @@ function ExecutionPanel({ executions, now, continuing }: { executions: Execution
   useLocale();
   return <aside className="execution-dock" aria-label={t("本机任务执行状态")} aria-live="polite">
     {executions.map((execution) => {
-      const elapsed = execution.durationMs ?? Math.max(0, now - execution.startedAt);
-      const title = execution.status === "running" && execution.phase === "dispatched" ? t("已派发操作，等待本机确认") : execution.tool === "device_exec"
-        ? t("正在本机执行命令")
-        : executionToolLabel(execution.tool);
-      const status = execution.status === "running" && execution.phase === "dispatched" ? t("中央已派发") : executionStatusLabel(execution.status);
+      const live = execution.status === "running";
+      const elapsed = execution.durationMs ?? (live ? Math.max(0, now - execution.startedAt) : undefined);
+      const duration = elapsed === undefined ? undefined : !live && elapsed < 1000 ? t("不足 1 秒") : formatTurnDuration(elapsed);
+      const waiting = live && execution.phase === "dispatched";
+      const title = live && !waiting ? execution.tool === "device_exec" ? t("正在本机执行命令")
+        : executionToolLabel(execution.tool) : executionName(execution.tool);
+      const status = waiting ? t("中央已发起，等待本机回执") : live ? undefined : executionStatusLabel(execution.status);
       return <details className={`execution-card execution-${execution.status}`} key={execution.requestId}>
         <summary>
-          <span className={execution.status === "running" ? "spinner" : "execution-status-dot"} aria-hidden="true" />
-          <span className="execution-summary-copy"><strong>{execution.status === "running" ? title : title.replace(t("正在"), "")}</strong><small>{status} · {formatDuration(elapsed)}</small></span>
+          {live ? <span className="spinner" aria-hidden="true" /> : <UiIcon name={execution.status !== "succeeded" ? "attention"
+            : execution.tool === "device_exec" ? "terminal" : execution.tool.includes("search") ? "search"
+            : execution.tool.includes("patch") ? "edit" : "file"} />}
+          <span className="execution-summary-copy"><strong>{title}</strong><small>{[status,duration].filter(Boolean).join(" · ")}</small></span>
           <span className="execution-chevron">›</span>
         </summary>
         <div className="execution-body">
@@ -2164,23 +2185,16 @@ function executionStatusLabel(status: ExecutionStatus): string {
   return ({running:t("执行中"),succeeded:t("已完成"),failed:t("执行失败"),cancelled:t("已中断"),timed_out:t("执行超时"),denied:t("权限拒绝"),offline:t("设备离线"),unknown:t("结果未知")} as Record<ExecutionStatus,string>)[status];
 }
 
-function formatDuration(milliseconds: number): string {
-  const total = Math.max(0, Math.floor(milliseconds / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  return hours > 0
-    ? `${String(hours).padStart(2,"0")}:${String(minutes).padStart(2,"0")}:${String(seconds).padStart(2,"0")}`
-    : `${String(minutes).padStart(2,"0")}:${String(seconds).padStart(2,"0")}`;
-}
 
 function ChatBubble({ message, images, retryOutput,reference }: { message: ChatMessage; images: MarkdownImageReference[]; retryOutput:(output:OutputArtifact)=>Promise<void>;reference?:(output:OutputArtifact)=>Promise<void> }) {
   useLocale();
   const imageReferences = useMemo(() => [...(message.attachments ?? []), ...(message.outputs ?? []), ...images.slice().reverse()], [message.attachments, message.outputs, images]);
   const displayTime = formatMessageTime(message.createdAt);
   if (message.timingOnly) return null;
-  if (message.kind === "tool") return <div className="process-tool-summary">
-    <UiIcon name="terminal" /><span>{formatMessage(message.uiMessage ?? message.content)}</span>
+  if (message.kind === "tool") return <div className="process-tool-summary" data-state={message.itemStatus}>
+    {message.itemStatus === "running" ? <span className="spinner" aria-hidden="true" /> :
+      <UiIcon name={message.itemStatus === "completed" ? "check" : "attention"} />}
+    <span>{formatMessage(message.uiMessage ?? message.content)}</span>
     <span>{message.itemStatus === "running" ? t("处理中") : message.itemStatus === "failed" ? t("未成功") : message.itemStatus === "unknown" ? t("状态待核对") : t("已结束")}</span>
   </div>;
   if (!message.content && !message.outputs?.length && !message.attachments?.length) return null;
@@ -2189,7 +2203,7 @@ function ChatBubble({ message, images, retryOutput,reference }: { message: ChatM
       <article className={`chat-bubble bubble-${message.role}`}>
         {message.attachments?.length ? <MessageAttachments attachments={message.attachments}/> : null}
         {message.outputs?.map(output=><OutputCard key={output.id} output={output} retry={retryOutput} reference={reference}/>)}
-        <div className="bubble-content">
+        <div className={message.itemStatus === "running" && message.role === "assistant" ? "bubble-content is-streaming" : "bubble-content"}>
           <MarkdownMessage content={formatMessage(message.uiMessage ?? message.content)} streaming={message.itemStatus === "running"} images={imageReferences} />
         </div>
       </article>
