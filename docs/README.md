@@ -1,12 +1,12 @@
 # 文档导航
 
-维护基线：2026-12-28。这里汇总仓库中最近一次已记录的实现和部署状态，不代表每次打开文档时都重新检查了运行服务。
+维护基线为 2026-12-29。这里汇总仓库中最近一次已记录的实现和部署状态，不代表每次打开文档时都重新检查了运行服务。
 
 正式 Mac 已在原资料路径部署管理 2.0，运行包 `cfae5e61d1681e58`。本机 App 可直接查看用户与设备清单，修改时验证平台管理员。当前账号登录后管理后台自启，网关和模型手动启动，复用 Mac 上的 Codex 登录。管理入口仅限本机 App。查阅[操作手册](中央管理维护手册.md)、[验证与待验项](验证与已知限制.md)和[回退条件](发布与回退手册.md)。
 
 开发分支的六阶段改动、40 个工作流、20 组验收证据与跨机缺口见[V1.0 实施与验收矩阵](远舟%20V1.0%20实施与验收矩阵.md)。分组复演见[开发指南](开发指南.md)。2026-12-21 Mac 中央先部署 `4aff9e6` 对应运行包，见[部署验收记录](../harness/verification/v1-central-4aff9e6-20261221.json)和[回退说明](发布与回退手册.md)。后续 Windows 与 Mac 原生窗口、一次性日程及隔离回退见[双机验收记录](../harness/verification/v1-two-host-4aff9e6-20261221.json)。同日已切换至断流诊断包 `b66d2e486d24f936`，见[正式链路复验](../harness/verification/v1-central-stream-20261221.json)。
 
-[客户端 0.3.8](../harness/verification/client-published-038-20261221.json) 已发布到 GitHub Latest 和远舟应用内更新渠道，支持 Windows x64、macOS Apple Silicon 和 Intel。详见[发布与回退](发布与回退手册.md)。
+[Windows x64 客户端 0.3.9](../harness/verification/client-published-039-20261229.json) 已发布到 GitHub Latest 和远舟应用内更新。当前正式网关支持手动选窗，电脑自动操作待配套网关上线。macOS 应用内更新暂时停用，Apple Silicon 和 Intel 用户可从 [0.3.8](https://github.com/LsYuanh/central-codex-platform/releases/tag/v0.3.8) 下载安装。详见[发布与回退](发布与回退手册.md)。
 
 Mac 中央 App 0.1.12 已在 2026-12-14 升级到 App Server 0.177.4，现有客户端可选择 GPT-6.3 Astra。部署版本、验收和回退见[模型认证](模型认证维护手册.md)与[发布与回退](发布与回退手册.md)。
 

@@ -1,0 +1,93 @@
+{
+  "version": "0.3.9",
+  "date": "2026-12-29",
+  "sourceCommit": "376787f7c5d8d3e194afbb5f876a7fb47961a152",
+  "github": {
+    "url": "https://github.com/LsYuanh/central-codex-platform/releases/tag/v0.3.9",
+    "releaseId": 502149759,
+    "tag": "v0.3.9",
+    "assets": [
+      {
+        "file": "SHA256SUMS.txt",
+        "bytes": 210,
+        "sha256": "15b69f5181a0be0001346a1f2f527bc521aea9b19a62e2d8892913bbdfb67213",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.9-windows-x64-setup.exe",
+        "bytes": 17118497,
+        "sha256": "75bd86d8f274601b4edc4bf0d3ba8ccd395fa951a57be8c0bc05765a40ef581f",
+        "publicDownloadVerified": true
+      },
+      {
+        "file": "yuanzhou-0.3.9-windows-x64-setup.exe.sig",
+        "bytes": 416,
+        "sha256": "e72128bab2fa13dfa073353050cd50d5b19a8f1a6d4e7cf4bffdc909100b6652",
+        "publicDownloadVerified": true
+      }
+    ],
+    "latest": true,
+    "remoteTagCommitVerified": true,
+    "downloadSignatureVerifiedWithPreviousKey": true
+  },
+  "channel": {
+    "previousVersion": "0.3.8",
+    "platforms": [
+      "windows-x86_64"
+    ],
+    "manifestSha256": "f83f84c57a75409fc99dd6103310f77fc666c892f21d1aec5c6eebe7bfaaf589",
+    "backupVerified": true,
+    "backupSha256": "c3ad1d6300d8ec97d8adb9e1a025d996c29466667b909cc897f57db605c24069",
+    "previousArtifactsVerified": 3,
+    "signaturesVerified": true,
+    "windowsLanVerified": true,
+    "windowsRelay": {
+      "bytes": 17118497,
+      "installerStarted": false,
+      "kind": "update-download",
+      "sha256": "75bd86d8f274601b4edc4bf0d3ba8ccd395fa951a57be8c0bc05765a40ef581f",
+      "signatureVerified": true,
+      "version": "0.3.9"
+    },
+    "artifacts": [
+      {
+        "file": "0.3.9-windows-x86_64.exe",
+        "sha256": "75bd86d8f274601b4edc4bf0d3ba8ccd395fa951a57be8c0bc05765a40ef581f",
+        "bytes": 17118497
+      }
+    ],
+    "testDevicesRevoked": true,
+    "temporaryDevices": 3,
+    "relayTestCredentialRemoved": true,
+    "centralRestartForClientUpdate": false,
+    "macOSUpdatesPaused": true
+  },
+  "packaging": {
+    "windowsPayloadMatched": true,
+    "privateWindowsBuildPathCheck": true,
+    "windowsAuthenticode": false,
+    "windowsGuiAndStaticRuntimeChecked": true,
+    "packagedAgentDocumentRegression": [
+      "windows-x86_64"
+    ],
+    "legacyOfficeFixturesPerPlatform": 11,
+    "packagedAgentUpdateSessionChecks": true,
+    "deviceBrokerSmoke": true
+  },
+  "computerUse": {
+    "testedWithLocalCatalogCode": {
+      "reportAccepted": true,
+      "legacyManual": true,
+      "legacyAutomatic": false,
+      "matchingGatewayAutomatic": true,
+      "desktopCannotStartModelOnlyAction": true,
+      "realModel": false
+    },
+    "productionGatewayUpdated": false,
+    "automaticModeEnabledOnProduction": false
+  },
+  "unverified": [
+    "fullInstalledClientUpgrade",
+    "computerUseWithRealModel"
+  ]
+}
