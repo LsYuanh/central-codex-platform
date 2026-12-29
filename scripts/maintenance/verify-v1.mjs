@@ -27,7 +27,7 @@ if(suite==='core'){
     'model-stream-recovery.test','model-transport-error.test',
     'agent-orchestration-smoke','v1-steering','v1-fair-admission','v1-question-recovery',
     'v1-history-action-smoke','v1-schedule-smoke','v1-memory','v1-model-selection',
-    'v1-model-grant','v1-attachment-media']);
+    'v1-model-grant','v1-attachment-media','v1-computer-tasks']);
   series(['harness-state-smoke','device-approvals-smoke','thread-pagination-client-smoke','v1-shortcuts','v1-attention','v1-browser-client',
     'v1-terminal-client','v1-voice-client','worker-manager-smoke','worker-manager-drain-smoke',
     'worker-manager-start-timeout-smoke','capacity-policy-smoke']);
@@ -52,7 +52,7 @@ if(suite==='core'){
     series(['v1-capabilities','v1-device-smoke','v1-multi-device','v1-cross-device','v1-git-smoke','v1-git-worktree-smoke','v1-git-ignored',
       'v1-terminal-agent','v1-extensions-agent','v1-artifacts-smoke','v1-browser-agent','v1-voice-agent',
       'client-update-session-smoke','skills-smoke','project-gateway-smoke','harness-gateway-smoke',
-      'v1-computer-smoke']);
+      'v1-computer-smoke','v1-computer-gateway','v1-computer-edge']);
   }else{
     env.V1_NATIVE_EXE=resolve(root,'target/v1-desktop-qa.exe');
     const qa=await readFile(env.V1_NATIVE_EXE);
@@ -62,7 +62,7 @@ if(suite==='core'){
     }
     for(const name of ['thread-pagination-ui-smoke','v1-sidebar-window','v1-task-reconnect-ui','agent-panel-ui-smoke','v1-history-action-ui',
       'v1-schedule-ui','v1-model-ui','v1-attachment-ui','v1-git-ui-smoke','v1-terminal-ui','v1-artifacts-ui-smoke',
-      'v1-ocr-ui','v1-files-ui','v1-browser-ui','v1-computer-ui-smoke','v1-commands-ui','v1-command-switch','v1-voice-ui','v1-extensions-ui','v1-memory-ui'])
+      'v1-ocr-ui','v1-files-ui','v1-browser-ui','v1-computer-ui-smoke','v1-computer-task-ui','v1-commands-ui','v1-command-switch','v1-voice-ui','v1-extensions-ui','v1-memory-ui'])
       smoke(name,'--native',...options);
   }
 }

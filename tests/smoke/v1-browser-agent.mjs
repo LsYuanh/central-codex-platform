@@ -50,9 +50,25 @@ try {
 
   const status=await run('status');
   assert(status.browsers.length>0,'A fixture browser is required');
+  const visits=()=>site.requests.filter(r=>r.path==='/'&&r.method==='GET').length;
+  const before=visits();
   const first=await run('open',{url,visible});
   assert.equal(first.sourceUrl,url);
   assert.equal(first.origin,'deviceBrowser');
+  assert.equal(visits(),before+1,'Automatic selection must not repeat a navigation');
+  if(process.platform==='win32'&&status.browsers[0]==='edge'&&first.browser==='chrome'){
+    // A broken pipe may recover on a later launch. It must never silently
+    // select the already-working Chrome for a specifically selected Edge.
+    const specific=await run('open',{url,visible:false,browser:'edge',profile:'explicit'}).catch(error=>{
+      assert.equal(error.code,'BROWSER_TARGET_GONE');
+      assert.equal(visits(),before+1,'Lost startup pipe must not send the URL');
+    });
+    if(specific){
+      assert.equal(specific.browser,'edge');
+      await run('close',target(specific));
+    }
+    console.log('PASS automatic browser recovery before navigation and explicit browser selection');
+  }
   const other={threadId:'other-owner'};
   await assert.rejects(run('inspect',target(first),other),/TARGET_GONE/);
   let page=await inspect(first,'本机浏览器验收');

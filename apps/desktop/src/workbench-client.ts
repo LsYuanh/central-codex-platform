@@ -9,6 +9,8 @@ export type WorkbenchProps = {
   projectRoot?: string;
   online: boolean;
   openThread: (threadId: string) => void;
+  requestComputer?: () => void;
+  computerSettings?: () => void;
   language: string;
   available?: (family:string, action:string) => boolean;
 };

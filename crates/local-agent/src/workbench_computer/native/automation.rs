@@ -26,7 +26,7 @@ pub(super) struct Control {
     pub id: String,
     pub label: String,
     pub actions: Vec<&'static str>,
-    bounds: [i32; 4],
+    pub bounds: [i32; 4],
     checked: Option<i32>,
     selected: Option<bool>,
 }
@@ -41,11 +41,14 @@ impl Control {
 pub(super) struct Observation {
     pub version: String,
     pub controls: Vec<Control>,
+    pub frame: Option<Arc<image::RgbImage>>,
+    pub edit_focused: bool,
+    pub focus_id: String,
 }
 
 impl Observation {
     pub fn value(&self, target: &Target) -> Value {
-        json!({"phase":"active","target":target.value(),"version":self.version,
+        json!({"phase":"active","target":target.value(),"version":self.version,"editFocused":self.edit_focused,
             "controls":self.controls.iter().map(Control::value).collect::<Vec<_>>()})
     }
 }
@@ -54,6 +57,7 @@ impl Observation {
 pub(super) enum Intent {
     Observe,
     Capture,
+    Gesture(input::Gesture),
     Apply {
         control: Control,
         action: String,
@@ -64,6 +68,8 @@ pub(super) enum Intent {
 pub(super) enum Outcome {
     Read(Observation, Option<Value>),
     Applied,
+    Updated(Target, Observation, Value, u32),
+    AppliedPaused(String),
 }
 
 struct Apartment;
@@ -103,7 +109,10 @@ fn identity(element: &IUIAutomationElement) -> Result<String, String> {
 
 fn safe(element: &IUIAutomationElement, target: &Target) -> Result<(), String> {
     unsafe {
-        if element.CurrentProcessId().map_err(|_| UNAVAILABLE)? as u32 != target.pid {
+        let pid = element.CurrentProcessId().map_err(|_| UNAVAILABLE)? as u32;
+        if pid != target.pid
+            && !target.owns_window(element.CurrentNativeWindowHandle().map_err(|_| LOST)?, pid)
+        {
             return Err(LOST.into());
         }
         if element
@@ -125,7 +134,7 @@ fn safe(element: &IUIAutomationElement, target: &Target) -> Result<(), String> {
     Ok(())
 }
 
-fn check_focus(api: &IUIAutomation, target: &Target) -> Result<(), String> {
+fn check_focus(api: &IUIAutomation, target: &Target) -> Result<(String, bool), String> {
     if !target.focused() {
         return Err(LOST.into());
     }
@@ -138,7 +147,12 @@ fn check_focus(api: &IUIAutomation, target: &Target) -> Result<(), String> {
     ) {
         return Err(BLOCKED.into());
     }
-    Ok(())
+    // Browser fields can share an HWND. Bind input to the actual UIA focus
+    // without reading the field's content or publishing its runtime ID.
+    Ok((
+        identity(&focused)?,
+        unsafe { focused.CurrentControlType() }.map_err(|_| UNAVAILABLE)? == UIA_EditControlTypeId,
+    ))
 }
 
 // All COM pointers stay in this worker's apartment. Only immutable, non-secret
@@ -273,7 +287,12 @@ fn scan(
     }
 }
 
-fn guarded(session: &Session, epoch: u64, target: &Target, last: u32) -> Result<(), String> {
+pub(super) fn guarded(
+    session: &Session,
+    epoch: u64,
+    target: &Target,
+    last: u32,
+) -> Result<(), String> {
     if !session.valid(epoch) {
         return Err("COMPUTER_REVOKED".into());
     }
@@ -300,9 +319,12 @@ fn connect() -> Result<(Apartment, IUIAutomation), String> {
     }
 }
 
-pub(super) fn focus_check(target: &Target) -> Result<(), String> {
+pub(super) fn focus_check(target: &Target, expected: &str) -> Result<(), String> {
     let (_com, api) = connect()?;
-    check_focus(&api, target)
+    if check_focus(&api, target)?.0 != expected {
+        return Err(LOST.into());
+    }
+    Ok(())
 }
 
 pub(super) fn perform(
@@ -316,14 +338,30 @@ pub(super) fn perform(
     guarded(session, epoch, target, last)?;
     let (_com, api) = connect()?;
     let controls = scan(&api, target)?;
+    let (focus_id, edit_focused) = check_focus(&api, target)?;
     if !matches!(intent, Intent::Observe)
         && expected.is_some_and(|old| {
-            !old.controls
-                .iter()
-                .eq(controls.iter().map(|(control, _)| control))
+            old.focus_id != focus_id
+                || old.edit_focused != edit_focused
+                || !old
+                    .controls
+                    .iter()
+                    .eq(controls.iter().map(|(control, _)| control))
         })
     {
         return Err(STALE.into());
+    }
+    let ensure = || {
+        let (now, edit) = check_focus(&api, target)?;
+        if now != focus_id || edit != edit_focused {
+            return Err(LOST.into());
+        }
+        guarded(session, epoch, target, last)
+    };
+    if let Intent::Gesture(gesture) = &intent {
+        let view = expected.ok_or(STALE)?;
+        gesture.execute(session, epoch, target, last, view, ensure)?;
+        return Ok(Outcome::Applied);
     }
     if let Intent::Apply {
         control,
@@ -339,23 +377,21 @@ pub(super) fn perform(
             return Err(STALE.into());
         }
         safe(element, target)?;
-        check_focus(&api, target)?;
-        // No post-message, keystroke simulation, background click, coordinates
-        // or focus changes. Recheck the lease immediately before invoking UIA.
+        // Recheck the lease and focus immediately before invoking UIA.
         unsafe {
             match action.as_str() {
                 "invoke" => {
                     let op = element
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                         .map_err(|_| STALE)?;
-                    guarded(session, epoch, target, last)?;
+                    ensure()?;
                     op.Invoke()
                 }
                 "toggle" => {
                     let op = element
                         .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                         .map_err(|_| STALE)?;
-                    guarded(session, epoch, target, last)?;
+                    ensure()?;
                     op.Toggle()
                 }
                 "select" => {
@@ -364,14 +400,14 @@ pub(super) fn perform(
                             UIA_SelectionItemPatternId,
                         )
                         .map_err(|_| STALE)?;
-                    guarded(session, epoch, target, last)?;
+                    ensure()?;
                     op.Select()
                 }
                 "setValue" => {
                     let op = element
                         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                         .map_err(|_| STALE)?;
-                    guarded(session, epoch, target, last)?;
+                    ensure()?;
                     op.SetValue(&BSTR::from(value.as_str()))
                 }
                 _ => return Err(STALE.into()),
@@ -380,9 +416,14 @@ pub(super) fn perform(
         }
         return Ok(Outcome::Applied);
     }
+    let mut frame = None;
     let capture = if matches!(intent, Intent::Capture) {
         guarded(session, epoch, target, last)?;
-        let image = capture::capture(target)?;
+        let pixels = capture::frame(target)?;
+        let image = capture::encode(&pixels, target)?;
+        if session.task.is_some() {
+            frame = Some(Arc::new(pixels));
+        }
         if !controls
             .iter()
             .map(|(row, _)| row)
@@ -394,10 +435,13 @@ pub(super) fn perform(
     } else {
         None
     };
-    guarded(session, epoch, target, last)?;
+    ensure()?;
     Ok(Outcome::Read(
         Observation {
             version: Uuid::new_v4().to_string(),
+            frame,
+            edit_focused,
+            focus_id,
             controls: controls.into_iter().map(|(control, _)| control).collect(),
         },
         capture,

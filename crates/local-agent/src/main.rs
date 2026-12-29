@@ -736,6 +736,16 @@ fn start_attachment_stdio(
                     if method.starts_with("voice/") {
                         return local_voice::call(method, &v["params"]);
                     }
+                    #[cfg(windows)]
+                    if matches!(
+                        method,
+                        "computer/permissions"
+                            | "computer/revoke"
+                            | "computer/activity"
+                            | "computer/stopTask"
+                    ) {
+                        return workbench_computer::local(method, &v["params"]);
+                    }
                     if method == "computer/stop" {
                         workbench_computer::close_all();
                         return Ok(json!({"stopped":true}));

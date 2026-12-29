@@ -12,7 +12,7 @@ const FAILED: &str = "COMPUTER_CAPTURE_FAILED";
 
 /// A memory-only DIB. PrintWindow asks the approved application to render its
 /// own window. Never copy desktop pixels or capture a neighboring window.
-pub(super) fn capture(target: &Target) -> Reply {
+pub(super) fn frame(target: &Target) -> Result<RgbImage, String> {
     let [left, top, right, bottom] = target.rect;
     let width = right.checked_sub(left).ok_or(FAILED)?;
     let height = bottom.checked_sub(top).ok_or(FAILED)?;
@@ -77,10 +77,19 @@ pub(super) fn capture(target: &Target) -> Reply {
     } else {
         image
     };
+    Ok(preview.into_rgb8())
+}
+
+pub(super) fn encode(preview: &RgbImage, target: &Target) -> Reply {
+    let width = target.rect[2] - target.rect[0];
+    let height = target.rect[3] - target.rect[1];
     let mut png = Cursor::new(Vec::new());
     preview
         .write_to(&mut png, ImageFormat::Png)
         .map_err(|_| FAILED)?;
+    if png.get_ref().len() > 8 * 1024 * 1024 {
+        return Err("COMPUTER_CAPTURE_TOO_LARGE".into());
+    }
     Ok(
         json!({"mime":"image/png","width":preview.width(),"height":preview.height(),
         "pixelWidth":width,"pixelHeight":height,"data":STANDARD.encode(png.into_inner())}),

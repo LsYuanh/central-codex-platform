@@ -27,6 +27,17 @@
 - Windows `computer` 使用本机窗口选择、短期租约和 UI Automation。前台目标、进程、控件快照、屏幕状态或权限变化会中断操作。网关不能提供任意窗口句柄、伪造本机同意或恢复已撤销的会话。
 - `connector/credential`、`connector/details`、`computer/stop` 及 `voice/*` 仅接受 Tauri 继承的本机管道请求。识别文本由用户决定是否插入草稿。设备上报不含麦克风数据、口令或命令参数。
 
+## Windows 对话中的电脑操作（2026-12-29，开发分支）
+
+新版 Windows Agent 在 `catalog/v1` 的 `computer` 条目中增加 `useApp finish click move drag scroll type press`。网关仅对声明了这些动作的设备提供相应指引。旧版手动选择仍走 `start`、`heartbeat`、`status`、`pause` 和 `stop`。桌面不能以工作台请求代替模型发起连续输入。
+
+1. 模型在交互式主对话通过 `device_exec` 使用 `program="codexia.tools"` 和 `args=["computer",action,JSON.stringify(params)]`。设备审批仍走原生准备和完成接口。网关重新核对已准入的轮次、对话归属、原连接和能力修订，向 `workbench/action` 写入内部 `__sessionOwner`、`__computerTurn`。计划模式不能启动，子代理、定时任务和自主目标不能使用此路径。
+2. `useApp {app,language?}` 只接收应用名。设备选择可核实的单个窗口，先检查本机授权。网关按 250 毫秒轮询初始状态，首次 `active` 心跳消费一张截图。普通续租间隔 1.5 秒，设备在 8 秒没有续租时独立失效。一次应用会话最长 15 分钟。设备同一时刻只允许一个窗口会话。
+3. 后续观察和输入携带 `sessionId` 与最新 `version`。优先用 `invoke toggle select setValue` 的 `controlId`。`observe` 只返回控件，坐标输入前需要 `screenshot` 返回的画面。控件 `rect` 为屏幕物理坐标。模型收到的 `imagePoint` 和 `click move drag scroll` 坐标为返回图片左上角起算的整数像素。窗口可缩小至 1920 × 1440 以内。点击支持左右键及左键双击，拖动用 `toX/toY`，滚轮 `dy` 为 ±1 到 ±10，正值向下。`type` 最多 96 个 UTF-16 单元，`press` 仅接收受限键名。
+4. 需要逐次人工确认时，网关先对已绑定的连续会话发送内部 `computer.review` 预览。它只显示具体操作，本机确认只返回被审操作编号、会话和版本。网关重新校验后才发送真实动作。Agent 核对原编号、动作、参数、画面和时效，批准只能消费一次。模型与桌面均不能直接请求此内部动作。明确拒绝不会转成人工放行。设备还独立核对可能提交、删除、支付等操作以及无法识别的点击。
+5. 设备成功执行后复查窗口并返回新画面和新版本。网关在工具后处理完成后复查活动会话的原连接和窗口会话编号，再检查 PNG 文件头尾、尺寸和 8 MiB 上限，把图片作为 `inputImage` 单独返回给 Worker，文字回执仅含画面尺寸及结构化结果。普通工具事件不转发截图。已执行但失去观察条件时返回 `applied=true, phase=paused`。结果不明时返回 `COMPUTER_RESULT_UNKNOWN`。两种情况都不能自动重复动作。
+6. `finish {sessionId}` 只释放当前应用控制，不关闭应用。切换应用重新调用 `useApp`。接管、暂停、撤销、超时或切换连接后不得自动续用原授权。完成、取消和断线回收活动会话。`computer/activity`、`computer/stopTask`、`computer/permissions`、`computer/revoke` 仅供桌面继承的本机管道使用。读取活动状态不续租，不返回控件或截图。只有本机授权浮窗能新增长期授权。
+
 ## 设备能力报告和工作台调用（2026-12-21，开发分支）
 
 `agent.hello` 仍报告字符串能力。只有双方在 hello 与 hello_ack 中都声明 `catalog/v1` 时，新 Agent 才发送 `agent.capabilities`。每次完整快照含正整数 `revision` 及 `features`。每个条目含 `id`、`version`、`operations` 和按动作列原因码的可选 `unavailable`。连接内只接收严格递增的版本。新连接独立协商。网关按已实现的动作、会话权限、用户和设备能力取交集，未知能力不注入模型。旧协议仍可处理原有方法。

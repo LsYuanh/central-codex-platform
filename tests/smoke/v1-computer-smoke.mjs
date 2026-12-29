@@ -1,26 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-// Windows-only, isolated WinForms application and loopback Agent. The fixture
-// can act only on its own controls and its paired Agent's native consent strip.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtemp } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startV1Agent } from '../support/v1-agent.mjs';
+import { startComputerFixture, until } from '../support/v1-computer-window.mjs';
 
-assert.equal(process.platform,'win32','Requires a Windows interactive desktop');
-const output=await mkdtemp(resolve('target','v1-computer-'));
-const framework=join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319');
-const exe=join(output,'YuanWindowFixture.exe');
-execFileSync(join(framework,'csc.exe'),[
-  '/nologo','/target:winexe','/out:'+exe,'/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll','/reference:Accessibility.dll',
-  ...['UIAutomationClient','UIAutomationTypes','WindowsBase'].map(name=>'/reference:'+join(framework,'WPF',name+'.dll')),
-  resolve('tests/smoke/v1-computer-fixture.cs'),
-],{windowsHide:true,stdio:'inherit'});
-const qa=spawn(exe,['0'],{windowsHide:false,stdio:['pipe','pipe','inherit']});
-const lines=createInterface({input:qa.stdout})[Symbol.asyncIterator]();
+const {qa,cmd,close}=await startComputerFixture();
 let agent,sessionId;
 const call=async(action,params={},options)=>{
   // Keep the caller's stack on failures. Never put the window title, input
@@ -28,28 +13,6 @@ const call=async(action,params={},options)=>{
   try{return await agent.call('computer',action,params,options);}
   catch(error){throw Object.assign(Error(action+' '+error.message),{code:error.code});}
 };
-async function cmd(name) {
-  if(name)qa.stdin.write(name+'\n');
-  let timer;
-  try {
-    const {done,value}=await Promise.race([lines.next(),new Promise((_,reject)=>{
-      timer=setTimeout(()=>reject(Error('Fixture timeout '+(name??'startup'))),7000);
-    })]);
-    assert(!done,'Fixture unexpectedly stopped');
-    if(value.startsWith('ERROR'))throw Error(value);
-    return value;
-  } finally {clearTimeout(timer);}
-}
-async function until(get,accept,label,timeout=7000) {
-  const end=Date.now()+timeout;
-  let last;
-  do {
-    last=await get();
-    if(accept(last))return last;
-    await delay(80);
-  }while(Date.now()<end);
-  throw Error(label+' failed. Last result '+JSON.stringify(last, (k,v)=>k==='capture'?'<private image>':v));
-}
 const heartbeat=()=>call('heartbeat',{sessionId});
 function phase(expected) {
   const began=Date.now();
@@ -117,21 +80,17 @@ async function approved(action,params,label,before) {
 }
 
 try {
-  assert.equal(await cmd(),'ready');
-  assert.equal(await cmd('pid'),String(qa.pid));
-  assert.equal(await cmd('protected'),'no','Fixture must be an ordinary non-privileged process');
-  if(await cmd('focused')!=='True') {
-    console.log('Waiting for foreground on the disposable YuanZhou QA synthetic window.');
-    await until(()=>cmd('focused'),result=>result==='True','QA foreground',45000);
-  }
   agent=await startV1Agent({env:{YUANZHOU_COMPUTER_QA_PID:String(qa.pid)}});
   await cmd('bind:'+agent.pid);
+  let view;
+  const continuousOnly=process.argv.includes('--continuous');
+  if(!continuousOnly){
   await assert.rejects(call('start'),/CONFIRMATION_REQUIRED/);
   await start(true);
   assert.equal((await call('status',{}, {threadId:'other-thread'})).phase,'stopped');
   await assert.rejects(call('heartbeat',{sessionId:'old'}),/SESSION_CHANGED/);
   await assert.rejects(call('start',{confirmed:true}),/COMPUTER_BUSY/);
-  let view=await allow(true);
+  view=await allow(true);
   assert(!(await heartbeat()).capture,'A capture must be delivered at most once');
   assert(!(await call('status')).capture);
   const previous=view.version;
@@ -230,12 +189,142 @@ try {
   await strip(false);
   assert.equal((await call('status')).phase,'stopped');
   console.log('Passed Agent disconnect and heartbeat expiry');
+  }
+
+  const turn = {override:{__computerTurn:'qa-turn'}};
+  const automatic = (action, params={}) => call(action,{...params,confirmed:true},turn);
+  const app = 'YuanWindowFixture.exe';
+  const waitFor = (expected) => until(()=>automatic('heartbeat',{sessionId}),data=>{
+    if(data.phase==='paused')throw Error('Task paused: '+data.reason);
+    return data.phase===expected;
+  },expected,12000);
+  async function openApp(approval) {
+    await focus();
+    await until(()=>cmd('idle'),v=>v==='True','fixture must be idle before a new task',10000);
+    sessionId=(await automatic('useApp',{app,language:'en'})).sessionId;
+    if (approval) {
+      const pending=await waitFor('confirming');
+      assert(!pending.controls&&!pending.capture&&!pending.target);
+      await until(()=>cmd('description'),v=>v.includes('window images with the central model')&&v.includes('across chats'),'app consent');
+      await cmd(approval);
+    }
+    view=await waitFor('active');
+    checkImage(view);
+    assert.equal(view.target.pid,qa.pid);
+    assert.equal(view.automatic,true);
+    assert(!(await automatic('heartbeat',{sessionId})).capture);
+  }
+  const center = label => {
+    const [l,t,r,b]=view.controls.find(x=>x.name===label).rect;
+    return {x:Math.floor((l+r)/2)-view.target.rect[0],y:Math.floor((t+b)/2)-view.target.rect[1]};
+  };
+  async function act(action,params,confirm=false,before) {
+    // This direct Agent test stands in for the gateway's periodic heartbeat.
+    assert.equal((await automatic('heartbeat',{sessionId})).phase,'active');
+    const old=view.version;
+    const value=automatic(action,{sessionId,version:old,...params}).then(data=>({data}),error=>({error}));
+    if(confirm){
+      await waitFor('approval');
+      await before?.();
+      await cmd('accept');
+    }
+    const {data,error}=await value;
+    if(error)throw Error(error.message+' after '+(await automatic('heartbeat',{sessionId})).reason);
+    assert.equal(data.phase,'active',action+' failed: '+data.reason);
+    assert.notEqual(data.version,old);
+    assert.equal(data.applied,true);
+    assert.equal(data.sessionId,sessionId);
+    assert.equal(data.automatic,true);
+    checkImage(data);
+    view=data;
+    await assert.rejects(automatic('click',{sessionId,version:old,x:2,y:3}),/STALE_VIEW/);
+  }
+  await assert.rejects(call('useApp',{app,confirmed:true}),/TURN_REQUIRED/);
+  await assert.rejects(automatic('useApp',{app:'cmd.exe'}),/SENSITIVE_WINDOW/);
+  await openApp('accept');
+  await assert.rejects(call('heartbeat',{sessionId}),/TURN_MISMATCH/);
+  await assert.rejects(call('observe',{sessionId,version:view.version},{override:{__computerTurn:'another'}}),/TURN_MISMATCH/);
+  await assert.rejects(automatic('click',{sessionId,version:view.version,x:-1,y:120}),/INVALID_INPUT/);
+  await assert.rejects(automatic('press',{sessionId,version:view.version,keys:'Win+R'}),/KEY_UNSUPPORTED/);
+  await act('invoke',parameters(view,'Advance counter','invoke'));
+  await fixture('counter',continuousOnly?'1':'2');
+  await act('click',center('Advance counter'));
+  await fixture('counter',continuousOnly?'2':'3');
+  await act('click',center('Send fixture'),true,async()=>{
+    assert.equal(await cmd('submissions'),'0','Submission must wait for local confirmation');
+    assert((await cmd('description')).includes('Send fixture'));
+  });
+  await fixture('submissions','1');
+  await act('click',center('Example text'));
+  await act('press',{keys:'Ctrl+A'});
+  await act('type',{text:'远舟 QA 123'});
+  if(process.argv.includes('--repeat-input')){
+    for(let i=0;i<20;i++)await act('press',{keys:i%2?'Right':'Left'});
+  }
+  await fixture('state',(continuousOnly?'False':'True')+'|远舟 QA 123');
+  const [sx,sy]=(await cmd('surface')).split('|').map(Number);
+  const p={x:sx-view.target.rect[0],y:sy-view.target.rect[1]};
+  await act('move',p);
+  await act('scroll',{...p,dy:1});
+  await act('click',{...p,button:'right'},true);
+  await fixture('right-clicks','1');
+  await act('click',{...p,count:2},true);
+  await act('drag',{...p,toX:p.x+45,toY:p.y},true);
+  await fixture('gestures','1|True|True');
+  await automatic('finish',{sessionId});
+  await strip(false);
+  console.log('Passed continuous UIA, refreshed visual frames, submit review, Chinese input, hotkeys, scroll, double and right click, drag and replay checks');
+  await openApp('always');
+  await automatic('finish',{sessionId});
+  await strip(false);
+  await openApp();
+  const operationId=randomUUID();
+  const params={sessionId,version:view.version,...center('Advance counter'),confirmed:true};
+  const initialCount=await cmd('counter');
+  await assert.rejects(automatic('review',{operationId,action:'useApp',params}),/ACTION_UNSUPPORTED/);
+  const proposal=automatic('review',{operationId,action:'click',params});
+  await waitFor('approval');
+  await cmd('accept');
+  assert.deepEqual(await proposal,{sessionId,version:view.version,approved:true,operationId});
+  assert.equal(await cmd('counter'),initialCount,'Review alone must not dispatch input');
+  await assert.rejects(call('click',{...params,x:params.x+1},{...turn,operationId}),/REVOKED/);
+  assert.equal(await cmd('counter'),initialCount,'A changed operation cannot consume an approval');
+  await call('stop',{sessionId});
+  await strip(false);
+  await openApp();
+  const pending=automatic('press',{sessionId,version:view.version,keys:'Enter'}).catch(error=>error);
+  await waitFor('approval');
+  await cmd('pause');
+  assert.match((await pending).message,/REVOKED/);
+  await call('stop',{sessionId});
+  await strip(false);
+  await openApp();
+  assert.equal(await cmd('takeover'),'ok');
+  const interrupted=await until(()=>automatic('heartbeat',{sessionId}),r=>r.phase==='paused','local cursor takeover');
+  assert.equal(interrupted.reason,'COMPUTER_USER_TAKEOVER');
+  assert(!interrupted.controls&&!interrupted.target&&!interrupted.capture);
+  await assert.rejects(automatic('click',{sessionId,version:view.version,x:12,y:20}),/STALE_VIEW/);
+  await call('stop',{sessionId});
+  await strip(false);
+  if(process.argv.includes('--emergency')){
+    await openApp();
+    const shortcut=(await cmd('headline')).match(/Ctrl \+ Alt \+ Shift \+ F(?:8|9|10)\b/);
+    assert(shortcut,'The registered emergency key must be visible');
+    console.log('Emergency stop check on the disposable window. Press '+shortcut[0]);
+    await until(async()=>{
+      const visible=await cmd('strip');
+      if(visible==='True')await automatic('heartbeat',{sessionId});
+      return visible;
+    },s=>s==='False','emergency stop',45000);
+    assert.equal((await call('status')).phase,'stopped');
+    console.log('Passed registered emergency stop');
+  }
+  await openApp();
+  await agent.disconnect();
+  await strip(false);
+  assert.equal((await call('status')).phase,'stopped');
+  console.log('Passed remembered app grant, explicit submit review, user pause, cursor takeover and disconnect in a model task');
 }finally{
   if(agent)await agent.close();
-  if(qa.exitCode===null && qa.signalCode===null) {
-    const ended=once(qa,'exit');
-    qa.stdin.end('close\n');
-    const closing=setTimeout(()=>qa.kill(),2000);
-    try {await ended;} finally {clearTimeout(closing);}
-  }
+  await close();
 }

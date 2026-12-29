@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 // Source-language keys keep translations reviewable next to the UI. Do not translate user content.
 export const en = {
+  "电脑操作": "Computer use",
+  "管理远舟对本机 Windows 应用的访问。": "Manage YuanZhou’s access to local Windows apps.",
+  "连接本机应用":"Connect to app",
+  "结束应用协作":"Release app",
+  "检查窗口状态":"Check window",
+  "识别窗口控件":"Inspect controls",
+  "查看窗口画面":"Capture window",
+  "点击":"Click",
+  "移动指针":"Move pointer",
+  "拖动":"Drag",
+  "滚动":"Scroll",
+  "按键":"Press keys",
+  "输入文字":"Type text",
+  "触发控件":"Invoke control",
+  "切换控件":"Toggle control",
+  "选中控件":"Select item",
+  "填写文本":"Fill field",
   "对话连接尚未建立": "Chat connection not established",
   "连接策略": "Connection policy",
   "局域网优先，公网中继兜底": "Prefer LAN, fall back to public relay",

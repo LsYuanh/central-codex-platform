@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
-//! Single-foreground-window collaboration. The network may request a local
-//! picker, but cannot choose an HWND, grant consent, focus a window or type keys.
+//! The device owns foreground selection, app grants, observation versions and
+//! input. Only the gateway associates a model request with an admitted turn.
 use serde_json::{Value, json};
 use std::{
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -15,6 +14,32 @@ use uuid::Uuid;
 
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod permissions;
+#[cfg(windows)]
+pub fn local(method: &str, params: &Value) -> Reply {
+    if matches!(method, "computer/activity" | "computer/stopTask") {
+        // Read-only status never renews a lease or consumes a model frame.
+        // A stale button in a previous panel must not end the next task.
+        let session = CURRENT.lock().map_err(|_| "COMPUTER_STOPPED")?.clone();
+        if let Some(session) = session.filter(|s| s.task.is_some()) {
+            if method == "computer/stopTask" {
+                if params["sessionId"] != session.id {
+                    return Err("COMPUTER_SESSION_CHANGED".into());
+                }
+                session.stop();
+            } else {
+                let view = session.status(false)?;
+                return Ok(
+                    json!({"phase":view["phase"],"application":view["application"],
+                    "sessionId":view["sessionId"],"reason":view["reason"]}),
+                );
+            }
+        }
+        return Ok(json!({"phase":"stopped"}));
+    }
+    permissions::local(method, params)
+}
 
 type Reply = Result<Value, String>;
 const LEASE: Duration = Duration::from_secs(8);
@@ -28,6 +53,8 @@ struct Snapshot {
 
 struct Pending {
     epoch: u64,
+    operation: Uuid,
+    review: bool,
     action: String,
     params: Value,
     reply: oneshot::Sender<Reply>,
@@ -38,6 +65,9 @@ struct Session {
     id: String,
     english: bool,
     capture: bool,
+    // None keeps the original manually selected, individually confirmed flow.
+    task: Option<Task>,
+    injected: Mutex<Option<u32>>,
     alive: AtomicBool,
     epoch: AtomicU64,
     heartbeat: Mutex<Instant>,
@@ -45,9 +75,19 @@ struct Session {
     requests: std::sync::mpsc::SyncSender<Pending>,
 }
 
+struct Task {
+    turn: String,
+    app: String,
+    started: Instant,
+}
+
 impl Session {
     fn valid(&self, epoch: u64) -> bool {
         self.alive.load(Ordering::SeqCst)
+            && self
+                .task
+                .as_ref()
+                .is_none_or(|task| task.started.elapsed() < Duration::from_secs(900))
             && self.epoch.load(Ordering::SeqCst) == epoch
             && self
                 .heartbeat
@@ -99,12 +139,22 @@ impl Session {
             return Ok(json!({"phase":"paused","sessionId":self.id}));
         }
         let mut view = state.view.clone();
-        view["sessionId"] = json!(self.id);
-        // A local, explicitly authorized screenshot is delivered once to the UI.
+        self.identify(&mut view);
+        // The renewing peer gets the locally approved initial frame only once.
         if beat && let Some(capture) = state.capture.take() {
             view["capture"] = capture;
         }
         Ok(view)
+    }
+
+    // Every active receipt can drive the next step, including the first
+    // heartbeat, a requested observation and the frame following an input.
+    fn identify(&self, view: &mut Value) {
+        view["sessionId"] = json!(self.id);
+        if let Some(task) = &self.task {
+            view["automatic"] = json!(true);
+            view["application"] = json!(task.app);
+        }
     }
 }
 
@@ -139,14 +189,21 @@ fn session(owner: &str, params: &Value, status: bool) -> Result<Option<Arc<Sessi
 }
 
 #[cfg(windows)]
-async fn start(owner: &str, params: &Value, mut cancel: watch::Receiver<bool>) -> Reply {
+async fn start(
+    owner: &str,
+    task: Option<Task>,
+    params: &Value,
+    mut cancel: watch::Receiver<bool>,
+) -> Reply {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let (ready, started) = oneshot::channel();
     let session = Arc::new(Session {
         owner: owner.to_owned(),
         id: Uuid::new_v4().to_string(),
         english: params["language"] == "en",
-        capture: params["capture"] == true,
+        capture: task.is_some() || params["capture"] == true,
+        task,
+        injected: Mutex::new(None),
         alive: AtomicBool::new(true),
         epoch: AtomicU64::new(1),
         heartbeat: Mutex::new(Instant::now()),
@@ -191,8 +248,9 @@ async fn start(owner: &str, params: &Value, mut cancel: watch::Receiver<bool>) -
 }
 
 pub async fn call(
-    _root: &Path,
     owner: &str,
+    turn: Option<&str>,
+    operation: Uuid,
     action: &str,
     params: &Value,
     mut cancel: watch::Receiver<bool>,
@@ -206,31 +264,109 @@ pub async fn call(
     if !cfg!(windows) {
         return Err("COMPUTER_UNAVAILABLE".into());
     }
+    // A review is a display-only request from the gateway. The separate
+    // executable operation has to arrive with the same ID, arguments and view.
+    let review = action == "review";
+    let (action, params, operation) = if review {
+        let action = params["action"].as_str().ok_or("COMPUTER_INVALID_INPUT")?;
+        if !matches!(
+            action,
+            "screenshot"
+                | "invoke"
+                | "toggle"
+                | "select"
+                | "setValue"
+                | "click"
+                | "move"
+                | "drag"
+                | "scroll"
+                | "type"
+                | "press"
+        ) {
+            return Err("COMPUTER_ACTION_UNSUPPORTED".into());
+        }
+        let id = params["operationId"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or("INVALID_OPERATION_ID")?;
+        (action, &params["params"], id)
+    } else {
+        (action, params, operation)
+    };
     if matches!(
         action,
-        "start" | "screenshot" | "invoke" | "toggle" | "select" | "setValue"
+        "start"
+            | "useApp"
+            | "screenshot"
+            | "invoke"
+            | "toggle"
+            | "select"
+            | "setValue"
+            | "click"
+            | "move"
+            | "drag"
+            | "scroll"
+            | "type"
+            | "press"
     ) && params["confirmed"] != true
     {
         return Err("COMPUTER_CONFIRMATION_REQUIRED".into());
     }
     #[cfg(windows)]
     if action == "start" {
-        return start(owner, params, cancel).await;
+        return start(owner, None, params, cancel).await;
+    }
+    #[cfg(windows)]
+    if action == "useApp" {
+        let turn = turn
+            .filter(|id| !id.is_empty())
+            .ok_or("COMPUTER_TURN_REQUIRED")?;
+        let app = native::app_name(params["app"].as_str().ok_or("COMPUTER_APP_INVALID")?)?;
+        return start(
+            owner,
+            Some(Task {
+                turn: turn.to_owned(),
+                app,
+                started: Instant::now(),
+            }),
+            params,
+            cancel,
+        )
+        .await;
     }
     let Some(session) = session(owner, params, action == "status")? else {
         return Ok(json!({"phase":"stopped"}));
     };
+    if let Some(task) = &session.task {
+        // Desktop observers may stop the task but cannot keep it alive.
+        if turn != Some(&task.turn)
+            && !(turn.is_none() && matches!(action, "status" | "pause" | "stop"))
+        {
+            return Err("COMPUTER_TURN_MISMATCH".into());
+        }
+    } else if review
+        || matches!(
+            action,
+            "click" | "move" | "drag" | "scroll" | "type" | "press" | "finish"
+        )
+    {
+        return Err("COMPUTER_APP_CONSENT_REQUIRED".into());
+    }
     match action {
         "status" | "heartbeat" => return session.status(action == "heartbeat"),
         "pause" => {
             session.pause("USER_PAUSED");
             return session.status(false);
         }
-        "stop" => {
+        "stop" | "finish" => {
+            if action == "finish" && session.status(false)?["phase"] != "active" {
+                return Err("COMPUTER_REVOKED".into());
+            }
             session.stop();
             return Ok(json!({"phase":"stopped"}));
         }
-        "observe" | "screenshot" | "invoke" | "toggle" | "select" | "setValue" => {}
+        "observe" | "screenshot" | "invoke" | "toggle" | "select" | "setValue" | "click"
+        | "move" | "drag" | "scroll" | "type" | "press" => {}
         _ => return Err("COMPUTER_ACTION_UNSUPPORTED".into()),
     }
     let epoch = session.current();
@@ -249,6 +385,8 @@ pub async fn call(
         .requests
         .try_send(Pending {
             epoch,
+            operation,
+            review,
             action: action.to_owned(),
             params: params.clone(),
             reply: tx,
@@ -272,6 +410,8 @@ mod tests {
             id: "test".into(),
             english: false,
             capture: false,
+            task: None,
+            injected: Mutex::new(None),
             alive: AtomicBool::new(true),
             epoch: AtomicU64::new(1),
             heartbeat: Mutex::new(Instant::now()),

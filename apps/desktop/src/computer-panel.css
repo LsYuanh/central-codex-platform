@@ -13,6 +13,7 @@
 .computer-buttons { margin:12px 0; flex-wrap:wrap; }
 .computer-buttons button { flex:1; }
 .computer-state { background:var(--surface); padding:9px 12px; border-radius:10px; }
+.computer-panel .computer-state + div > p:first-child { margin-top:10px; }
 .computer-state::before { content:""; width:8px; height:8px; background:var(--ink-muted); border-radius:50%; flex:none; }
 .computer-state[data-phase=active]::before { background:var(--success); }
 .computer-state[data-phase=approval]::before,.computer-state[data-phase=confirming]::before { background:var(--accent); }
@@ -20,3 +21,18 @@
 .computer-panel figure { margin:14px 0; }
 .computer-panel img { width:100%; height:auto; border:1px solid var(--line); border-radius:8px; }
 .computer-privacy { padding-top:10px; font-size:12px; border-top:1px solid var(--line); }
+.computer-task { padding-bottom:10px; border-bottom:1px solid var(--line); margin-bottom:20px; }
+.computer-task blockquote { margin:12px 0; border-inline-start:3px solid var(--accent); padding:10px 12px; border-radius:0 8px 8px 0; background:var(--surface); }
+.computer-task button { min-width:120px; }
+.computer-settings { padding-top:24px; }
+.computer-settings .settings-section-heading-with-action { align-items:flex-start; }
+.computer-settings button { white-space:nowrap; }
+.computer-grants { border:1px solid var(--line); border-radius:12px; background:var(--surface-raised); overflow:hidden; }
+.computer-empty,.computer-grant,.computer-grants [role=alert] { display:flex; align-items:center; padding:16px; gap:12px; font-size:13px; line-height:1.6; }
+.computer-empty { color:var(--ink-muted); }
+.computer-grants svg { width:18px; height:18px; flex:none; }
+.computer-grant + .computer-grant { border-top:1px solid var(--line); }
+.computer-grant strong { margin-inline-end:auto; overflow-wrap:anywhere; }
+.computer-grants [role=alert],.computer-grant button { color:var(--danger); }
+.computer-settings [role=status] { color:var(--success); font-size:13px; }
+@media(max-width:640px){ .computer-settings { padding:20px 16px; } }

@@ -91,8 +91,29 @@ function envelope(type,payload,requestId){return{protocol:'agentrpc',version:1,t
 async function device(login){const keys=generateKeyPairSync('ed25519'),raw=keys.publicKey.export({format:'der',type:'spki'}).subarray(-32);const code=await post('/auth/pair-code',{},login.accessToken);const paired=await post('/auth/pair',{code:code.code,publicKey:raw.toString('base64'),name:'routing protocol Agent fixture'},login.accessToken);
  async function reconnect(){
  const challenge=await post('/auth/device/challenge',{sessionId:login.sessionId,deviceId:paired.deviceId});const proof=await post('/auth/device/prove',{nonce:challenge.nonce,signature:sign(null,Buffer.from(challenge.message),keys.privateKey).toString('base64')});
- let ready=false;const socket=await connect(`${gateway}/agent?deviceId=${paired.deviceId}`,proof.ticket,m=>{if(m.type==='agent.hello_ack')ready=true;if(m.type!=='agent.request')return;agentRequests.push(m);socket.send(JSON.stringify(envelope('agent.response',{ok:true,result:m.payload.method==='workspace/context'?{workspaceRoot:'C:/routing-fixture',os:'windows',rules:[]}:{content:'protocol fixture response'}},m.requestId)));});
- socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'routing-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','workspace/context','workspace/read_text']}})));await until(()=>ready,'Agent fixture hello');return {...paired,socket,reconnect};}
+ let ready=false;const socket=await connect(`${gateway}/agent?deviceId=${paired.deviceId}`,proof.ticket,m=>{
+   if(m.type==='agent.hello_ack')ready=true;
+   if(m.type!=='agent.request')return;
+   agentRequests.push(m);
+   const {method,params}=m.payload;
+   let result=method==='workspace/context'?{workspaceRoot:'C:/routing-fixture',os:'windows',rules:[]}:{content:'protocol fixture response'};
+   if(method==='workbench/action' && params.family==='computer'){
+     const capture={mime:'image/png',width:1,height:1,data:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII='};
+     result={automatic:true,sessionId:'synthetic-session',phase:'active',version:'frame',capture};
+     if(params.action==='useApp')result={automatic:true,sessionId:'synthetic-session',phase:'confirming'};
+     if(params.action==='review'){
+       const {action,operationId,params:input}=params.params;
+       assert.equal(action,'click');
+       result={approved:true,operationId,sessionId:input.sessionId,version:input.version};
+     }
+     if(params.action==='stop')result={phase:'stopped'};
+   }
+   socket.send(JSON.stringify(envelope('agent.response',{ok:true,result},m.requestId)));
+ });
+ socket.send(JSON.stringify(envelope('agent.hello',{deviceId:paired.deviceId,agent:{version:'routing-fixture',os:'windows',arch:'x64',deviceKey:paired.deviceKey,workspaceRoot:'C:/routing-fixture',capabilities:['client-paths/v1','remote-workspace/v1','workspace/context','workspace/read_text','catalog/v1']}})));
+ await until(()=>ready,'Agent fixture hello');
+ socket.send(JSON.stringify(envelope('agent.capabilities',{revision:1,features:[{id:'computer',version:1,operations:['useApp','click','heartbeat','stop','finish']}]})));
+ return {...paired,socket,reconnect};}
  return reconnect();}
 async function emit(index,messages){const path=join(runtimeDirs[index],'inbox.json'),temp=path+'.tmp';await writeFile(temp,JSON.stringify(messages));await rename(temp,path);await until(async()=>{try{await access(path);return false;}catch{return true;}},'fixture reads message batch');}
 const approval=threadId=>({id:'reused-upstream-approval',method:'item/tool/requestUserInput',params:{threadId,questions:[{id:'secret',question:'ALICE_PRIVATE_PROMPT'}]}});
@@ -244,6 +265,52 @@ try {
  assert.equal(agentRequests.filter(q=>q.payload.method==='exec').length,0);
  await a.request('conversation.turn.cancel',{threadId:manualThread,turnId:manualTurn.turn.id});
  pass('paired Agent replacement cancels manual approval and pending automatic review without executing or replaying');
+ for(const permissionMode of ['auto','ask']){
+   const begin=agentRequests.length;
+   const threadId=(await a.request('conversation.create',{permissionMode})).thread.id;
+   await a.request('model.list',{fixture:'waitForInput'});
+   const turnId=(await a.request('conversation.turn.create',{threadId,clientMessageId:randomUUID(),input:[{type:'text',text:'Window collaboration fixture'}]})).turn.id;
+   const tool=async(action,params)=>{
+     const request=async(tool,args)=>{
+       const id=randomUUID();
+       await emit(0,[{id,method:'item/tool/call',params:{threadId,turnId,namespace:'yuan_zhou_device_approval',tool,arguments:args}}]);
+       await until(async()=> (await responses(id)).length===1,'computer '+tool);
+       return (await responses(id))[0].result;
+     };
+     const prep=await request('prepare',{tool:'device_exec',arguments:{program:'codexia.tools',args:['computer',action,JSON.stringify(params)]}});
+     assert.equal(prep.success,true,JSON.stringify(prep));
+     const {token,mode}=JSON.parse(prep.contentItems[0].text);
+     assert.equal(mode,permissionMode);
+     const complete=request('complete',{token,outcome:mode==='ask'?'manual':'approved'});
+     if(mode==='ask'&&action==='useApp'){
+       const pending=()=>a.events.find(e=>e.type==='approval.request'&&e.data?.threadId===threadId&&
+         e.data?.operation==='device_computer_useApp');
+       await until(pending,'approval before opening the fixture');
+       a.socket.send(JSON.stringify({type:'approval.response',requestId:pending().requestId,result:{decision:'accept'}}));
+     }
+     return complete;
+   };
+   const app=await tool('useApp',{app:'fixture.exe'});
+   assert.equal(app.success,true,JSON.stringify(app));
+   const view=JSON.parse(app.contentItems[0].text).result;
+   assert.deepEqual(view.frame,{width:1,height:1,coordinates:'image-relative, top-left origin'});
+   assert.equal(app.contentItems[1].type,'inputImage');
+   assert.match(app.contentItems[1].imageUrl,/^data:image\/png;base64,/);
+   assert.doesNotMatch(app.contentItems[0].text,/iVBOR|capture/);
+   const clicked=await tool('click',{sessionId:view.sessionId,version:view.version,x:0,y:0});
+   assert.equal(clicked.success,true);
+   assert.equal(clicked.contentItems[1].type,'inputImage');
+   const calls=()=>agentRequests.slice(begin).filter(e=>e.payload.params.family==='computer').map(e=>e.payload.params);
+   await a.request('model.list',{finishTurn:threadId});
+   await until(()=>calls().some(q=>q.action==='stop'),'end computer task');
+   assert(calls().every(q=>q.__computerTurn===turnId&&q.__threadId===threadId));
+   assert.equal(calls().filter(q=>q.action==='click').length,1);
+   const reviews=calls().filter(q=>q.action==='review');
+   assert.equal(reviews.length,permissionMode==='ask'?1:0);
+   if(reviews.length)assert.equal(reviews[0].params.operationId,calls().find(q=>q.action==='click').operationId);
+   assert(!a.events.some(e=>e.type==='event'&&JSON.stringify(e).includes('iVBOR')));
+   pass('computer task ('+permissionMode+') routes one approved input, separates image and text, closes on successful completion');
+ }
  // A read exposes history without loading the runtime. Automatic recovery must
  // restore only an evicted thread and must never retry a delivered turn.
  const existing=(await a.request('conversation.create')).thread.id;

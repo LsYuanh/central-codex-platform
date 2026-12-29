@@ -20,6 +20,16 @@ interface Props {
 }
 
 export function executionName(tool: string) {
+  if(tool.startsWith("device_computer_")){
+    const action=tool.slice("device_computer_".length);
+    const name:Record<string,string>={
+      useApp:t("连接本机应用"),finish:t("结束应用协作"),status:t("检查窗口状态"),
+      observe:t("识别窗口控件"),screenshot:t("查看窗口画面"),click:t("点击"),move:t("移动指针"),
+      drag:t("拖动"),scroll:t("滚动"),press:t("按键"),type:t("输入文字"),invoke:t("触发控件"),
+      toggle:t("切换控件"),select:t("选中控件"),setValue:t("填写文本")
+    };
+    return t("电脑操作")+(name[action]?" · "+name[action]:"");
+  }
   switch (tool) {
     case "device_exec": return t("本机命令");
     case "device_workspace_search": return t("本机代码搜索");

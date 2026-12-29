@@ -130,7 +130,7 @@ export async function startV1Workbench({
       await agent.disconnect();
       update(true);
     }
-    return {page,output,root,close,call:agent.call,threadId,userId,deviceId,native,
+    return {page,output,root,close,call:agent.call,threadId,userId,deviceId,native,desktopPid:desktop.qaProcess?.pid,
       get report(){return agent.report;},calls,errors,openPanel,disconnectAgent,disconnectUI};
   } catch(error) {
     await desktop?.page.screenshot({path:join(output,'workbench-startup-failed.png')}).catch(()=>{});

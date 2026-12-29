@@ -55,6 +55,27 @@ test('model cannot set own approval, impersonate the UI terminal, or register ar
   assert.throws(()=>operation(a,{family:'terminal',action:'read'},'model',false));
   assert.doesNotMatch(workbenchInstructions(report),/terminal|unreviewed|other|ci,/);
 });
+test('computer use needs a compatible Agent and typed interactive model operation',()=>{
+  const capabilities=operations=>({revision:1,features:[{id:'computer',version:1,operations}]});
+  const legacy=capabilities(['start','status','heartbeat','invoke','stop']);
+  const modern=capabilities([...legacy.features[0].operations,'useApp','finish','click','move','drag','type','press','scroll']);
+  assert.doesNotMatch(workbenchInstructions(legacy),/useApp|@电脑/);
+  assert.match(workbenchInstructions(modern),/useApp/);
+  const snapshot=report=>new CapabilityCatalog().snapshot({},{...config,report,worker:true});
+  const current=snapshot(modern);
+  const operationFor=action=>({family:'computer',action,params:{confirmed:true},operationId:randomUUID(),revision:current.revision});
+  for(const action of ['useApp','click','move','drag','type','press','scroll','finish']){
+    const input=operationFor(action);
+    assert.throws(()=>operation(snapshot(legacy),input,'model',false));
+    assert.throws(()=>operation(current,input,'desktop',false),/TURN_REQUIRED/);
+    assert.throws(()=>operation(current,input,'model',true),/PLAN_MODE/);
+    assert.equal(operation(current,input,'model',false).params.confirmed,undefined);
+  }
+  for(const name of ['heartbeat','start','stop','permissions','revoke','activity','stopTask','review']){
+    assert.throws(()=>operation(current,operationFor(name),'model',false));
+  }
+  assert.throws(()=>operation(current,{...operationFor('useApp'),params:{__computerTurn:'fake'}},'model',false),/RESERVED/);
+});
 test('real Local Agent capability report and ownership validation',async()=>{
   const agent=await startV1Agent();
   try {

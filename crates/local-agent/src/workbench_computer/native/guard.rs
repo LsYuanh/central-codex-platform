@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 use super::super::*;
+use std::path::{Path, PathBuf};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, RECT},
@@ -30,6 +31,7 @@ pub(super) struct Target {
     focus: isize,
     monitor: isize,
     pub name: String,
+    pub executable: PathBuf,
     pub title: String,
     pub rect: [i32; 4],
     pub dpi: u32,
@@ -49,6 +51,10 @@ pub(super) fn sensitive(text: &str) -> bool {
     [
         "password",
         "passcode",
+        "passphrase",
+        "sign-in",
+        "login",
+        "windows hello",
         "one-time",
         "verification code",
         "security code",
@@ -88,7 +94,114 @@ pub(super) fn last_input() -> Result<u32, String> {
     Ok(value.dwTime)
 }
 
-fn interactive() -> Result<(), String> {
+pub(super) fn pointer() -> Option<(i32, i32)> {
+    use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::*};
+    unsafe {
+        let mut pos = POINT::default();
+        GetCursorPos(&mut pos).ok()?;
+        if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .iter()
+            .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+        {
+            return None;
+        }
+        Some((pos.x, pos.y))
+    }
+}
+
+/// A conservative second review for common submissions and destructive
+/// controls. Unknown visual targets also require review in input.rs.
+pub(super) fn consequential(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    [
+        "send",
+        "submit",
+        "post",
+        "publish",
+        "share",
+        "upload",
+        "delete",
+        "remove",
+        "erase",
+        "discard",
+        "replace",
+        "overwrite",
+        "reset",
+        "clear",
+        "save",
+        "pay",
+        "transfer",
+        "purchase",
+        "order",
+        "buy",
+        "checkout",
+        "confirm",
+        "approve",
+        "accept",
+        "agree",
+        "install",
+        "enable",
+        "permission",
+        "authorize",
+        "allow",
+        "export",
+        "run",
+        "execute",
+        "sign",
+        "close",
+        "cancel",
+        "uninstall",
+        "security",
+        "发送",
+        "提交",
+        "发帖",
+        "发出",
+        "发布",
+        "分享",
+        "转发",
+        "邀请",
+        "上传",
+        "删除",
+        "清除",
+        "移除",
+        "清空",
+        "放弃",
+        "覆盖",
+        "替换",
+        "重置",
+        "保存",
+        "支付",
+        "付款",
+        "转账",
+        "汇款",
+        "购买",
+        "下单",
+        "结算",
+        "确认",
+        "确定",
+        "批准",
+        "同意",
+        "安装",
+        "启用",
+        "授权",
+        "允许",
+        "权限",
+        "导出",
+        "执行",
+        "运行",
+        "退出",
+        "关闭",
+        "取消",
+        "安全",
+        "隐私",
+        "红包",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || matches!(lower.trim(), "ok" | "yes" | "是" | "好")
+}
+
+pub(super) fn interactive() -> Result<(), String> {
     // Never switch desktops. A locked/secure or otherwise inaccessible
     // desktop invalidates the collaboration, including pending approvals.
     unsafe {
@@ -142,7 +255,73 @@ fn token_data(handle: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usiz
     Ok(data)
 }
 
-fn process(pid: u32) -> Result<(String, u64), String> {
+pub(super) fn blocked(low: &str) -> bool {
+    sensitive(low)
+        || [
+            "keepass",
+            "1password",
+            "bitwarden",
+            "lastpass",
+            "dashlane",
+            "enpass",
+            "password",
+            "authenticator",
+            "credential",
+            "logon",
+            "consent",
+            "lockapp",
+            "securityhealth",
+            "windowsdefender",
+            "systemsettings",
+            "taskmgr",
+            "regedit",
+            "control.exe",
+            "mmc.exe",
+            "cmd.exe",
+            "powershell",
+            "pwsh",
+            "windowsterminal",
+            "conhost",
+            "wsl.exe",
+            "mstsc",
+            "msrdc",
+            "runas",
+            "local-agent",
+            "desktop-spike",
+            "central-app",
+            "codex",
+            "yuanzhou",
+            "远舟",
+            "explorer.exe",
+            "taskmgr",
+            "rundll32",
+            "mshta",
+            "script.exe",
+            "terminal",
+            "mintty",
+            "putty",
+            "credentialui",
+            "windowssecurity",
+            "keepassxc",
+            "ssh.exe",
+        ]
+        .iter()
+        .any(|s| low.contains(s))
+}
+
+// Narrow isolated tests to the exact set of child processes they created.
+// All normal protection, window identity and approval checks still apply.
+#[cfg(debug_assertions)]
+pub(super) fn qa_process(pid: u32) -> bool {
+    std::env::var_os("YUANZHOU_COMPUTER_QA_PID").is_none_or(|value| {
+        value
+            .to_string_lossy()
+            .split(',')
+            .any(|id| id.parse::<u32>() == Ok(pid))
+    })
+}
+
+pub(super) fn process(pid: u32) -> Result<(String, u64, PathBuf), String> {
     if pid == 0 || pid == std::process::id() {
         return Err(BLOCKED.into());
     }
@@ -197,47 +376,13 @@ fn process(pid: u32) -> Result<(String, u64), String> {
             .ok_or(BLOCKED)?
             .to_owned();
         let low = name.to_ascii_lowercase();
-        if sensitive(&low)
-            || [
-                "keepass",
-                "1password",
-                "bitwarden",
-                "lastpass",
-                "dashlane",
-                "enpass",
-                "password",
-                "authenticator",
-                "credential",
-                "logon",
-                "consent",
-                "lockapp",
-                "securityhealth",
-                "windowsdefender",
-                "systemsettings",
-                "taskmgr",
-                "regedit",
-                "control.exe",
-                "mmc.exe",
-                "cmd.exe",
-                "powershell",
-                "pwsh",
-                "windowsterminal",
-                "conhost",
-                "wsl.exe",
-                "mstsc",
-                "msrdc",
-                "runas",
-                "local-agent",
-                "desktop-spike",
-            ]
-            .iter()
-            .any(|s| low.contains(s))
-        {
+        if blocked(&low) {
             return Err(BLOCKED.into());
         }
         Ok((
             name,
             ((started.dwHighDateTime as u64) << 32) | started.dwLowDateTime as u64,
+            PathBuf::from(path),
         ))
     }
 }
@@ -245,6 +390,23 @@ fn process(pid: u32) -> Result<(String, u64), String> {
 impl Target {
     pub fn hwnd(&self) -> HWND {
         HWND(self.window as *mut _)
+    }
+    // A browser can render a child HWND in another process. An executable
+    // name alone is insufficient: pin the HWND tree and the actual owner,
+    // then apply the same session, user and privilege checks as for the root.
+    pub fn owns_window(&self, hwnd: HWND, pid: u32) -> bool {
+        unsafe {
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if pid == 0 || owner != pid || GetAncestor(hwnd, GA_ROOT) != self.hwnd() {
+                return false;
+            }
+            if pid == self.pid {
+                return true;
+            }
+            IsChild(self.hwnd(), hwnd).as_bool()
+                && process(pid).is_ok_and(|(_, _, path)| path == self.executable)
+        }
     }
     pub fn choose() -> Result<Self, String> {
         interactive()?;
@@ -264,15 +426,11 @@ impl Target {
             }
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            // A debug QA session can narrow selection to its own disposable
-            // WinForms process. This filter never bypasses the normal checks.
             #[cfg(debug_assertions)]
-            if let Some(expected) = std::env::var_os("YUANZHOU_COMPUTER_QA_PID")
-                && expected.to_string_lossy().parse::<u32>().ok() != Some(pid)
-            {
+            if !qa_process(pid) {
                 return Err(LOST.into());
             }
-            let (name, created) = process(pid)?;
+            let (name, created, executable) = process(pid)?;
             let mut affinity = 0;
             GetWindowDisplayAffinity(hwnd, &mut affinity).map_err(|_| PROTECTED)?;
             if affinity != 0 {
@@ -321,6 +479,7 @@ impl Target {
                 created,
                 focus: info.hwndFocus.0 as isize,
                 name,
+                executable,
                 title,
                 monitor,
                 dpi,
@@ -334,6 +493,18 @@ impl Target {
             return Err(LOST.into());
         }
         Ok(())
+    }
+    // A successful edit can change the title and the focused child. It may
+    // never transfer authority to a dialog, a new process or a moved window.
+    pub fn after_action(&self) -> Result<Self, String> {
+        let current = Self::choose()?;
+        let mut old = self.clone();
+        old.focus = current.focus;
+        old.title = current.title.clone();
+        if old != current {
+            return Err(LOST.into());
+        }
+        Ok(current)
     }
     pub fn focused(&self) -> bool {
         unsafe {

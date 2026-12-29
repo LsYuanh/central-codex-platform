@@ -112,10 +112,50 @@ fn open(owner: String, params: Value, cancel: watch::Receiver<bool>, epoch: u64)
     if profile.is_empty() || profile.len() > 128 || profile.chars().any(char::is_control) {
         return Err("BROWSER_PROFILE_INVALID".into());
     }
-    let (product, exe) = launch::installed()
+    let mut candidates = launch::installed()
         .into_iter()
-        .find(|(name, _)| requested == "default" || requested == *name)
-        .ok_or("BROWSER_NOT_INSTALLED")?;
+        .filter(|(name, _)| requested == "default" || requested == *name)
+        .peekable();
+    loop {
+        let (product, exe) = candidates.next().ok_or("BROWSER_NOT_INSTALLED")?;
+        let browser = start_session(&owner, product, &exe, profile, visible, &cancel, epoch)?;
+        let _guard = browser.busy.lock().unwrap();
+        if let Err(error) = browser.connection.initialize(&cancel) {
+            SESSIONS.lock().unwrap().remove(&browser.id);
+            browser.stop();
+            // Some Windows Edge installations relaunch during startup, losing
+            // the inherited private pipe. Automatic selection can try Chrome
+            // only BEFORE sending the URL. Never replay a navigation.
+            if cfg!(windows)
+                && requested == "default"
+                && product == "edge"
+                && error == "BROWSER_TARGET_GONE"
+                && candidates.peek().is_some_and(|(name, _)| *name == "chrome")
+                && !*cancel.borrow()
+                && epoch == EPOCH.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            return Err(error);
+        }
+        if let Err(error) = browser.navigate(url.as_str(), None, &cancel) {
+            SESSIONS.lock().unwrap().remove(&browser.id);
+            browser.stop();
+            return Err(error);
+        }
+        return Ok(browser.snapshot());
+    }
+}
+
+fn start_session(
+    owner: &str,
+    product: &str,
+    exe: &Path,
+    profile: &str,
+    visible: bool,
+    cancel: &watch::Receiver<bool>,
+    epoch: u64,
+) -> Result<Arc<Browser>> {
     // A profile is always rooted in application storage and always includes
     // the complete authenticated identity. Paths cannot be supplied by users.
     // A single digest keeps Chromium's nested LevelDB files below Win32
@@ -143,11 +183,11 @@ fn open(owner: String, params: Value, cancel: watch::Receiver<bool>, epoch: u64)
         if *cancel.borrow() || epoch != EPOCH.load(Ordering::Acquire) {
             return Err("BROWSER_CANCELLED".into());
         }
-        let (process, reader, writer) = launch::start(&exe, &path, visible)?;
+        let (process, reader, writer) = launch::start(exe, &path, visible)?;
         let process = Arc::new(Mutex::new(process));
         let connection = cdp::Connection::new(reader, writer, &process)?;
         let browser = Arc::new(Browser {
-            owner,
+            owner: owner.to_owned(),
             id: Uuid::new_v4().to_string(),
             profile: profile.into(),
             product: product.into(),
@@ -161,17 +201,7 @@ fn open(owner: String, params: Value, cancel: watch::Receiver<bool>, epoch: u64)
         sessions.insert(browser.id.clone(), browser.clone());
         browser
     };
-    let _guard = browser.busy.lock().unwrap();
-    let opened = browser
-        .connection
-        .initialize(&cancel)
-        .and_then(|_| browser.navigate(url.as_str(), None, &cancel));
-    if let Err(error) = opened {
-        SESSIONS.lock().unwrap().remove(&browser.id);
-        browser.stop();
-        return Err(error);
-    }
-    Ok(browser.snapshot())
+    Ok(browser)
 }
 
 fn operate(

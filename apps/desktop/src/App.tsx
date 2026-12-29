@@ -18,6 +18,8 @@ import { useTrayNewConversation } from "./use-tray-new-conversation";
 import { invoke } from "./native-invoke";
 import { isTauri } from "@tauri-apps/api/core";
 import { RuntimeSettings, type ConfigView, type DesktopConfig } from "./runtime-settings";
+import { ComputerPermissions } from "./ComputerPermissions";
+import { computerError } from "./computer-messages";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MarkdownImageReference } from "./markdown-images";
 import { AppServerClient, type AppServerMessage, threadIdFromResult } from "./app-server-client";
@@ -59,7 +61,7 @@ import { ClientUpdatePanel, SidebarSettingsRow, useClientUpdates } from "./clien
 import { applyTheme, settingsStorageKey, type ThemeMode } from "./theme";
 
 type AppPage = "conversation" | "settings";
-type SettingsSection = "skills" | "connection" | "conversations" | "updates";
+type SettingsSection = "skills" | "connection" | "conversations" | "updates" | "computer";
 type ModelPickerSubmenu = "model" | "effort" | "speed";
 
 interface ModelReasoningOption {
@@ -115,6 +117,8 @@ const defaultGatewayUrl = configuredGatewayUrl || `wss://${defaultCentralHost}:4
 const defaultAppServerUrl = import.meta.env.VITE_CODEX_APP_SERVER_URL ?? "ws://127.0.0.1:4501";
 const defaultAppServerCwd = import.meta.env.VITE_CODEX_APP_SERVER_CWD ?? "";
 const desktopRuntime = isTauri();
+const windowsComputer = desktopRuntime && /Windows/i.test(navigator.userAgent);
+const computerMention = /^\s*@(电脑|Computer)(?=\s|$)/i;
 
 function loadSavedSettings(): Partial<{ mode: TestMode; appUrl: string; appCwd: string; appModel: string; appEffort: string; appServiceTier: string; theme: ThemeMode }> {
   try {
@@ -1393,6 +1397,11 @@ export default function App() {
 
   const sendTurn = useCallback(async (approvedPlan = false) => {
     if (configApplyingRef.current || permissionSaving || executionBlocked) return;
+    const computerRequest=mode==="central-gateway"&&!approvedPlan&&computerMention.test(composer);
+    if(computerRequest&&!composer.replace(computerMention,"").trim()&&!attachments.drafts.length){
+      setAppError(currentLanguage()==="en"?"Add the app name and what you want to do.":"请补充要使用的应用和具体任务。");
+      return;
+    }
     if (turnRunning) { if (!threadBusy && !attachments.adding) await sendSteering(); return; }
     const text = approvedPlan ? [t("请按上述计划开始实施。"),composer].filter(Boolean).join("\n\n") : composer;
     const selectedCollaboration = approvedPlan ? "default" : collaboration;
@@ -1403,7 +1412,7 @@ export default function App() {
     if((models.length&&!selected)||(!effectiveModel&&selectedCollaboration==="plan")){
       setAppError(currentLanguage()==="en"?"Select an available model. Your draft was kept.":"请重新选择可用模型，草稿已保留。");return;
     }
-    if(attachments.drafts.some(item=>item.kind==="image")&&selected?.inputModalities&&!selected.inputModalities.includes("image")){
+    if(((computerRequest&&selectedCollaboration!=="plan")||attachments.drafts.some(item=>item.kind==="image"))&&selected?.inputModalities&&!selected.inputModalities.includes("image")){
       setAppError(currentLanguage()==="en"?"Choose a model that accepts images. Your draft was kept.":"请选择支持图片输入的模型，草稿已保留。");return;
     }
     const selectedSkills = new Map<string, {id:string;revision:number}>();
@@ -1848,6 +1857,7 @@ export default function App() {
             <div className="settings-nav-title">{t("设置")}</div>
             <nav className="settings-nav" aria-label={t("设置分类")}>
               <button className={settingsSection === "connection" ? "active" : ""} onClick={() => openSettings("connection")}><UiIcon name="sliders" /><strong>{t("常规与连接")}</strong></button>
+              {windowsComputer&&<button className={settingsSection === "computer" ? "active" : ""} onClick={()=>openSettings("computer")}><UiIcon name="panel"/><strong>{t("电脑操作")}</strong></button>}
               <button className={settingsSection === "skills" ? "active" : ""} onClick={() => openSettings("skills")}><UiIcon name="skill" /><strong>{t("我的技能")}</strong></button>
               <button className={settingsSection === "conversations" ? "active" : ""} onClick={() => openSettings("conversations")}><UiIcon name="archive" /><strong>{t("已归档聊天")}</strong></button>
               <button className={settingsSection === "updates" ? "active" : ""} onClick={() => openSettings("updates")}><UiIcon name="update" /><strong>{t("版本更新")}{clientUpdate.release.version ? t(" · 有更新") : ""}</strong></button>
@@ -2033,13 +2043,32 @@ export default function App() {
           {mode==="central-gateway"&&platformCapabilities.goals&&composerPopover==="goal"&&<GoalEditorPanel key={`${projectScope}:${threadId}`} control={goalControl} compact={compactLayout} close={closeGoalDetails}/>}
           {showWorkbench && mode==="central-gateway" && platformCapabilities.catalog && composerPopover!=="goal" && appClientRef.current &&
             <Workbench key={projectScope+":"+threadId} client={appClientRef.current} threadId={threadId??""} language={currentLanguage()} requestedFeature={requestedFeature}
+              computerSettings={windowsComputer?()=>openSettings("computer"):undefined}
+              requestComputer={()=>{
+                const prefix=currentLanguage()==="en"?"@Computer ":"@电脑 ";
+                setComposerDoc(doc=>computerMention.test(doc.text)?doc:{
+                  text:prefix+doc.text,
+                  mentions:doc.mentions.map(m=>({...m,start:m.start+prefix.length,end:m.end+prefix.length}))
+                });
+                setShowWorkbench(false);
+                requestAnimationFrame(()=>{
+                  const editor=composerInputRef.current;
+                  if(!editor)return;
+                  editor.focus();
+                  const range=document.createRange();
+                  range.selectNodeContents(editor);range.collapse(false);
+                  const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(range);
+                });
+              }}
               online={appState==="online"&&deviceState==="online"} projectRoot={currentProject?.folders[0]}
               openThread={id=>{setShowWorkbench(false);void resumeThread(id);}} close={()=>setShowWorkbench(false)} />}
           </div>
         ) : (
           <div className={`settings-page${settingsSection === "connection" ? " connection-settings-page" : settingsSection === "conversations" ? " archived-settings-page" : ""}`}>
             {settingsSection === "connection" && <header className="settings-header"><div><h1>{t("常规与连接")}</h1><p>{t("外观、设备连接与文件保存位置。")}</p></div></header>}
+            {settingsSection==="computer"&&<header className="settings-header"><div><h1>{t("电脑操作")}</h1><p>{t("管理远舟对本机 Windows 应用的访问。")}</p></div></header>}
             <div className="settings-scroll">
+              {windowsComputer&&settingsSection==="computer"&&<ComputerPermissions/>}
               {settingsSection === "skills" && <SkillsPanel key={projectScope} service={skillService} disabled={sending || Boolean(threadBusy) || deviceState !== "online" || !canStartConversation} useSkill={(skill, prompt) => { if (!canStartConversation || threadBusy || sendGuard.current || !skill.enabled) return; startNewConversation(undefined, skill, prompt); navigatePage("conversation"); requestAnimationFrame(() => { const editor=composerInputRef.current; if(editor){editor.focus();const range=document.createRange();range.selectNodeContents(editor);range.collapse(false);const selection=window.getSelection();selection?.removeAllRanges();selection?.addRange(range);} }); }} startDraft={prompt => { startNewConversation(); setComposer(prompt); navigatePage("conversation"); requestAnimationFrame(() => composerInputRef.current?.focus()); }} />}
               {settingsSection === "connection" && (
                 <div className="settings-content connection-settings">
@@ -2152,7 +2181,9 @@ function ExecutionPanel({ executions, now, continuing }: { executions: Execution
           {execution.cwd && <div className="execution-cwd" title={execution.cwd}>{t("目录：")}{execution.cwd}</div>}
           {execution.logs.length > 0 ? <ExecutionLog logs={execution.logs} /> : <div className="execution-waiting">{execution.status === "running" ? execution.tool !== "device_exec" ? t("正在等待本机操作结果…") : execution.streaming ? t("等待命令输出…") : t("当前 Local Agent 不支持实时输出，正在等待最终结果…") : t("该操作没有命令行输出")}</div>}
           {execution.truncated && <div className="execution-notice">{t("输出过长，界面仅保留受限内容。")}</div>}
-          {execution.error && <div className="execution-error">{formatMessage(execution.uiError ?? execution.error)}</div>}
+          {execution.error && <div className="execution-error">{execution.tool.startsWith("device_computer_")
+            ? computerError(execution.error, currentLanguage())
+            : formatMessage(execution.uiError ?? execution.error)}</div>}
           {execution.patch && <div className="workspace-file-view"><div className="workspace-file-heading"><span>{execution.patch.outcome === "partial" ? t("补丁部分已应用") : execution.patch.outcome === "unknown" ? t("补丁结果未知") : execution.patch.outcome === "completed" ? t("补丁已应用") : t("补丁失败")}</span></div><pre>{execution.patch.applied.length ? execution.patch.applied.map(file => `${file.path} · ${file.version}`).join("\n") : t("未收到已应用文件的确认。")}</pre>{execution.patch.failedPath && <p>{t("失败路径：")}{execution.patch.failedPath}</p>}{execution.patch.error && <p className="execution-error">{execution.patch.error}</p>}<p className="execution-notice">{t("多文件修改不保证整体回滚；请核对本机实际 diff 与文件版本后继续，不会自动重试。")}</p></div>}
           {execution.diff && <div className="workspace-file-view"><div className="workspace-file-heading"><span>{t("本机实际 diff · ")}{execution.diff.repositoryRoot} · {execution.diff.staged ? t("已暂存") : t("未暂存")}</span></div><DiffView text={execution.diff.stdout} truncated={execution.diff.truncated}/></div>}
         </div>
@@ -2163,6 +2194,7 @@ function ExecutionPanel({ executions, now, continuing }: { executions: Execution
 }
 
 function executionToolLabel(tool: string): string {
+  if(tool.startsWith("device_computer_"))return executionName(tool);
   return ({
     device_workspace_list:t("正在读取本机目录"),
     device_workspace_context:t("正在读取本机项目规则"),

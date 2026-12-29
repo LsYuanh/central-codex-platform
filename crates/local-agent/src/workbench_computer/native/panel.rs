@@ -7,9 +7,7 @@ use windows::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*,
-        },
+        UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
 };
@@ -19,6 +17,8 @@ pub(super) const PAUSE: u16 = 102;
 pub(super) const STOP: u16 = 103;
 pub(super) const NEXT: u16 = 104;
 pub(super) const SHOT: u16 = 105;
+pub(super) const ALWAYS: u16 = 106;
+const EMERGENCY: i32 = 107;
 const FAILED: &str = "COMPUTER_PICKER_FAILED";
 const CLASS: PCWSTR = w!("YuanZhouComputerConsentV1");
 static REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -38,9 +38,13 @@ unsafe extern "system" fn procedure(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_COMMAND if wparam.0 >> 16 == BN_CLICKED as usize && lparam.0 != 0 => {
             let id = wparam.0 as u16;
-            if !matches!(id, ACCEPT | PAUSE | STOP | NEXT | SHOT)
-                || !unsafe { GetDlgItem(Some(hwnd), i32::from(id)) }
-                    .is_ok_and(|button| button.0 as isize == lparam.0)
+            if !matches!(id, ACCEPT | PAUSE | STOP | NEXT | SHOT | ALWAYS)
+                || !unsafe { GetDlgItem(Some(hwnd), i32::from(id)) }.is_ok_and(|button| {
+                    button.0 as isize == lparam.0
+                        && unsafe {
+                            IsWindowVisible(button).as_bool() && IsWindowEnabled(button).as_bool()
+                        }
+                })
             {
                 return LRESULT(0);
             }
@@ -50,7 +54,7 @@ unsafe extern "system" fn procedure(
             }
             LRESULT(0)
         }
-        WM_CLOSE | WM_ENDSESSION => {
+        WM_CLOSE | WM_ENDSESSION | WM_HOTKEY => {
             CLICK.set(STOP);
             LRESULT(0)
         }
@@ -65,12 +69,18 @@ pub(super) struct Panel {
     primary: HWND,
     next: HWND,
     shot: HWND,
+    always: HWND,
+    automatic: bool,
+    pub hotkey: &'static str,
     font: HFONT,
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
         unsafe {
+            if self.automatic {
+                let _ = UnregisterHotKey(Some(self.window), EMERGENCY);
+            }
             let _ = DestroyWindow(self.window);
             if !self.font.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.font.0));
@@ -80,7 +90,7 @@ impl Drop for Panel {
 }
 
 impl Panel {
-    pub fn open(english: bool) -> Result<Self, String> {
+    pub fn open(english: bool, automatic: bool) -> Result<Self, String> {
         unsafe {
             let module = GetModuleHandleW(None).map_err(|_| FAILED)?;
             let instance = HINSTANCE(module.0);
@@ -180,6 +190,19 @@ impl Panel {
                 let headline = child(1, "", 14, 8, 562, 24)?;
                 let detail = child(2, "", 14, 33, 562, 88)?;
                 let primary = child(ACCEPT, "", 14, 128, 150, 35)?;
+                let always = child(
+                    ALWAYS,
+                    if english {
+                        "Always allow this app"
+                    } else {
+                        "始终允许此应用"
+                    },
+                    172,
+                    128,
+                    214,
+                    35,
+                )?;
+                let _ = ShowWindow(always, SW_HIDE);
                 let next = child(
                     NEXT,
                     if english {
@@ -216,6 +239,33 @@ impl Panel {
                     86,
                     35,
                 )?;
+                let mut hotkey = "";
+                if automatic {
+                    let _ = ShowWindow(next, SW_HIDE);
+                    let _ = ShowWindow(shot, SW_HIDE);
+                    // Some graphics utilities own Ctrl+Alt+Fn. Display the
+                    // actual registered chord, never steal an existing binding.
+                    for (key, label) in [
+                        (VK_F8, "Ctrl + Alt + Shift + F8"),
+                        (VK_F9, "Ctrl + Alt + Shift + F9"),
+                        (VK_F10, "Ctrl + Alt + Shift + F10"),
+                    ] {
+                        if RegisterHotKey(
+                            Some(window),
+                            EMERGENCY,
+                            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                            u32::from(key.0),
+                        )
+                        .is_ok()
+                        {
+                            hotkey = label;
+                            break;
+                        }
+                    }
+                    if hotkey.is_empty() {
+                        return Err("COMPUTER_HOTKEY_UNAVAILABLE".into());
+                    }
+                }
                 Ok(Self {
                     window,
                     headline,
@@ -223,6 +273,9 @@ impl Panel {
                     primary,
                     next,
                     shot,
+                    always,
+                    automatic,
+                    hotkey,
                     font,
                 })
             })();
@@ -241,12 +294,21 @@ impl Panel {
 
     pub fn update(&self, headline: &str, detail: &str, button: &str, active: bool) {
         unsafe {
+            let _ = ShowWindow(self.always, SW_HIDE);
             let _ = SetWindowTextW(self.headline, PCWSTR(label(headline).as_ptr()));
             let _ = SetWindowTextW(self.detail, PCWSTR(label(detail).as_ptr()));
             let _ = SetWindowTextW(self.primary, PCWSTR(label(button).as_ptr()));
             let _ = EnableWindow(self.primary, !button.is_empty());
             let _ = EnableWindow(self.next, active);
             let _ = EnableWindow(self.shot, active);
+        }
+    }
+
+    pub fn offer_always(&self) {
+        if self.automatic {
+            unsafe {
+                let _ = ShowWindow(self.always, SW_SHOWNOACTIVATE);
+            }
         }
     }
 

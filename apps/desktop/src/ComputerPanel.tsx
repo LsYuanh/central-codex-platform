@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Commercial
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { invoke } from "./native-invoke";
+import { reasons } from "./computer-messages";
 import type { WorkbenchProps } from "./workbench-client";
 import "./computer-panel.css";
 
 type Phase="selecting"|"confirming"|"reading"|"active"|"approval"|"paused"|"stopped";
+type Activity={sessionId?:string;phase:Phase;application?:string;reason?:string};
 type Control={id:string;name:string;actions:string[]};
 type Capture={mime:"image/png";width:number;height:number;data:string};
 type View={
@@ -20,29 +24,6 @@ const phases:Record<Phase,[string,string]>={
   paused:["已暂停，旧操作失效","Paused. Previous actions expired."],
   stopped:["未共享窗口","No window shared"],
 };
-const reasons:Record<string,[string,string]>={
-  ACTION_COMPLETED:["已执行一次。继续前请重新选择并观察。","One action completed. Select and observe again to continue."],
-  USER_PAUSED:["已手动暂停。","Paused manually."],
-  COMPUTER_USER_TAKEOVER:["检测到本机输入，控制权已交还。","Local input detected. Control returned to the user."],
-  COMPUTER_WINDOW_CHANGED:["窗口、布局或焦点已变化。","Window, layout or focus changed."],
-  COMPUTER_DESKTOP_UNAVAILABLE:["当前桌面已锁定或不可用。","This desktop is locked or unavailable."],
-  COMPUTER_SENSITIVE_WINDOW:["受保护窗口或敏感字段不能共享，请手动处理。","Handle protected windows and sensitive fields manually."],
-  COMPUTER_PRIVILEGED_WINDOW:["不能共享已提权的窗口，请切换到普通应用。","Elevated windows cannot be shared. Choose a regular app."],
-  COMPUTER_PROTECTED_WINDOW:["无法确认这个窗口允许截图，请切换窗口。","This window could not be verified for capture. Choose a different window."],
-  COMPUTER_PERMISSION_DENIED:["无法核对窗口所属账号或权限，请切换到当前账号的普通应用。","Window permissions could not be verified. Choose an app under your account."],
-  COMPUTER_CAPTURE_FAILED:["应用不支持窗口截图，未采集桌面。","The app did not supply a window image. The desktop was not captured."],
-  COMPUTER_CAPTURE_TOO_LARGE:["窗口图像过大，请缩小后重试。","Image too large. Reduce the window size and retry."],
-  COMPUTER_ACCESSIBILITY_UNAVAILABLE:["应用没有提供可验证的辅助功能信息。","The app did not provide verifiable accessibility details."],
-  COMPUTER_PROVIDER_TIMEOUT:["应用响应超时，已撤销协作。","The app timed out. Collaboration stopped."],
-  COMPUTER_RESULT_UNKNOWN:["操作结果未知，请在原应用核对。","Check the original app for the unconfirmed result."],
-  COMPUTER_APPROVAL_TIMEOUT:["本机确认已超时，操作已取消。","Local approval expired. The action was cancelled."],
-  COMPUTER_MANUAL_ENTRY:["请在原应用手动输入。","Enter the text in the original app."],
-  COMPUTER_STALE_VIEW:["画面已变化，请重新观察。","The view changed. Observe it again."],
-  COMPUTER_BUSY:["已有会话占用此设备的交互焦点。","Another session holds the interaction focus."],
-  COMPUTER_STOPPED:["会话已结束。","The session ended."],
-  COMPUTER_PICKER_FAILED:["无法显示本机授权浮窗，协作未启动。","The local consent strip could not open. Collaboration did not start."],
-  COMPUTER_REVOKED:["授权已失效，需要重新观察。","Access expired. Observe again before continuing."],
-};
 const actions:Record<string,[string,string]>={invoke:["触发","Invoke"],toggle:["切换","Toggle"],select:["选中","Select"],setValue:["替换文字","Replace text"]};
 const idle:View={phase:"stopped"};
 
@@ -50,7 +31,7 @@ export function ComputerPanel(props:WorkbenchProps){
   return <WindowSession key={props.threadId} {...props}/>;
 }
 
-function WindowSession({call,language,online}:WorkbenchProps){
+function WindowSession({call,language,online,available,requestComputer,computerSettings,threadId}:WorkbenchProps){
   const en=language==="en";
   const tr=(zh:string,english:string)=>en?english:zh;
   const [view,setView]=useState<View>(idle);
@@ -64,6 +45,44 @@ function WindowSession({call,language,online}:WorkbenchProps){
   const request=useRef(false);
   const active=useRef(false);
   const running=!!view.sessionId&&view.phase!=="stopped";
+  const automatic=available?.("computer","useApp")===true;
+  const [task,setTask]=useState<Activity>();
+  const [taskError,setTaskError]=useState(false);
+  const [stopping,setStopping]=useState(false);
+
+  // The manual picker owns its lease. This passive status check is local and
+  // must never renew or release a chat task when the panel is closed.
+  useEffect(()=>{
+    if(!automatic||running||!isTauri())return;
+    let disposed=false;
+    let timeout:number;
+    async function refresh(){
+      try{
+        const state=await invoke<Activity>("workbench_local",{method:"computer/activity",params:{}});
+        if(disposed)return;
+        if(!Object.hasOwn(phases,state.phase))throw Error("COMPUTER_RESPONSE_INVALID");
+        setTask(state.phase==="stopped"?undefined:state);
+        setTaskError(false);
+      }catch{
+        if(!disposed)setTaskError(true);
+      }finally{
+        if(!disposed)timeout=window.setTimeout(refresh,1500);
+      }
+    }
+    void refresh();
+    return ()=>{disposed=true;window.clearTimeout(timeout);};
+  },[automatic,running]);
+  async function stopTask(){
+    if(!task?.sessionId)return;
+    setStopping(true);
+    try{
+      await invoke("workbench_local",{method:"computer/stopTask",params:{sessionId:task.sessionId}});
+      setTask(current=>current?.sessionId===task.sessionId?undefined:current);
+      setTaskError(false);
+    }catch{
+      setTaskError(true);
+    }finally{setStopping(false);}
+  }
 
   function clear(){
     tick.current++;
@@ -130,18 +149,44 @@ function WindowSession({call,language,online}:WorkbenchProps){
   },[online,running]);
 
   const reason=view.reason?reasons[view.reason]:undefined;
+  if(automatic&&!running&&task){
+    return <section className="computer-panel" aria-label={tr("电脑操作","Computer use")}>
+      <h3>{tr("对话中的电脑操作","Computer use in chat")}</h3>
+      <div role="status" className="computer-state" data-phase={task.phase}>{tr(...phases[task.phase])}</div>
+      <div className="computer-target"><strong>{task.application}</strong></div>
+      {task.reason&&reasons[task.reason]&&<p>{tr(...reasons[task.reason])}</p>}
+      <p>{tr("使用本机浮窗核对操作。移动鼠标或按键可接管。","Use the local controls to review actions. Move the pointer or press a key to take over.")}</p>
+      {taskError&&<p role="alert">{tr("无法确认当前状态，请在本机浮窗中结束。","Status unavailable. Stop using the local controls.")}</p>}
+      <div className="computer-buttons">
+        <button className="computer-stop" disabled={stopping} onClick={()=>void stopTask()}>{tr("结束电脑操作","Stop computer use")}</button>
+        {computerSettings&&<button onClick={computerSettings}>{tr("管理应用授权","App permissions")}</button>}
+      </div>
+    </section>;
+  }
   return <section className="computer-panel" aria-label={tr("本机窗口协作","Window collaboration")}>
-    <h3>{tr("窗口协作","Window collaboration")}</h3>
-    <div role="status" className="computer-state" data-phase={view.phase}>{tr(...phases[view.phase])}</div>
+    {automatic&&!running&&<div className="computer-task">
+      <h3>{tr("在对话中操作电脑","Use apps from chat")}</h3>
+      <p>{tr("告诉远舟要操作哪个应用、完成什么任务。授权后，远舟会连续查看窗口并在前台操作。","Name the app and describe the task. Once approved, YuanZhou can see the window and work in the foreground.")}</p>
+      <blockquote>{tr("@电脑 在记事本中输入一份会议提纲，先不要保存。","@Computer Draft a meeting outline in Notepad. Leave it unsaved.")}</blockquote>
+      <p>{tr("请先关闭含有隐私信息的窗口。移动鼠标或按键可接管，也可以在浮窗中结束操作。","Close private windows first. Move the pointer or press a key to take over, or stop from the floating controls.")}</p>
+      <div className="computer-buttons">
+        {requestComputer&&<button type="button" className="computer-start" disabled={!online} onClick={requestComputer}>{tr("在对话中发起","Start in chat")}</button>}
+        {computerSettings&&<button type="button" onClick={computerSettings}>{tr("管理应用授权","App permissions")}</button>}
+      </div>
+    </div>}
     {reason&&<p>{tr(...reason)}</p>}
     {error&&<p role="alert">{error}</p>}
+    {automatic&&!running&&taskError&&<p role="alert">{tr("无法核对本机电脑操作状态，正在重试。","Could not check computer use on this device. Retrying.")}</p>}
     {!online&&<p role="alert">{tr("请重新连接原设备。","Reconnect the original device.")}</p>}
+    {!threadId?<p>{tr("发送消息后，也可以在这里手动共享窗口。","After sending a message, you can also share a window here manually.")}</p>:<>
+    <h3>{automatic?tr("手动共享窗口","Share a window manually"):tr("窗口协作","Window collaboration")}</h3>
+    <div role="status" className="computer-state" data-phase={view.phase}>{tr(...phases[view.phase])}</div>
     {!running?<div>
       <p>{tr("只共享你在本机选定的前台窗口。授权后，当前会话可读取该窗口提供的控件名称。每次操作与截图都需在本机确认。",
         "Share only the foreground window you select locally. This session can read its control labels after approval. Each action and screenshot requires local confirmation.")}</p>
       <label><input type="checkbox" checked={capture} onChange={event=>setCapture(event.target.checked)}/>
         {tr("授权时同时获取单张窗口截图","Request one window screenshot on approval")}</label>
-      <button className="computer-start" disabled={!online||busy} onClick={()=>void command("start")}>
+      <button className={automatic?"":"computer-start"} disabled={!online||busy} onClick={()=>void command("start")}>
         {busy?tr("正在启动…","Starting…"):tr("打开本机选择浮窗","Open local window picker")}
       </button>
     </div>:<>
@@ -165,6 +210,7 @@ function WindowSession({call,language,online}:WorkbenchProps){
           <span>{row.name}</span><small>{row.actions.map(key=>actions[key]?tr(...actions[key]):key).join(" · ")}</small>
         </div>)}
       </div>}
+    </>}
     </>}
     <p className="computer-privacy">{tr("请勿共享私密内容。密码、验证码、登录和提权操作请在原应用手动完成。截图会传到当前会话，暂停或结束时清空面板预览。",
       "Keep private information out of view. Handle passwords, codes, sign-in and elevated tasks manually. Captures go to this session. Pausing or stopping clears the panel preview.")}</p>

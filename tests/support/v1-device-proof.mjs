@@ -47,19 +47,19 @@ export async function preflight(options){
   return hash(cert.raw);
 }
 
-export async function probe({gateway,caPath,run,slot,model},code,authority){
+// Shared native pairing for isolated loopback tests. Only the dedicated
+// computer fixture opts into the inherited desktop pipe and PID filter.
+export async function withPairedDevice({gateway,caPath,windowPid},code,test){
+  isolatedEndpoint(gateway);
+  requireOk(windowPid===undefined || (Number.isSafeInteger(windowPid)&&windowPid>0),'QA_WINDOW_INVALID');
   requireOk(typeof code==='string'&&code.length>0&&!code.startsWith('yzpair1.')&&!/\s/.test(code),'QA_RAW_PAIR_CODE_REQUIRED');
   await mkdir('target',{recursive:true});
   const root=await mkdtemp(resolve('target/v1-device-proof-'));
   const tokenRoot=join(root,'private'),workspace=join(root,'workspace');
   await mkdir(tokenRoot,{mode:0o700});
   await mkdir(join(workspace,'same-folder'),{recursive:true});
-  const marker=randomUUID();
-  const path=join(workspace,'same-folder','proof.txt');
-  await writeFile(path,marker,{flag:'wx'});
-  const bind=value=>hash(run+'\n'+value);
   const events=[],pending=new Map();
-  let paired,connected,cleanup,failed,local,client,report;
+  let paired,connected,cleanup,failed,local,client;
   function launch(binary,args,env){
     const cp=spawn(binary,args,{windowsHide:true,stdio:['pipe','pipe','ignore'],env});
     const child={cp,closed:false};
@@ -114,7 +114,7 @@ export async function probe({gateway,caPath,run,slot,model},code,authority){
         else if(m.type==='approval.request'){
           send({kind:'send',message:{type:'approval.response',requestId:m.requestId,result:{decision:'reject'}}});
           failed='QA_UNEXPECTED_APPROVAL';
-        }else if(m.eventType==='device.tool.started'||m.eventType==='turn.completed')events.push(m);
+        }else if((windowPid&&m.type==='event')||m.eventType==='device.tool.started'||m.eventType==='turn.completed')events.push(m);
       }catch{failed='QA_PROTOCOL_INVALID';}
     });
     send({gateway,caPath,code,tokenRoot,namespace});
@@ -123,11 +123,13 @@ export async function probe({gateway,caPath,run,slot,model},code,authority){
     const deviceId=paired.deviceId;
     // Like the desktop launcher, the ID selects a local credential. The
     // authenticated native transport connects using the paired origin.
-    local=launch(agent,['--workspace-root',workspace,'--gateway-url',gateway+'/agent?deviceId='+encodeURIComponent(deviceId)],{
+    local=launch(agent,['--workspace-root',workspace,'--gateway-url',gateway+'/agent?deviceId='+encodeURIComponent(deviceId),
+      ...(windowPid?['--attachment-stdio']:[])],{
       ...process.env,YUAN_PLATFORM_NAMESPACE:namespace,YUAN_PLATFORM_DATA_DIR:tokenRoot,
+      ...(windowPid?{YUANZHOU_COMPUTER_QA_PID:String(windowPid)}:{}),
       YUAN_PLATFORM_CA:caPath,YUANZHOU_WORKBENCH_DATA_DIR:join(root,'workbench')
     });
-    local.cp.stdout.resume();
+    if(!windowPid)local.cp.stdout.resume();
     const ready=Date.now()+30000;
     while(true){
       try{if((await call('device.workspace.context')).ok)break;}
@@ -136,6 +138,18 @@ export async function probe({gateway,caPath,run,slot,model},code,authority){
       await delay(200);
     }
     await call('session.initialize',{clientInfo:{name:'yuanzhou-device-proof',version:'1'},capabilities:{}});
+    return await test({call,events,until,root,workspace,deviceId,userId:paired.userId,agent:local.cp});
+  }finally{
+    try{await stop(local,false);}finally{await stop(client,true);}
+  }
+}
+
+export async function probe({gateway,caPath,run,slot,model},code,authority){
+  const bind=value=>hash(run+'\n'+value);
+  const {root,report}=await withPairedDevice({gateway,caPath},code,async({call,events,until,root,workspace,deviceId,userId})=>{
+    const marker=randomUUID();
+    const path=join(workspace,'same-folder','proof.txt');
+    await writeFile(path,marker,{flag:'wx'});
     const {thread}=await call('conversation.create',{model,permissionMode:'ask'});
     const {turn}=await call('conversation.turn.create',{threadId:thread.id,model,clientMessageId:randomUUID(),
       input:[{type:'text',text:'Read same-folder/proof.txt exactly once with device_read_file on this client. Reply with just the file content. Do not use commands, skills, writes, or any other tool.'}]});
@@ -147,12 +161,11 @@ export async function probe({gateway,caPath,run,slot,model},code,authority){
     const done=history.thread.turns.find(t=>t.id===turn.id&&t.status==='completed');
     const answer=done?.items.filter(i=>i.type==='agentMessage').at(-1)?.text;
     requireOk(answer?.trim()===marker&&(await readFile(path,'utf8'))===marker,'QA_MARKER_MISMATCH');
-    report={version:1,run,slot,model,authority,system:process.platform,arch:process.arch,
-      machine:bind(hostname()),owner:bind(paired.userId),device:bind(deviceId),proof:bind(marker),
+    const report={version:1,run,slot,model,authority,system:process.platform,arch:process.arch,
+      machine:bind(hostname()),owner:bind(userId),device:bind(deviceId),proof:bind(marker),
       thread:bind(thread.id),verified:true};
-  }finally{
-    try{await stop(local,false);}finally{await stop(client,true);}
-  }
+    return {root,report};
+  });
   return {root,report:{...report,revoked:true}};
 }
 

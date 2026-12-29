@@ -67,7 +67,9 @@ export function Workbench({close,requestedFeature,...base}:Omit<WorkbenchProps,"
   const root=useRef<HTMLElement>(null);
   const available=useCallback((family:string,action:string)=>!!snapshot?.capabilities.some(f=>f.id===family&&f.operations.includes(action)),[snapshot]);
   const panel={...base,call,available};
-  const tools=threadId?["agents","terminal","git","files","browser","schedules","computer","history","extensions","memory","artifacts","receipt","overview"]:["history","memory","overview"];
+  const tools=threadId
+    ? ["agents","terminal","git","files","browser","schedules","computer","history","extensions","memory","artifacts","receipt","overview"]
+    : ["history","memory",...(available("computer","useApp")?["computer"]:[]),"overview"];
   const selected=snapshot?.capabilities.find(item=>item.id===tab);
   useEffect(()=>{
     const previous=document.activeElement;

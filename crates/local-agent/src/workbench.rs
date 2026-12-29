@@ -67,7 +67,7 @@ pub fn report(revision: u64) -> Value {
         #[cfg(windows)]
         operations(
             "computer",
-            "start status heartbeat pause stop observe screenshot invoke toggle select setValue",
+            "start status heartbeat pause stop observe screenshot invoke toggle select setValue useApp finish click move drag scroll type press",
         ),
         git,
         operations("files", "inspect read open reveal"),
@@ -334,7 +334,7 @@ fn mutates(family: &str, action: &str) -> bool {
         "extensions" => !matches!(action, "list" | "preview" | "skill.read"),
         "files" => matches!(action, "open" | "reveal"),
         "terminal" => matches!(action, "open" | "export" | "terminate" | "forget"),
-        "computer" => !matches!(action, "status" | "heartbeat" | "observe"),
+        "computer" => !matches!(action, "status" | "heartbeat" | "observe" | "review"),
         "browser" => !matches!(action, "status" | "inspect"),
         "git" => !matches!(
             action,
@@ -397,7 +397,17 @@ pub async fn call(
         "extensions" => {
             crate::workbench_extensions::call(root, owner, action, params, cancel).await
         }
-        "computer" => crate::workbench_computer::call(root, owner, action, params, cancel).await,
+        "computer" => {
+            crate::workbench_computer::call(
+                owner,
+                request["__computerTurn"].as_str(),
+                operation,
+                action,
+                params,
+                cancel,
+            )
+            .await
+        }
         "browser" => crate::workbench_browser::call(root, owner, action, params, cancel).await,
         "git" => crate::workbench_git::call(root, owner, action, params, cancel).await,
         "files" => workbench_files::call(root, action, params, cancel).await,
